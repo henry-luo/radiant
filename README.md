@@ -30,6 +30,10 @@ On macOS, `make test-native-closure` force-loads the complete Radiant and input 
 
 `make test-navigation-cli LAMBDA_HOST=../Lambda/lambda.exe` checks startup fragment navigation and timer retention. Its layout cases use `radiant.exe`; its view cases use the selected Lambda host because the standalone executable does not provide `view`. The native build and baseline do not require the external executable. Replay inputs, results and logs stay under `temp/navigation-cli/`.
 
+`make test-scene3d-index-sharing LAMBDA_ROOT=..` uses the optional Lambda host to
+check Scene3D index-buffer sharing, source edits, pixels and context recovery.
+The host remains outside the Radiant archive under D9.5.6v2.
+
 
 ## CSS Shapes
 

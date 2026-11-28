@@ -443,6 +443,11 @@ struct Scene3dDefinitionRef {
     DomElement* source;
     Scene3dDefinition* definition;
 };
+struct Scene3dIndexBuffer {
+    const char* bytes;
+    size_t length;
+    NativeGlResource buffer;
+};
 struct Scene3dBuild {
     Scene3dEntry* entry;
     UiContext* ui;
@@ -451,6 +456,8 @@ struct Scene3dBuild {
     unsigned definition_count;
     TypedHashMap<Scene3dDefinitionRef, HashMapCStrMemberKeyOps<Scene3dDefinitionRef, &Scene3dDefinitionRef::id>> by_id;
     TypedHashMap<Scene3dDefinitionRef, HashMapPointerMemberKeyOps<Scene3dDefinitionRef, &Scene3dDefinitionRef::source>> by_node;
+    TypedHashMap<Scene3dIndexBuffer, HashMapLenStrMemberKeyOps<Scene3dIndexBuffer, &Scene3dIndexBuffer::bytes,
+                                                             &Scene3dIndexBuffer::length>> index_buffers;
     const char* camera;
     const char* environment; // the id of the environment that lights the scene
     unsigned char layer;
@@ -460,6 +467,7 @@ struct Scene3dBuild {
     bool model_thumbnail;
 
     ~Scene3dBuild() {
+        index_buffers.destroy();
         by_node.destroy();
         by_id.destroy();
         mem_free(definitions);
@@ -1353,9 +1361,21 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
     if (!scene3d_resource(build, geometry->vertices))
         return nullptr;
     if (geometry->index_count) {
-        geometry->indices = native_gl_buffer(build->entry->graphics, indices, sizeof(uint32_t) * geometry->index_count);
-        if (!scene3d_resource(build, geometry->indices))
-            return nullptr;
+        // identical immutable index streams can share one upload, even when their vertex buffers differ.
+        Scene3dIndexBuffer key = {(const char*)indices, sizeof(uint32_t) * geometry->index_count, {}};
+        const Scene3dIndexBuffer* cached = build->index_buffers.get(key);
+        if (cached) geometry->indices = cached->buffer;
+        else {
+            geometry->indices = native_gl_buffer(build->entry->graphics, indices, key.length);
+            if (!scene3d_resource(build, geometry->indices))
+                return nullptr;
+            key.buffer = geometry->indices;
+            build->index_buffers.set(key);
+            if (build->index_buffers.oom()) {
+                scene3d_fail(build->entry, "index buffer cache allocation failed");
+                return nullptr;
+            }
+        }
     }
     p->geometry_count++;
     definition->geometries[topology] = geometry;
@@ -5157,7 +5177,7 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
     build.root = root;
     build.camera = scene3d_text(root, "camera");
     build.definitions = (Scene3dDefinition *)mem_calloc(SCENE3D_NODE_LIMIT, sizeof(Scene3dDefinition), MEM_CAT_RENDER);
-    if (!build.definitions || !build.by_id.init(64) || !build.by_node.init(64))
+    if (!build.definitions || !build.by_id.init(64) || !build.by_node.init(64) || !build.index_buffers.init(64))
         return scene3d_fail(entry, "definition allocation failed");
     const char* tone = scene3d_text(root, "tone-mapping");
     if (!scene3d_flag(root, "frustum-culling", true, &p->frustum_culling))

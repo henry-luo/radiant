@@ -186,6 +186,10 @@ $(LAMBDA_MIR_LIB):
 test-navigation-cli: $(LAYOUT_EXE_DEP)
 	$(PYTHON) test/test_navigation_cli.py --host "$(LAMBDA_HOST)" --layout-host "$(RADIANT_EXE)" --lambda-root "$(LAMBDA_ROOT)"
 
+.PHONY: test-scene3d-index-sharing
+test-scene3d-index-sharing:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 "$(LAMBDA_HOST)" view test/fixtures/scene3d/index-sharing.html --headless --event-file test/fixtures/scene3d/index-sharing.json
+
 test-native: check-input-facade $(NATIVE_TEST_BINS)
 	@mkdir -p temp
 	@rc=0; for test_bin in $(NATIVE_TEST_BINS); do ./$$test_bin || rc=1; done; exit $$rc
