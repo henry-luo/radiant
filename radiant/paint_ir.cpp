@@ -947,7 +947,8 @@ void paint_apply_blend_mode(PaintList* pl, int x0, int y0, int w, int h, int ble
 }
 
 void paint_apply_filter(PaintList* pl, float x, float y, float w, float h,
-                        FilterProp* filter, const Bound* clip) {
+                        FilterProp* filter, const Bound* clip,
+                        const BackdropFilterClip* backdrop_clip) {
     PaintCmd* cmd = paint_alloc_cmd(pl, PAINT_APPLY_FILTER);
     if (!cmd) return;
     cmd->apply_filter.x = x;
@@ -956,6 +957,7 @@ void paint_apply_filter(PaintList* pl, float x, float y, float w, float h,
     cmd->apply_filter.h = h;
     cmd->apply_filter.filter = lam::up(filter);
     paint_assign_optional_clip(&cmd->apply_filter.has_clip, &cmd->apply_filter.clip, clip);
+    if (backdrop_clip) cmd->apply_filter.backdrop_clip = *backdrop_clip;
 }
 
 void paint_box_blur_region(PaintList* pl, int rx, int ry, int rw, int rh,
@@ -1139,14 +1141,13 @@ static void paint_ir_lower_raster_effect_begin(const PaintEffectGroup* group,
         return;
     }
     if (group->backdrop_filter) {
-        Bound clip = group->has_clip ? group->bounds : Bound{};
-        dl_apply_filter(dl,
-                        group->bounds.left,
-                        group->bounds.top,
-                        group->bounds.right - group->bounds.left,
-                        group->bounds.bottom - group->bounds.top,
-                        group->backdrop_filter,
-                        paint_optional_clip(group->has_clip, &clip));
+        BackdropFilterClip box = group->backdrop_clip;
+        Rect border;
+        if (render_geometry_project_backdrop_box(&box,
+                paint_optional_transform(group->has_transform, &group->transform), &border)) {
+            dl_apply_filter(dl, border.x, border.y, border.width, border.height,
+                            group->backdrop_filter, paint_optional_clip(group->has_clip, &group->bounds), &box);
+        }
     }
     if (group->isolation && !group->blend_mode && group->opacity >= 0.9995f && !group->backdrop && !group->mask.active()) {
         // a pure isolated group also clears the parent backdrop before its children paint.
@@ -1492,7 +1493,7 @@ static void paint_ir_lower_raster_internal(const PaintList* pl, DisplayList* dl,
         case PAINT_APPLY_FILTER: {
             const PaintApplyFilter* p = &cmd->apply_filter;
             dl_apply_filter(dl, p->x, p->y, p->w, p->h, p->filter,
-                            paint_optional_clip(p->has_clip, &p->clip));
+                            paint_optional_clip(p->has_clip, &p->clip), &p->backdrop_clip);
             break;
         }
         case PAINT_BOX_BLUR_REGION: {

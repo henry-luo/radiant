@@ -86,7 +86,8 @@ void dl_apply_blend_mode(DisplayList* dl, int x0, int y0, int w, int h,
 }
 
 void dl_apply_filter(DisplayList* dl, float x, float y, float w, float h,
-                     FilterProp* filter, const Bound* clip) {
+                     FilterProp* filter, const Bound* clip,
+                     const BackdropFilterClip* backdrop_clip) {
     DisplayItem* item = dl_alloc_item(dl);
     if (!item) return;
     item->op = DL_APPLY_FILTER;
@@ -97,6 +98,7 @@ void dl_apply_filter(DisplayList* dl, float x, float y, float w, float h,
     item->apply_filter.h = h;
     item->apply_filter.filter = lam::up(filter);
     item->apply_filter.clip = clip ? *clip : dl_unbounded_clip();
+    if (backdrop_clip) item->apply_filter.backdrop_clip = *backdrop_clip;
 }
 
 void dl_box_blur_region(DisplayList* dl, int rx, int ry, int rw, int rh, float blur_radius,

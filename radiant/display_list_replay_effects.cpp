@@ -31,6 +31,41 @@ void dl_replay_offset_clip_params(int clip_type, const float* source, float* des
     clip_shape_to_params(&shape, &output_type, destination);
 }
 
+static void dl_replay_filter_pixels(ScratchArena* scratch, ImageSurface* surface,
+                                   const RenderBackendCaps* caps, const DlApplyFilter* filter,
+                                   Rect rect, Bound bound, float offset_x, float offset_y) {
+    const BackdropFilterClip& box = filter->backdrop_clip;
+    if (!box.active()) {
+        render_filter_apply_with_backend(caps, scratch, surface, filter->filter, &rect, &bound);
+        return;
+    }
+
+    // The foreground blur kernels can write beyond their source rect. A backdrop
+    // filter owns only the pixels inside the projected rounded border.
+    Bound output = view_geometry_intersect_bound_rect(bound, rect);
+    IRect region;
+    if (!dl_effect_bounds_to_region(&output, &region)) return;
+    if (!box.transformed && !radiant_corner_has_radius(&box.radius) &&
+        output.left == region.x && output.top == region.y &&
+        output.right == region.x + region.w && output.bottom == region.y + region.h) {
+        render_filter_apply_with_backend(caps, scratch, surface, filter->filter, &rect, &output);
+        return;
+    }
+
+    ScratchScope scope(scratch);
+    IRect saved_region;
+    uint32_t* saved = surface_region_save(surface, scratch, &scope.mark,
+        region.x, region.y, region.w, region.h, &saved_region);
+    if (!saved) return;
+    render_filter_apply_with_backend(caps, scratch, surface, filter->filter, &rect, &output);
+    surface_region_restore_where(surface, saved, &saved_region, [&](float x, float y) {
+        x += offset_x;
+        y += offset_y;
+        if (box.transformed && !rdt_matrix_project_point(&box.inverse, x, y, &x, &y)) return true;
+        return !clip_point_in_rounded_rect(x, y, box.border, &box.radius);
+    });
+}
+
 void dl_replay_apply_filter(ScratchArena* scratch,
                             ImageSurface* surface,
                             const RenderBackendCaps* caps,
@@ -38,10 +73,9 @@ void dl_replay_apply_filter(ScratchArena* scratch,
                             const DlApplyFilter* filter) {
     if (!filter) return;
     Rect rect = {filter->x, filter->y, filter->w, filter->h};
-    Bound bound = filter->clip;
+    Bound bound = dl_replay_clip_at_offset(&filter->clip, surface, 0.0f, 0.0f);
     dl_replay_intersect_dirty_clip(dirty_clip, &bound);
-    render_filter_apply_with_backend(caps, scratch, surface, (FilterProp*)filter->filter,
-                                     &rect, &bound);
+    dl_replay_filter_pixels(scratch, surface, caps, filter, rect, bound, 0.0f, 0.0f);
 }
 
 void dl_replay_apply_filter_at_offset(ScratchArena* scratch,
@@ -52,8 +86,7 @@ void dl_replay_apply_filter_at_offset(ScratchArena* scratch,
     if (!filter) return;
     Rect rect = {filter->x - offset_x, filter->y - offset_y, filter->w, filter->h};
     Bound bound = dl_replay_clip_at_offset(&filter->clip, surface, offset_x, offset_y);
-    render_filter_apply_with_backend(caps, scratch, surface, (FilterProp*)filter->filter,
-                                     &rect, &bound);
+    dl_replay_filter_pixels(scratch, surface, caps, filter, rect, bound, offset_x, offset_y);
 }
 
 void dl_replay_box_blur_region(ScratchArena* scratch,

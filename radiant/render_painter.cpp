@@ -208,7 +208,8 @@ void rc_apply_blend_mode(RasterRenderContext* rdcon, int x0, int y0, int w, int 
 }
 
 void rc_apply_filter(RasterRenderContext* rdcon, float x, float y, float w, float h,
-                     FilterProp* filter, const Bound* clip) {
+                     FilterProp* filter, const Bound* clip,
+                     const BackdropFilterClip* backdrop_clip) {
     // DOM/cascade reads finish on the recording thread; replay reads native graph facts.
     render_filter_prepare_urls(rdcon, filter);
     for (FilterFunction* function = filter ? filter->functions.get() : nullptr; function; function = function->next) {
@@ -218,7 +219,7 @@ void rc_apply_filter(RasterRenderContext* rdcon, float x, float y, float w, floa
         filter, rdcon ? rdcon->raster_scale : 1.0f);
     if (!filter) { log_error("[FILTER_DENSITY] native filter length capture failed"); return; }
     PaintRecordTarget target = rc_record_target(rdcon);
-    paint_record_apply_filter(&target, "rc_apply_filter", x, y, w, h, filter, clip);
+    paint_record_apply_filter(&target, "rc_apply_filter", x, y, w, h, filter, clip, backdrop_clip);
 }
 
 void rc_box_blur_region(RasterRenderContext* rdcon, int rx, int ry, int rw, int rh,

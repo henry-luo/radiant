@@ -1511,20 +1511,17 @@ static void compute_bg_image_size(const BackgroundGeometry* bg, float img_w, flo
         // background-size must not fall into the explicit-size branch below.
         *out_w = img_w;
         *out_h = img_h;
-    } else if (bg->bg_size_type == CSS_VALUE_COVER) {
-        // Scale to cover the entire box, preserving aspect ratio
-        float scale_x = box_w / img_w;
-        float scale_y = box_h / img_h;
-        float scale = (scale_x > scale_y) ? scale_x : scale_y;
-        *out_w = img_w * scale;
-        *out_h = img_h * scale;
-    } else if (bg->bg_size_type == CSS_VALUE_CONTAIN) {
-        // Scale to fit within the box, preserving aspect ratio
-        float scale_x = box_w / img_w;
-        float scale_y = box_h / img_h;
-        float scale = (scale_x < scale_y) ? scale_x : scale_y;
-        *out_w = img_w * scale;
-        *out_h = img_h * scale;
+    } else if (bg->bg_size_type == CSS_VALUE_COVER || bg->bg_size_type == CSS_VALUE_CONTAIN) {
+        // CSS Images 3: the constraint rectangle supplies both axes when there is no natural ratio.
+        *out_w = box_w;
+        *out_h = box_h;
+        if (intrinsic_ratio) {
+            float scale_x = box_w / img_w;
+            float scale_y = box_h / img_h;
+            float scale = bg->bg_size_type == CSS_VALUE_COVER ? max(scale_x, scale_y) : min(scale_x, scale_y);
+            *out_w = img_w * scale;
+            *out_h = img_h * scale;
+        }
     } else if (bg->bg_size_type == CSS_VALUE_AUTO ||
                (bg->bg_size_width_auto && bg->bg_size_height_auto)) {
         // auto auto: use intrinsic size
@@ -1546,11 +1543,11 @@ static void compute_bg_image_size(const BackgroundGeometry* bg, float img_w, flo
         if (w_auto && !h_auto) {
             // auto <height>: width scales proportionally
             *out_h = h;
-            *out_w = intrinsic_ratio ? h * aspect : box_w;
+            *out_w = intrinsic_ratio ? h * aspect : img_w;
         } else if (!w_auto && h_auto) {
             // <width> auto: height scales proportionally
             *out_w = w;
-            *out_h = intrinsic_ratio ? w / aspect : box_h;
+            *out_h = intrinsic_ratio ? w / aspect : img_h;
         } else {
             // Both explicit
             *out_w = w;

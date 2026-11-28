@@ -77,7 +77,7 @@ static DomElement* layout_projection_slot(DomNode* node) {
     return parent && parent->shadow_root_element() ? dom_find_assigned_slot(node) : nullptr;
 }
 
-ViewElement* layout_render_parent(DomNode* node) {
+DomElement* layout_render_parent_element(DomNode* node) {
     if (!node) return nullptr;
     // paint and visual geometry must stop at the top-layer boundary.
     if (layout_is_top_layer_box(node->as_element())) return nullptr;
@@ -90,8 +90,11 @@ ViewElement* layout_render_parent(DomNode* node) {
     }
     DomElement* element = parent ? parent->as_element() : nullptr;
     // Slot and shadow fragment nodes have no formatting box.
-    return lam::view_as_element(element && element->shadow_host_element()
-        ? element->shadow_host_element() : element);
+    return element && element->shadow_host_element() ? element->shadow_host_element() : element;
+}
+
+ViewElement* layout_render_parent(DomNode* node) {
+    return lam::view_as_element(layout_render_parent_element(node));
 }
 
 static DomNode* layout_paint_source_sibling(DomNode* node, bool forward) {

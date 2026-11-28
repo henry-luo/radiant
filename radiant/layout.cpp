@@ -6352,8 +6352,8 @@ void layout_publish_document_geometry(UiContext* ui, DomDocument* doc, bool clea
     }
 }
 
-static bool layout_document_geometry_current(UiContext* ui, DomDocument* doc) {
-    if (!doc->view_tree || !doc->view_tree->root || !doc->view_tree->document_layout ||
+bool layout_document_geometry_current(UiContext* ui, DomDocument* doc) {
+    if (!ui || !doc || !doc->view_tree || !doc->view_tree->root || !doc->view_tree->document_layout ||
         !doc->view_tree->document_layout->valid || (doc->root && doc->root->layout_dirty) ||
         (doc->state && doc->state->needs_reflow))
         return false;

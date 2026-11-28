@@ -1411,6 +1411,7 @@ inline CssBoxSide radiant_css_box_side(CssPropertyCode property) {
     switch (property) {
         case CSS_PROPERTY_RIGHT:
         case CSS_PROPERTY_MARGIN_RIGHT:
+        case CSS_PROPERTY_SCROLL_MARGIN_RIGHT:
         case CSS_PROPERTY_PADDING_RIGHT:
         case CSS_PROPERTY_BORDER_RIGHT:
         case CSS_PROPERTY_BORDER_RIGHT_WIDTH:
@@ -1419,6 +1420,7 @@ inline CssBoxSide radiant_css_box_side(CssPropertyCode property) {
             return CSS_BOX_SIDE_RIGHT;
         case CSS_PROPERTY_BOTTOM:
         case CSS_PROPERTY_MARGIN_BOTTOM:
+        case CSS_PROPERTY_SCROLL_MARGIN_BOTTOM:
         case CSS_PROPERTY_PADDING_BOTTOM:
         case CSS_PROPERTY_BORDER_BOTTOM:
         case CSS_PROPERTY_BORDER_BOTTOM_WIDTH:
@@ -1427,6 +1429,7 @@ inline CssBoxSide radiant_css_box_side(CssPropertyCode property) {
             return CSS_BOX_SIDE_BOTTOM;
         case CSS_PROPERTY_LEFT:
         case CSS_PROPERTY_MARGIN_LEFT:
+        case CSS_PROPERTY_SCROLL_MARGIN_LEFT:
         case CSS_PROPERTY_PADDING_LEFT:
         case CSS_PROPERTY_BORDER_LEFT:
         case CSS_PROPERTY_BORDER_LEFT_WIDTH:
@@ -1737,6 +1740,9 @@ enum CssMaskComponent {
 
 struct MaskLayerOptions {
     lam::Handle<ImageSurface> prepared_image;
+    lam::Own<ImageSurface> svg_viewport;
+    uint64_t prepared_generation;
+    float prepared_width, prepared_height;
     CssMaskComposite composite;
     bool has_image;
     bool luminance;

@@ -1002,8 +1002,8 @@ void calculate_item_intrinsic_sizes(ViewElement* item, FlexContainerLayout* flex
     // they don't have fi (FlexItemProp) allocated - form properties use a union
     // with flex item properties, so form controls store their intrinsic sizes
     // in form->intrinsic_width/height instead.
-    // Check if item has children to measure
-    DomNode* child = item->first_child;
+    // Match the final flex-item flow, including shadow children.
+    DomNode* child = layout_render_child_list(item->as_element());
     if (!child) {
         // No children - check for pseudo-element content (::before/::after)
         // This is critical for icon fonts like FontAwesome which use ::before with content
@@ -1190,7 +1190,7 @@ void calculate_item_intrinsic_sizes(ViewElement* item, FlexContainerLayout* flex
                     if (!nodes) return;
                     // intrinsic contributions use the same flattened boxes as final flex collection.
                     node_count = collect_flex_item_nodes(
-                        lycon, lam::view_as_block(item), child, nodes, capacity, nullptr);
+                        lycon, item_block, nodes, capacity, nullptr);
                 }
             }
             DomNode* c = nodes ? (node_count > 0 ? nodes[0] : nullptr) : child;

@@ -41,13 +41,14 @@ bool layout_element_has_direct_text_content(DomElement* element) {
 }
 
 static int layout_collect_flattened_item_children(
-        LayoutContext* lycon, DomElement* container, DomNode* first_child,
+        LayoutContext* lycon, DomElement* container, DomElement* parent,
         DomNode** nodes, int capacity, const LayoutFlattenedItemPolicy* policy,
         bool allow_skipped_element) {
     if (!container || !nodes || capacity <= 0) return 0;
 
     int count = 0;
-    for (DomNode* child = first_child; child; child = child->next_sibling) {
+    // A slot contributes its projected boxes to the same item order used by paint.
+    for (DomNode* child = layout_paint_first_child(parent); child; child = layout_paint_next(child)) {
         if (lycon->paged && !paged_format_item_active(lycon, container, child)) continue;
         if (child->is_text()) {
             if (policy && policy->include_text &&
@@ -79,7 +80,7 @@ static int layout_collect_flattened_item_children(
             int remaining = capacity - count;
             if (remaining > 0) {
                 count += layout_collect_flattened_item_children(
-                    lycon, container, element->first_child, nodes + count,
+                    lycon, container, element, nodes + count,
                     remaining, policy, false);
             }
             continue;
@@ -91,22 +92,19 @@ static int layout_collect_flattened_item_children(
 
 int layout_collect_flattened_item_nodes(LayoutContext* lycon,
                                         DomElement* container,
-                                        DomNode* first_child,
                                         DomNode** nodes, int capacity,
                                         const LayoutFlattenedItemPolicy* policy) {
     return layout_collect_flattened_item_children(
-        lycon, container, first_child, nodes, capacity, policy, true);
+        lycon, container, container, nodes, capacity, policy, true);
 }
 
-static int layout_count_flattened_item_children(DomNode* first_child,
-                                                bool include_text) {
+int layout_count_flattened_item_nodes(DomElement* container, bool include_text) {
     int count = 0;
-    for (DomNode* child = first_child; child; child = child->next_sibling) {
+    for (DomNode* child = layout_paint_first_child(container); child; child = layout_paint_next(child)) {
         if (child->is_element()) {
             DisplayValue display = layout_resolved_display(child);
             if (display.outer == CSS_VALUE_CONTENTS) {
-                count += layout_count_flattened_item_children(
-                    child->as_element()->first_child, include_text);
+                count += layout_count_flattened_item_nodes(child->as_element(), include_text);
             } else {
                 count++;
             }
@@ -116,11 +114,6 @@ static int layout_count_flattened_item_children(DomNode* first_child,
         }
     }
     return count;
-}
-
-int layout_count_flattened_item_nodes(DomElement* container, bool include_text) {
-    return layout_count_flattened_item_children(
-        container ? container->first_child : nullptr, include_text);
 }
 
 LayoutContainingBlock layout_containing_block_for_view(ViewBlock* block) {
@@ -521,7 +514,7 @@ static bool layout_find_contents_text_edge(DomElement* contents, bool from_start
     if (out_text) *out_text = nullptr;
     if (!contents) return true;
 
-    DomNode* child = from_start ? contents->first_child : contents->last_child;
+    DomNode* child = from_start ? layout_paint_first_child(contents) : layout_paint_last_child(contents);
     while (child) {
         if (child->is_text()) {
             if (layout_text_node_has_content(child)) {
@@ -541,7 +534,7 @@ static bool layout_find_contents_text_edge(DomElement* contents, bool from_start
                 return true;
             }
         }
-        child = from_start ? child->next_sibling : child->prev_sibling;
+        child = from_start ? layout_paint_next(child) : layout_paint_previous(child);
     }
     return true;
 }
@@ -553,8 +546,9 @@ DomNode* layout_adjacent_flattened_text(DomNode* node,
 
     DomNode* current = node;
     DomNode* container_node = static_cast<DomNode*>(container);
+    // A slotted text run is adjacent to its rendered siblings across the slot.
     while (current && current != container_node) {
-        DomNode* sibling = following ? current->next_sibling : current->prev_sibling;
+        DomNode* sibling = following ? layout_paint_next(current) : layout_paint_previous(current);
         while (sibling) {
             if (sibling->is_text()) {
                 if (layout_text_node_has_content(sibling)) return sibling;
@@ -568,11 +562,11 @@ DomNode* layout_adjacent_flattened_text(DomNode* node,
                 }
                 if (edge_text) return edge_text;
             }
-            sibling = following ? sibling->next_sibling : sibling->prev_sibling;
+            sibling = following ? layout_paint_next(sibling) : layout_paint_previous(sibling);
         }
 
-        DomNode* parent = current->parent;
-        if (!parent || parent == container_node || !parent->is_element()) return nullptr;
+        DomElement* parent = layout_render_parent_element(current);
+        if (!parent || parent == container_node) return nullptr;
         DisplayValue parent_display = layout_resolved_display(parent);
         if (parent_display.outer != CSS_VALUE_CONTENTS) return nullptr;
         current = parent;

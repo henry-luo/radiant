@@ -15,7 +15,8 @@ void line_init(LayoutContext* lycon, float left, float right);
 void line_break(LayoutContext* lycon);
 void finalize_block_flow(LayoutContext* lycon, ViewBlock* block, CssEnum display);
 // Forward declarations for static functions
-static void layout_grid_item_final_content_multipass(LayoutContext* lycon, ViewBlock* grid_item);
+static void layout_grid_item_final_content_multipass(LayoutContext* lycon,
+    GridContainerLayout* grid_layout, ViewBlock* grid_item);
 
 static float grid_container_content_size_for_item_percentages(LayoutContext* lycon,
                                                              ViewBlock* grid_container,
@@ -46,33 +47,10 @@ struct GridNodeScratch {
             data = scope.array_zero<DomNode*>((size_t)capacity);
         }
         if (data) {
-            count = collect_grid_item_nodes(
-                lycon, container, container->first_child, data, capacity, initialize);
+            count = collect_grid_item_nodes(lycon, container, data, capacity, initialize);
         }
     }
 };
-
-static float grid_item_percentage_base_from_parent(LayoutContext* lycon, ViewBlock* grid_item) {
-    if (!grid_item) return 0.0f;
-    // CSS Display 3: a contents ancestor does not establish the item's
-    // containing block; find the grid box in the flattened ancestor chain.
-    for (DomNode* ancestor = grid_item->parent; ancestor;
-         ancestor = ancestor->parent) {
-        if (!ancestor->is_element()) continue;
-        DisplayValue display = layout_resolved_display(ancestor);
-        if (display.outer == CSS_VALUE_CONTENTS) continue;
-        if (display.inner != CSS_VALUE_GRID) break;
-        ViewBlock* grid_container = lam::view_as_block(ancestor->as_element());
-        bool horizontal = !layout_block_inline_axis_is_vertical(grid_container);
-        GridItemProp* gi = grid_item_prop(grid_item);
-        // after placement, the area's inline extent owns percentage box edges.
-        if (gi && gi->computed_grid_column_start > 0)
-            return horizontal ? gi->track_area_width : gi->track_area_height;
-        return grid_container_content_size_for_item_percentages(
-            lycon, grid_container, horizontal);
-    }
-    return grid_item->width;
-}
 
 static int grid_inline_baseline_track(GridContainerLayout* grid_layout,
                                       bool prefer_last) {
@@ -645,14 +623,15 @@ void layout_final_grid_content(LayoutContext* lycon, GridContainerLayout* grid_l
             ? grid_layout->source_items[i] : grid_layout->grid_items[i];
         if (!item) continue;
 
-        layout_grid_item_final_content_multipass(lycon, item);
+        layout_grid_item_final_content_multipass(lycon, grid_layout, item);
     }
 
     log_info("FINAL GRID CONTENT LAYOUT END");
     log_leave();
 }
 // Layout final content of a single grid item (multipass version with nested support)
-static void layout_grid_item_final_content_multipass(LayoutContext* lycon, ViewBlock* grid_item) {
+static void layout_grid_item_final_content_multipass(LayoutContext* lycon,
+    GridContainerLayout* grid_layout, ViewBlock* grid_item) {
     if (!grid_item) return;
 
     log_enter();
@@ -661,12 +640,12 @@ static void layout_grid_item_final_content_multipass(LayoutContext* lycon, ViewB
              grid_item->width, grid_item->height,
              grid_item->x, grid_item->y);
 
-    GridItemProp* anonymous = grid_item_prop(grid_item);
-    if (anonymous && anonymous->anonymous_text_runs) {
-        layout_anonymous_text_runs(grid_item, anonymous->anonymous_text_runs,
+    GridItemProp* placement = grid_item_prop(grid_item);
+    if (placement && placement->anonymous_text_runs) {
+        layout_anonymous_text_runs(grid_item, placement->anonymous_text_runs,
             lycon, nullptr, true);
-        anonymous->anonymous_text_origin_x = grid_item->x;
-        anonymous->anonymous_text_origin_y = grid_item->y;
+        placement->anonymous_text_origin_x = grid_item->x;
+        placement->anonymous_text_origin_y = grid_item->y;
         log_leave();
         return;
     }
@@ -679,7 +658,12 @@ static void layout_grid_item_final_content_multipass(LayoutContext* lycon, ViewB
     }
     layout_materialize_pseudo_content(lycon, grid_item);
 
-    float grid_item_percentage_base = grid_item_percentage_base_from_parent(lycon, grid_item);
+    // The grid area supplies the basis even when a slot projects the item here.
+    ViewBlock* grid_container = grid_layout->container;
+    bool horizontal = !layout_block_inline_axis_is_vertical(grid_container);
+    float grid_item_percentage_base = placement && placement->computed_grid_column_start > 0
+        ? (horizontal ? placement->track_area_width : placement->track_area_height)
+        : grid_container_content_size_for_item_percentages(lycon, grid_container, horizontal);
     layout_reresolve_percentage_box(grid_item, grid_item_percentage_base);
     // Update font context to use the grid item's own computed font
     // This ensures text nodes inside the item inherit the correct font-size

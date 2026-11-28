@@ -226,7 +226,35 @@ static void find_elements_by_selector(DomElement* root, const char* tag_name,
     view_geometry_walk_dom_tree(root, network_selector_visitor, &walk);
 }
 
-// Callback for <link rel="stylesheet"> discovery
+static void discover_stylesheet_link(DomElement* link, void* user_data) {
+    DomDocument* doc = (DomDocument*)user_data;
+    const char* href = link->get_attribute("href");
+    if (!href || !radiant_html_has_token(link->get_attribute("rel"), "stylesheet")) return;
+    // this delivery path publishes into the document's stylesheet list.
+    if (dom_shadow_root(link)) return;
+    log_debug("network: discovered stylesheet: %s", href);
+    // the parser loads local styles synchronously; the resource manager owns HTTP delivery.
+    queue_resolved_http_resource(doc, href, RESOURCE_CSS,
+        radiant_html_fetch_priority(link->get_attribute("fetchpriority"), PRIORITY_HIGH), link);
+}
+
+void radiant_discover_inserted_stylesheet_resources(DomDocument* doc) {
+    if (doc->js.mutation_record_overflow) {
+        find_elements_by_selector(doc->root, "link", discover_stylesheet_link, doc);
+        return;
+    }
+    // late links arrive outside the loader's document-wide discovery pass.
+    for (int i = 0; i < doc->js.mutation_record_count; i++) {
+        const DomJsMutationRecord& record = doc->js.mutation_records[i];
+        if (record.kind != DOM_JS_MUTATION_CHILD_INSERT && record.kind != DOM_JS_MUTATION_TREE_REPLACE)
+            continue;
+        DomElement* subtree = record.target ? record.target->as_element() : nullptr;
+        if (subtree && subtree->doc == doc && dom_element_is_connected(subtree))
+            find_elements_by_selector(subtree, "link", discover_stylesheet_link, doc);
+    }
+}
+
+// Callback for <link> discovery during load.
 static void discover_link_callback(DomElement* link, void* user_data) {
     DomDocument* doc = (DomDocument*)user_data;
 
@@ -239,12 +267,7 @@ static void discover_link_callback(DomElement* link, void* user_data) {
     if (!href) return;
 
     if (radiant_html_has_token(rel, "stylesheet")) {
-        log_debug("network: discovered stylesheet: %s", href);
-
-        // Resolve relative URL against document base
-        // Local stylesheets are already loaded synchronously by the document parser.
-        queue_resolved_http_resource(doc, href, RESOURCE_CSS,
-            radiant_html_fetch_priority(link->get_attribute("fetchpriority"), PRIORITY_HIGH), link);
+        discover_stylesheet_link(link, doc);
     }
     else if (radiant_html_has_token(rel, "preload")) {
         // <link rel="preload" href="..." as="...">

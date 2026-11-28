@@ -609,13 +609,12 @@ void layout_grid_container(LayoutContext* lycon, ViewBlock* container, bool intr
 }
 // collect flattened element and text nodes that can become grid items.
 int collect_grid_item_nodes(LayoutContext* lycon, ViewBlock* container,
-                            DomNode* first_child, DomNode** nodes, int capacity,
-                            bool initialize_contents) {
+                            DomNode** nodes, int capacity, bool initialize_contents) {
     LayoutFlattenedItemPolicy policy = {};
     policy.initialize_contents = initialize_contents;
     policy.include_text = layout_collect_flattened_text_item;
     return layout_collect_flattened_item_nodes(
-        lycon, container, first_child, nodes, capacity, &policy);
+        lycon, container, nodes, capacity, &policy);
 }
 
 // Collect grid items from the flattened container children.
@@ -631,8 +630,7 @@ int collect_grid_items(GridContainerLayout* grid_layout, ViewBlock* container, V
         ? (DomNode**)scratch_calloc(&grid_layout->lycon->scratch,
             sizeof(DomNode*) * (size_t)node_capacity) : nullptr;
     int node_count = nodes
-        ? collect_grid_item_nodes(grid_layout->lycon, container,
-            container->first_child, nodes, node_capacity, false) : 0;
+        ? collect_grid_item_nodes(grid_layout->lycon, container, nodes, node_capacity, false) : 0;
     int count = 0;
     ViewBlock* text_item = nullptr;
     for (int node_index = 0; node_index < node_count; node_index++) {

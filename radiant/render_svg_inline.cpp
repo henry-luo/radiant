@@ -591,6 +591,8 @@ static void svg_style_index_tree(SvgStyleContext* style, DomElement* node) {
     for (DomNode* child = node->first_child; child; child = child->next_sibling) {
         if (child->is_element()) svg_style_index_tree(style, child->as_element());
     }
+    // Shadow SVGs share the live host style index, but their roots have no light-child edge.
+    svg_style_index_tree(style, node->shadow_root_element());
 }
 
 static void svg_style_collect_sheets(SvgStyleContext* style, Element* elem) {
@@ -1169,6 +1171,14 @@ static const char* svg_style_ancestor_property_value(SvgInlineRenderContext* ctx
 
 static Element* svg_find_element_id(SvgInlineRenderContext* ctx, const char* id) {
     SvgStyleContext* style = ctx ? (SvgStyleContext*)ctx->style_context : nullptr;
+    DomElement* svg = ctx ? svg_style_node(style, ctx->svg_root) : nullptr;
+    DomNode* source_root = dom_source_tree_root(svg);
+    DomElement* root = source_root ? source_root->as_element() : nullptr;
+    // An inline SVG in a shadow tree can only resolve fragment IDs in that source tree.
+    if (root && root->shadow_host_element()) {
+        DomElement* target = dom_find_source_element_by_id(root, id);
+        return target ? dom_element_to_element(target) : nullptr;
+    }
     DomElement* node = style && style->document
         ? dom_find_element_by_id(style->document->root, id) : nullptr;
     // live DOM links retain non-layout definitions even when a synthetic
@@ -7931,27 +7941,21 @@ static void render_svg_to_display_list_primitives(Element* svg_element, float vi
     if (!viewbox_attr) viewbox_attr = get_svg_attr(svg_element, "viewbox");
     SvgViewBox vb = svg_parse_viewbox(viewbox_attr);
 
-    // implicit viewBox: when an SVG has no viewBox but has explicit width/height
-    // attributes, browsers treat the intrinsic dims as an implicit viewBox so
-    // that content scales to fit the rendered viewport (this matches the way
-    // browsers paint <img src=svg> at its CSS box size, and avoids leaving the
-    // canvas mostly empty when SVG intrinsic size differs from the viewport).
+    // A definite SVG image size defines the implicit viewBox when it is scaled
+    // to another viewport. Percentage axes instead resolve in that viewport.
     DomDocument* host_document = g_svg_active_rdcon && g_svg_active_rdcon->ui_context
         ? g_svg_active_rdcon->ui_context->document : nullptr;
     // the shared host context exists only for an SVG found in the host index
     bool inline_root = shared_style || (host_document && dom_find_element_for_source(host_document->root, svg_element));
     if (!inline_root && !vb.has_viewbox && viewport_width > 0 && viewport_height > 0) {
-        const char* w_attr = get_svg_attr(svg_element, "width");
-        const char* h_attr = get_svg_attr(svg_element, "height");
-        if (w_attr && *w_attr && h_attr && *h_attr) {
-            float intrinsic_w = parse_svg_length(w_attr, 0.0f);
-            float intrinsic_h = parse_svg_length(h_attr, 0.0f);
-            if (intrinsic_w > 0 && intrinsic_h > 0 &&
-                (intrinsic_w != viewport_width || intrinsic_h != viewport_height)) {
-                vb.min_x = 0;  vb.min_y = 0;
-                vb.width = intrinsic_w;  vb.height = intrinsic_h;
-                vb.has_viewbox = true;
-            }
+        SvgIntrinsicSize intrinsic = calculate_svg_intrinsic_size(svg_element);
+        if (intrinsic.has_intrinsic_width && intrinsic.has_intrinsic_height &&
+            intrinsic.width > 0.0f && intrinsic.height > 0.0f &&
+            (intrinsic.width != viewport_width || intrinsic.height != viewport_height)) {
+            vb.min_x = vb.min_y = 0.0f;
+            vb.width = intrinsic.width;
+            vb.height = intrinsic.height;
+            vb.has_viewbox = true;
         }
     }
 

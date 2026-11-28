@@ -1863,6 +1863,10 @@ typedef void (*DomRangeRectCb)(float x, float y, float w, float h, void* userdat
 void dom_range_for_each_rect(DomRange* range, UiContext* uicon,
     DomRangeRectCb cb, void* userdata);
 
+// CSSOM client rectangles include the transforms of each fragment and its ancestors.
+void dom_range_for_each_client_rect(DomRange* range, UiContext* uicon,
+    DomRangeRectCb cb, void* userdata);
+
 // Variant of dom_range_for_each_rect that emits rects only for the given
 // text node (`target_text`). Used by the inline text painter so the
 // selection background can be drawn per-fragment immediately before the

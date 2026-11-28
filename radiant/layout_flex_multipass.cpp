@@ -1566,10 +1566,12 @@ static void layout_flex_item_content_pass(LayoutContext* lycon, ViewBlock* flex_
         }
 
         bool laid_out_multicol = false;
-        DomNode* child = flex_item->first_child;
+        DomElement* item_element = flex_item->as_element();
+        // A flex item's normal flow uses the same rendered child list as block flow.
+        DomNode* child = layout_render_child_list(item_element);
         if (child) {
             // IMPORTANT: Skip anonymous elements (::anon-table, ::anon-tr) created by
-            DomNode* rst = flex_item->first_child;
+            DomNode* rst = child;
             do {
                 if (rst->is_element()) {
                     DomElement* re = rst->as_element();
@@ -1582,9 +1584,9 @@ static void layout_flex_item_content_pass(LayoutContext* lycon, ViewBlock* flex_
             // CSS 2.1 §17.2.1: When a flex item has been blockified from a table-internal
             if (flex_item->display.inner == CSS_VALUE_FLOW ||
                 flex_item->display.inner == CSS_VALUE_FLOW_ROOT) {
-                DomElement* flex_elem = flex_item->as_element();
-                if (flex_elem && wrap_orphaned_table_children(lycon, flex_elem)) {
-                    child = flex_item->first_child;  // re-get after wrapping inserted anon elements
+                DomElement* shadow = item_element->shadow_root_element();
+                if (wrap_orphaned_table_children(lycon, shadow ? shadow : item_element)) {
+                    child = layout_render_child_list(item_element);
                 }
             }
 
@@ -1619,8 +1621,9 @@ static void layout_flex_item_content_pass(LayoutContext* lycon, ViewBlock* flex_
         flex_item->content_height = content_end - content_y_offset;
         layout_finalize_line_clamp(lycon, flex_item);
     }
+    DomNode* rendered_child = layout_render_child_list(flex_item->as_element());
     if (flex_item_vertical && !canonical_vertical_flow && flex_item->display.inner == CSS_VALUE_FLOW &&
-        flex_item->first_child) {
+        rendered_child) {
         BoxMetrics item_box = layout_box_metrics(flex_item);
         float surrogate_inline_origin = item_box.border.top + item_box.padding.top;
         float physical_inline_origin = surrogate_inline_origin;
@@ -1630,7 +1633,7 @@ static void layout_flex_item_content_pass(LayoutContext* lycon, ViewBlock* flex_
             : surrogate_block_origin;
         bool center_button_block_axis = layout_form_control_is_button(flex_item);
         layout_map_vertical_writing_text_geometry(
-            static_cast<View*>(flex_item->first_child), flex_item_writing_mode,
+            static_cast<View*>(rendered_child), flex_item_writing_mode,
             flex_item->width,
             layout_content_size_from_border_box(flex_item, flex_item->height, false),
             lycon->block.line_height,
@@ -1670,7 +1673,9 @@ void layout_final_flex_content(LayoutContext* lycon, ViewBlock* flex_container) 
     FlexContainerLayout* flex = lycon->flex_container;
 
     bool has_text_content = false;
-    DomNode* text_child = flex_container->first_child;
+    // A shadow host's text must use the collected runs so hidden light text never
+    // participates in the direct-source fast path.
+    DomNode* text_child = flex_container->shadow_root_element() ? nullptr : flex_container->first_child.get();
     while (text_child && !has_text_content) {
         has_text_content = layout_text_node_has_content(text_child);
         text_child = text_child->next_sibling;

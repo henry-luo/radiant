@@ -64,9 +64,34 @@ Rect render_media_positioned_rect(const EmbedStyle* embed, Rect viewport, float 
                 !set || embed->object_position_y_is_percent, scale), width, height};
 }
 
+bool render_media_draw_svg_picture(RdtPicture* picture, ImageSurface* target,
+        float viewport_width, float viewport_height) {
+    if (!picture || !target || !target->pixels || target->width <= 0 || target->height <= 0 ||
+        !isfinite(viewport_width) || !isfinite(viewport_height) ||
+        viewport_width <= 0.0f || viewport_height <= 0.0f) return false;
+    RdtPicture* copy = rdt_picture_dup(picture);
+    if (!copy) return false;
+    RdtVector vec = {};
+    rdt_vector_init(&vec, (uint32_t*)target->pixels, target->width, target->height,
+        target->pitch / (int)sizeof(uint32_t)); // INT_CAST_OK: byte stride converted to physical pixels.
+    bool ready = vec.impl != nullptr;
+    if (ready) {
+        int saved_clip_depth = rdt_clip_save_depth();
+        // the SVG viewport is in CSS coordinates even when its pixel extent was rounded up.
+        rdt_picture_set_size(copy, viewport_width, viewport_height);
+        RdtMatrix scale = rdt_matrix_scale(target->width / viewport_width, target->height / viewport_height);
+        rdt_picture_draw(&vec, copy, 255, &scale);
+        rdt_clip_restore_depth(saved_clip_depth);
+        rdt_vector_destroy(&vec);
+    }
+    rdt_picture_free(copy);
+    return ready;
+}
+
 bool render_media_rasterize_svg_picture(ImageSurface* surface, int target_width,
                                         int target_height) {
-    if (!surface || !surface->pic || target_width <= 0 || target_height <= 0) {
+    if (!surface || !surface->pic || target_width <= 0 || target_height <= 0 ||
+        target_width > INT_MAX / 4 || (size_t)target_height > SIZE_MAX / 4 / (size_t)target_width) {
         return false;
     }
     if (surface->pixels &&
@@ -75,28 +100,18 @@ bool render_media_rasterize_svg_picture(ImageSurface* surface, int target_width,
         return true;
     }
 
-    uint32_t* pixels = (uint32_t*)mem_alloc(
-        (size_t)target_width * (size_t)target_height * sizeof(uint32_t),
-        MEM_CAT_RENDER);
+    uint32_t* pixels = (uint32_t*)mem_calloc((size_t)target_width * (size_t)target_height,
+        sizeof(uint32_t), MEM_CAT_RENDER);
     if (!pixels) return false;
-    memset(pixels, 0, (size_t)target_width * (size_t)target_height * sizeof(uint32_t));
-
-    RdtVector tmp_vec = {};
-    rdt_vector_init(&tmp_vec, pixels, (uint32_t)target_width, (uint32_t)target_height,
-                    (uint32_t)target_width); // INT_CAST_OK: target dimensions are validated positive raster pixels.
-    int saved_clip_depth = rdt_clip_save_depth();
-
-    // Intentional local/offscreen draw: this rasterizes an SVG resource into
-    // its ImageSurface cache, outside the live RasterRenderContext painter pipeline.
-    RdtPicture* pic = rdt_picture_dup(surface->pic);
-    if (pic) {
-        rdt_picture_set_size(pic, (float)target_width, (float)target_height);
-        rdt_picture_draw(&tmp_vec, pic, 255, nullptr);
-        rdt_picture_free(pic);
+    ImageSurface target = {};
+    target.width = target_width;
+    target.height = target_height;
+    target.pitch = target_width * 4;
+    target.pixels = pixels;
+    if (!render_media_draw_svg_picture(surface->pic, &target, (float)target_width, (float)target_height)) {
+        mem_free(pixels);
+        return false;
     }
-
-    rdt_clip_restore_depth(saved_clip_depth);
-    rdt_vector_destroy(&tmp_vec);
 
     image_surface_adopt_pixels(surface, pixels);
     surface->decoded_width = target_width;

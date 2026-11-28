@@ -1090,8 +1090,36 @@ static int selected_text_start_byte(const DomRange* range, const DomText* text) 
     return range->start_byte_offset;
 }
 
+struct RangeRectTarget {
+    DomRangeRectCb callback;
+    void* data;
+    bool client;
+};
+
+static void emit_range_rect(View* view, Rect rect, bool in_viewport,
+        const RangeRectTarget& output) {
+    if (output.client) {
+        // glyph rectangles start in the containing block; the client frame starts at the view.
+        RdtLogicalPoint origin = {view->x, view->y};
+        if (in_viewport) origin = view_geometry_local_to_block_viewport(view, origin);
+        RdtMatrix frame;
+        Bound bounds;
+        if (!view_get_client_matrix(view, &frame) ||
+            !rdt_matrix_project_rect_bounds(&frame,
+                rect.x - origin.x, rect.y - origin.y,
+                rect.x - origin.x + rect.width, rect.y - origin.y + rect.height,
+                &bounds.left, &bounds.top, &bounds.right, &bounds.bottom)) return;
+        rect = {bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top};
+    } else if (!in_viewport) {
+        RdtLogicalPoint point = view_geometry_local_to_block_viewport(view, {rect.x, rect.y});
+        rect.x = point.x;
+        rect.y = point.y;
+    }
+    output.callback(rect.x, rect.y, rect.width, rect.height, output.data);
+}
+
 static void emit_selected_text_rect(DomText* text, TextRect* rect, int byte_start, int byte_end,
-                                    UiContext* uicon, bool pdf_fallback, DomRangeRectCb cb, void* userdata) {
+                                    UiContext* uicon, bool pdf_fallback, const RangeRectTarget& output) {
     int start = max(byte_start, rect->start_index);
     int end = min(byte_end, rect->start_index + rect->length);
     if (start >= end) return;
@@ -1120,37 +1148,32 @@ static void emit_selected_text_rect(DomText* text, TextRect* rect, int byte_star
             bounds = {rect->x, rect->y + fminf(first, last) * rect->height,
                 rect->width, fabsf(last - first) * rect->height};
         }
-        RdtLogicalPoint point = view_geometry_local_to_block_viewport(static_cast<View*>(text), {bounds.x, bounds.y});
-        cb(point.x, point.y, bounds.width, bounds.height, userdata);
+        emit_range_rect(text, bounds, false, output);
         return;
     }
     float x0 = range_rect_x(uicon, text, rect, start, pdf_fallback);
     float x1 = range_rect_x(uicon, text, rect, end, pdf_fallback);
-    RdtLogicalPoint point = view_geometry_local_to_block_viewport(
-        static_cast<View*>(text), {min(x0, x1), rect->y});
-    cb(point.x, point.y, fabsf(x1 - x0), rect->height, userdata);
+    emit_range_rect(text, {min(x0, x1), rect->y, fabsf(x1 - x0), rect->height}, false, output);
 }
 
 static void emit_text_rects(DomText* text, int byte_start, int byte_end,
                             TextRect* target_rect, UiContext* uicon,
-                            bool pdf_fallback, DomRangeRectCb cb,
-                            void* userdata) {
+                            bool pdf_fallback, const RangeRectTarget& output) {
     for (TextRect* rect = text ? text->rect : NULL; rect; rect = rect->next) {
         if (target_rect && rect != target_rect) continue;
         if (rect->bidi_runs) {
             for (TextRect* run = rect->bidi_runs; run; run = run->next) {
                 TextRect projection = *run;
                 projection.x += rect->x; projection.y += rect->y;
-                emit_selected_text_rect(text, &projection, byte_start, byte_end, uicon, pdf_fallback, cb, userdata);
+                emit_selected_text_rect(text, &projection, byte_start, byte_end, uicon, pdf_fallback, output);
             }
-        } else emit_selected_text_rect(text, rect, byte_start, byte_end, uicon, pdf_fallback, cb, userdata);
+        } else emit_selected_text_rect(text, rect, byte_start, byte_end, uicon, pdf_fallback, output);
         if (target_rect) break;
     }
 }
 
-extern "C" void dom_range_for_each_rect(DomRange* range, UiContext* uicon,
-    DomRangeRectCb cb, void* userdata) {
-    if (!range || !cb) return;
+static void range_for_each_rect(DomRange* range, UiContext* uicon, const RangeRectTarget& output) {
+    if (!range || !output.callback) return;
     if (!range->layout_valid && !dom_range_resolve_layout(range)) return;
 
     View* sv = static_cast<View*>(range->start_view);
@@ -1163,7 +1186,7 @@ extern "C" void dom_range_for_each_rect(DomRange* range, UiContext* uicon,
         float w = 0.0f;
         float h = range->start_height;
         collapsed_caret_shape_rect(range, &x, &y, &w, &h);
-        cb(x, y, w, h, userdata);
+        emit_range_rect(sv, {x, y, w, h}, true, output);
         return;
     }
 
@@ -1177,8 +1200,7 @@ extern "C" void dom_range_for_each_rect(DomRange* range, UiContext* uicon,
         if (!sr || !er) return;
 
         emit_text_rects(t, selected_text_start_byte(range, t),
-                        range->end_byte_offset, NULL, uicon, true,
-                        cb, userdata);
+                        range->end_byte_offset, NULL, uicon, true, output);
         return;
     }
 
@@ -1186,7 +1208,7 @@ extern "C" void dom_range_for_each_rect(DomRange* range, UiContext* uicon,
         DomText* t = lam::dom_require_text(sv);
         emit_text_rects(t, selected_text_start_byte(range, t),
             (int)(t->length > 0 ? t->length : 0), // INT_CAST_OK: text layout offsets are byte indexes.
-            NULL, uicon, true, cb, userdata);
+            NULL, uicon, true, output);
     }
 
     DomText* cur = sv->is_text()
@@ -1195,15 +1217,24 @@ extern "C" void dom_range_for_each_rect(DomRange* range, UiContext* uicon,
     while (cur && static_cast<View*>(cur) != ev && --safety > 0) {
         emit_text_rects(cur, 0,
             (int)(cur->length > 0 ? cur->length : 0), // INT_CAST_OK: text layout offsets are byte indexes.
-            NULL, uicon, true, cb, userdata);
+            NULL, uicon, true, output);
         cur = dom_range_next_text_after_any(static_cast<DomNode*>(cur));
     }
 
     if (ev->is_text()) {
         DomText* t = lam::dom_require_text(ev);
-        emit_text_rects(t, 0, range->end_byte_offset, NULL, uicon, true,
-                        cb, userdata);
+        emit_text_rects(t, 0, range->end_byte_offset, NULL, uicon, true, output);
     }
+}
+
+extern "C" void dom_range_for_each_rect(DomRange* range, UiContext* uicon,
+    DomRangeRectCb cb, void* userdata) {
+    range_for_each_rect(range, uicon, {cb, userdata, false});
+}
+
+extern "C" void dom_range_for_each_client_rect(DomRange* range, UiContext* uicon,
+    DomRangeRectCb cb, void* userdata) {
+    range_for_each_rect(range, uicon, {cb, userdata, true});
 }
 
 // Variant: emit selection rects only for the given text view (DomText).
@@ -1236,8 +1267,7 @@ extern "C" void dom_range_for_each_rect_in_text_rect(DomRange* range,
     int bo_lo = 0;
     int bo_hi = 0;
     if (!dom_range_text_byte_span(range, target_text, &bo_lo, &bo_hi)) return;
-    emit_text_rects(target_text, bo_lo, bo_hi, target_rect, uicon, false,
-                    cb, userdata);
+    emit_text_rects(target_text, bo_lo, bo_hi, target_rect, uicon, false, {cb, userdata, false});
 }
 
 extern "C" bool dom_range_text_byte_span(DomRange* range,
