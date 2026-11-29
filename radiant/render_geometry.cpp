@@ -116,6 +116,23 @@ Rect render_geometry_block_border_rect(const BlockBlot* parent_block,
     return rect;
 }
 
+bool render_geometry_project_backdrop_box(BackdropFilterClip* box, const RdtMatrix* transform,
+                                          Rect* projected) {
+    if (!box->active()) return false;
+    *projected = box->border;
+    if (!transform) return true;
+    float left, top, right, bottom;
+    const Rect& border = box->border;
+    if (!rdt_matrix_inverse(transform, &box->inverse) ||
+        !rdt_matrix_project_rect_bounds(transform, border.x, border.y,
+            border.x + border.width, border.y + border.height, &left, &top, &right, &bottom)) {
+        return false;
+    }
+    box->transformed = true;
+    *projected = {left, top, right - left, bottom - top};
+    return true;
+}
+
 Rect render_geometry_block_content_rect(const BlockBlot* parent_block,
                                         const ViewBlock* block,
                                         float scale) {

@@ -52,7 +52,7 @@ void layout_absolute_children_in_context(LayoutContext* lycon, ViewBlock* contai
     }
     LayoutFlattenedItemPolicy policy = {};
     int count = layout_collect_flattened_item_nodes(lycon, container,
-        container->first_child, nodes, capacity, &policy);
+        nodes, capacity, &policy);
     for (int index = 0; index < count; index++) {
         DomNode* child = nodes[index];
         ViewBlock* child_block = lam::view_as_block(child->as_element());

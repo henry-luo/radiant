@@ -139,7 +139,7 @@ static int ruby_collect_nodes(RubyBuildContext* context, DomElement* element,
     policy.include_text = ruby_include_text;
     policy.initialize_contents = context->initialize_contents;
     return layout_collect_flattened_item_nodes(context->layout, element,
-        element->first_child, *result, capacity, &policy);
+        *result, capacity, &policy);
 }
 
 static CssEnum ruby_node_role(DomNode* node) {

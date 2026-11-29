@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "layout.hpp"
 
 #include "lib/math_checked.hpp"
 #include "lib/math_utils.h"
@@ -150,7 +151,7 @@ struct MaskLayerSampling {
     int width, height;
     BackgroundTilePlan tiles;
     Rect clip;
-    MaskLayerOptions options;
+    lam::Up<const MaskLayerOptions> options;
     const RdtGradientStop* stops;
     int stop_count;
     GradientType gradient;
@@ -168,6 +169,36 @@ static Rect mask_box(const CssMaskPaint& mask, CssEnum box) {
     if (box == CSS_VALUE_CONTENT_BOX) return mask.content_box;
     if (box == CSS_VALUE_PADDING_BOX) return mask.padding_box;
     return mask.border_box;
+}
+
+bool render_css_mask_tile_plan(const CssMaskPaint& mask, int index, const ImageSurface* source,
+        BackgroundTilePlan* tiles, Rect* clip) {
+    const BackgroundLayer& layer = mask.style->image(index);
+    Rect origin = mask_box(mask, layer.bg_origin);
+    Rect coverage = mask_box(mask, layer.bg_clip);
+    if (clip) *clip = coverage;
+    float width = origin.width, height = origin.height;
+    bool ratio = false;
+    if (source) {
+        float density = layout_css_image_density(source, layer.image_resolution);
+        if (source->format == IMAGE_FORMAT_SVG) {
+            ReplacedIntrinsicFacts facts = {};
+            layout_replaced_image_facts(&facts, source, true, density);
+            layout_replaced_default_object_size(&facts, width, height, &width, &height);
+            ratio = facts.has_natural_aspect_ratio;
+        } else {
+            width = source->width / density;
+            height = source->height / density;
+            ratio = true;
+        }
+    }
+    // decoder extents are not natural dimensions for an SVG with percentage axes.
+    if (!compute_background_tile_plan(&layer, origin, mask.style->options(index).no_clip ? origin : coverage,
+            width, height, tiles, 1.0f, ratio)) return false;
+    // Spaced repeats anchor at the origin once more than one tile fits.
+    if (tiles->repeat_x == CSS_VALUE_SPACE && tiles->end_col > 0) tiles->origin_x = origin.x;
+    if (tiles->repeat_y == CSS_VALUE_SPACE && tiles->end_row > 0) tiles->origin_y = origin.y;
+    return true;
 }
 
 static float mask_color_alpha(uint32_t color, bool luminance, bool premultiplied) {
@@ -222,14 +253,16 @@ static void prepare_mask_gradient(MaskLayerSampling* sample, const BackgroundLay
         first = render_gradient_average_color(stops, sample->stop_count);
         sample->solid_gradient = true;
     }
-    if (sample->solid_gradient) sample->solid_alpha = mask_color_alpha(first.c, sample->options.luminance, false);
+    if (sample->solid_gradient) sample->solid_alpha = mask_color_alpha(first.c, sample->options->luminance, false);
 }
 
 static MaskLayerSampling prepare_mask_layer(const CssMaskPaint& mask, int index, RdtGradientStop* stops) {
     MaskLayerSampling sample = {};
     const BackgroundLayer& layer = mask.style->image(index);
-    sample.options = mask.style->options(index);
-    const ImageSurface* image = image_surface_lookup(sample.options.prepared_image);
+    const MaskLayerOptions& options = mask.style->options(index);
+    sample.options = lam::up(&options);
+    const ImageSurface* source = image_surface_lookup(options.prepared_image);
+    const ImageSurface* image = source && source->format == IMAGE_FORMAT_SVG ? options.svg_viewport.get() : source;
     if (image && image->pixels) {
         sample.width = image->decoded_width > 0 ? image->decoded_width : image->width;
         sample.height = image->decoded_height > 0 ? image->decoded_height : image->height;
@@ -237,15 +270,7 @@ static MaskLayerSampling prepare_mask_layer(const CssMaskPaint& mask, int index,
     bool bitmap = sample.width > 0 && sample.height > 0;
     MaskGradientSource gradient = mask_gradient_source(layer);
     if (!bitmap && (!gradient.stops || !stops)) return sample;
-    Rect origin = mask_box(mask, layer.bg_origin);
-    sample.clip = mask_box(mask, layer.bg_clip);
-    float density = bitmap ? layout_css_image_density(image, layer.image_resolution) : 1.0f;
-    if (!compute_background_tile_plan(&layer, origin, sample.options.no_clip ? origin : sample.clip,
-            bitmap ? image->width / density : origin.width, bitmap ? image->height / density : origin.height,
-            &sample.tiles, 1.0f, bitmap)) return sample;
-    // spaced repeats are anchored at the origin once more than one tile fits.
-    if (sample.tiles.repeat_x == CSS_VALUE_SPACE && sample.tiles.end_col > 0) sample.tiles.origin_x = origin.x;
-    if (sample.tiles.repeat_y == CSS_VALUE_SPACE && sample.tiles.end_row > 0) sample.tiles.origin_y = origin.y;
+    if (!render_css_mask_tile_plan(mask, index, bitmap ? source : nullptr, &sample.tiles, &sample.clip)) return sample;
     if (bitmap) sample.image = image;
     else prepare_mask_gradient(&sample, layer, gradient, stops);
     return sample;
@@ -283,13 +308,13 @@ static float mask_gradient_position(const MaskLayerSampling& sample, float x, fl
 static float mask_layer_alpha(const MaskLayerSampling& sample, float x, float y) {
     if (!sample.image && !sample.stops) return 0.0f;
     const Rect& clip = sample.clip;
-    if (!sample.options.no_clip &&
+    if (!sample.options->no_clip &&
         (x < clip.x || y < clip.y || x >= clip.x + clip.width || y >= clip.y + clip.height)) return 0.0f;
     const BackgroundTilePlan& tiles = sample.tiles;
     float u = mask_tile_coordinate(x, tiles.origin_x, tiles.tile_w, tiles.space_gap_x, tiles.repeat_x, tiles.end_col);
     float v = mask_tile_coordinate(y, tiles.origin_y, tiles.tile_h, tiles.space_gap_y, tiles.repeat_y, tiles.end_row);
     if (u < 0.0f || v < 0.0f) return 0.0f;
-    bool luminance = sample.options.luminance;
+    bool luminance = sample.options->luminance;
     if (sample.image) {
         // convert a straight source before filtering so luminance includes alpha exactly once.
         uint32_t pixel = render_pixel_sample_bilinear((const uint8_t*)sample.image->pixels,
@@ -312,7 +337,7 @@ static float composite_mask_alpha(const CssMaskPaint& mask, const MaskLayerSampl
     // the last layer has no destination. Each layer above it sees the isolated result so far.
     for (int index = bottom - 1; index >= 0; --index) {
         float source = mask_layer_alpha(layers[index], x, y);
-        switch (layers[index].options.composite) {
+        switch (layers[index].options->composite) {
             case CssMaskComposite::Add: alpha = source + alpha * (1.0f - source); break;
             case CssMaskComposite::Subtract: alpha = source * (1.0f - alpha); break;
             case CssMaskComposite::Intersect: alpha *= source; break;

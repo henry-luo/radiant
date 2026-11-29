@@ -362,6 +362,12 @@ void view_release_border_image(ViewTree* tree, BorderProp* border) {
 
 void view_release_mask_images(ViewTree* tree, MaskProp* mask) {
     if (!mask) return;
+    int count = mask->layers ? mask->image_count : min(mask->image_count, 1);
+    for (int index = 0; index < count; ++index) {
+        MaskLayerOptions& layer = mask->options(index);
+        image_surface_destroy(layer.svg_viewport);
+        layer.svg_viewport = nullptr;
+    }
     view_release_background_images(tree, &mask->images);
     view_pool_free(tree, mask->layers);
 }

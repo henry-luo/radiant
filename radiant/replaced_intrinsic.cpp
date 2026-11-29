@@ -37,7 +37,7 @@ float layout_replaced_image_density(const DomElement* block) {
         ? block->embedp()->content_image_resolution : 1.0f;
 }
 
-void layout_replaced_image_facts(ReplacedIntrinsicFacts* facts, ImageSurface* image,
+void layout_replaced_image_facts(ReplacedIntrinsicFacts* facts, const ImageSurface* image,
         bool from_image, float density) {
     if (!facts || !image) return;
     if (!isfinite(density) || density <= 0.0f) return;

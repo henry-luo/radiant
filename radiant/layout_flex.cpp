@@ -1554,8 +1554,7 @@ static void flex_apply_explicit_axis_size(ViewElement* item, bool horizontal) {
 }
 
 int collect_flex_item_nodes(LayoutContext* lycon, ViewBlock* container,
-                                   DomNode* first_child, DomNode** nodes,
-                                   int capacity, DomElement* rendered_legend) {
+                            DomNode** nodes, int capacity, DomElement* rendered_legend) {
     LayoutFlattenedItemPolicy policy = {};
     policy.include_text = layout_collect_flattened_text_item;
     policy.skipped_element = lam::up(rendered_legend);
@@ -1564,7 +1563,7 @@ int collect_flex_item_nodes(LayoutContext* lycon, ViewBlock* container,
     // current style so equivalent flex measurements can reuse its contribution.
     policy.reset_styles_resolved = false;
     return layout_collect_flattened_item_nodes(
-        lycon, container, first_child, nodes, capacity, &policy);
+        lycon, container, nodes, capacity, &policy);
 }
 
 IntrinsicSizes flex_measure_intrinsic_item_widths(
@@ -1586,7 +1585,7 @@ IntrinsicSizes flex_measure_intrinsic_item_widths(
     if (!nodes) return sizes;
 
     int node_count = collect_flex_item_nodes(
-        lycon, container, container->first_child, nodes, capacity, nullptr);
+        lycon, container, nodes, capacity, nullptr);
     lycon->font = container_font;
     lycon->view = lam::up(static_cast<View*>(container));
     auto accumulate_item = [&](const IntrinsicSizes& contribution) {
@@ -1678,9 +1677,8 @@ int collect_and_prepare_flex_items(LayoutContext* lycon,
         ? (DomNode**)scratch_calloc(&lycon->scratch,
             (size_t)flex_layout->allocated_items * sizeof(DomNode*)) : nullptr;
     int flex_node_count = flex_nodes
-        ? collect_flex_item_nodes(lycon, container, container->first_child,
-                                  flex_nodes, flex_layout->allocated_items,
-                                  rendered_legend) : 0;
+        ? collect_flex_item_nodes(lycon, container, flex_nodes,
+                                  flex_layout->allocated_items, rendered_legend) : 0;
     for (int node_index = 0; node_index < flex_node_count; node_index++) {
         DomNode* child = flex_nodes[node_index];
         // CSS Flexbox §4 creates anonymous items for participating text; flattened

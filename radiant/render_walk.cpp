@@ -92,6 +92,10 @@ static bool render_walk_block_effect_group(ViewBlock* block, float abs_x, float 
     group->filter = lam::up(has_filter ? block->filter_prop() : NULL);
     group->backdrop = has_backdrop_filter;
     group->backdrop_filter = lam::up(has_backdrop_filter ? block->backdrop_filter_prop() : NULL);
+    if (has_backdrop_filter) {
+        group->backdrop_clip = render_effect_backdrop_box(block,
+            {abs_x, abs_y, block->width, block->height}, 1.0f);
+    }
     group->shadow = has_shadow;
     if (has_mask) {
         // export captures the same subtree mask before opacity composites the flattened children.

@@ -886,6 +886,12 @@ static bool intrinsic_has_inline_size_keyword(ViewBlock* block) {
 static bool intrinsic_percentage_width_is_indefinite(LayoutContext* lycon, DomElement* element);
 static bool intrinsic_width_query_is_content_only(DomElement* element);
 
+static ViewBlock* intrinsic_parent_box(DomElement* element) {
+    // A shadow fragment has no box and cannot establish a percentage basis.
+    DomElement* parent = layout_render_parent(element);
+    return parent ? lam::unsafe_view_block_element_storage(parent) : nullptr;
+}
+
 struct IntrinsicHorizontalBoxEdges {
     float padding_start;
     float padding_end;
@@ -930,8 +936,7 @@ static IntrinsicHorizontalBoxEdges intrinsic_horizontal_box_edges(
 static bool intrinsic_percentage_width_is_indefinite(LayoutContext* lycon, DomElement* element) {
     if (!lycon) return false;
     if (lycon->block.parent && lycon->block.parent->content_width < 0.0f) return true;
-    ViewBlock* parent = element && element->parent_element()
-        ? lam::unsafe_view_block_element_storage(element->parent_element()) : nullptr;
+    ViewBlock* parent = intrinsic_parent_box(element);
     // a provisional used width is not a percentage basis while its own inline contribution is being measured.
     if (!parent || !parent->measuring_intrinsic_width() ||
         layout_block_inline_axis_is_vertical(parent)) return false;
@@ -3102,7 +3107,7 @@ static void intrinsic_materialize_pseudo_content(LayoutContext* lycon, DomElemen
 
 static void intrinsic_prepare_anonymous_table_children(LayoutContext* lycon,
         DomElement* element) {
-    if (!lycon || !element || !element->first_child) return;
+    if (!lycon || !layout_render_child_list(element)) return;
 
     DisplayValue display = layout_resolved_display((void*)element);
     if (layout_display_is_table_structure(display.inner)) return;
@@ -3111,7 +3116,8 @@ static void intrinsic_prepare_anonymous_table_children(LayoutContext* lycon,
     // contributions. Layout creates them before flowing content; intrinsic sizing
     // must do the same before walking children, otherwise column measurement can
     // miss the anonymous table's border-spacing and row/cell structure.
-    wrap_orphaned_table_children(lycon, element);
+    DomElement* shadow = element->shadow_root_element();
+    wrap_orphaned_table_children(lycon, shadow ? shadow : element);
 }
 
 static float intrinsic_parent_definite_height(LayoutContext* lycon) {
@@ -4174,8 +4180,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
         resolved_width_view->block()->given_width_type != CSS_VALUE_AUTO &&
         resolved_width_view->block()->given_width_type != CSS_VALUE__UNDEF &&
         !has_intrinsic_preferred_width;
-    ViewBlock* intrinsic_parent = element->parent && element->parent->is_element()
-        ? lam::unsafe_view_block_element_storage(element->parent->as_element()) : nullptr;
+    ViewBlock* intrinsic_parent = intrinsic_parent_box(element);
     bool parent_has_intrinsic_width = intrinsic_has_inline_size_keyword(intrinsic_parent);
     bool parent_has_auto_inline_width = intrinsic_parent_has_auto_inline_width(intrinsic_parent);
     // Percentage widths resolve as auto during intrinsic sizing; their temporary
@@ -4407,8 +4412,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
 
     if (aspect_ratio > 0) {
         float height = -1;
-        ViewBlock* aspect_parent = element->parent && element->parent->is_element()
-            ? lam::unsafe_view_block_element_storage(element->parent->as_element()) : nullptr;
+        ViewBlock* aspect_parent = intrinsic_parent;
         bool parent_has_intrinsic_inline_size = intrinsic_has_inline_size_keyword(aspect_parent);
         bool parent_has_abspos_auto_inline_size = aspect_parent &&
             layout_view_is_abs_or_fixed(aspect_parent) && aspect_parent->blk &&
@@ -5448,16 +5452,16 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
 
     // replaced content owns its intrinsic size; graphic/fallback descendants
     // must not enter CSS flow measurement or anonymous-box construction.
-    DomNode* intrinsic_children = replaced_intrinsic_set ? nullptr : element->first_child;
+    DomNode* intrinsic_children = nullptr;
     if (!replaced_intrinsic_set) {
         intrinsic_materialize_pseudo_content(lycon, element);
         if (layout_resolved_display(element).inner == CSS_VALUE_RUBY) {
             // CSS Ruby §3.1.1: paired columns contribute once, shared with used layout.
             sizes = layout_ruby_intrinsic_sizes(lycon, element);
-            intrinsic_children = nullptr;
         } else {
             intrinsic_prepare_anonymous_table_children(lycon, element);
-            intrinsic_children = element->first_child;
+            // Shrink-to-fit and flex minimums include projected slot content.
+            intrinsic_children = layout_paint_first_child(element);
         }
     }
 
@@ -5743,7 +5747,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
     radiant::LayoutMeasureScope vertical_margin_scope(vertical_block_sequence ? lycon : nullptr, element);
     IntrinsicSizes vertical_blocks = {};
     ViewBlock* previous_vertical_block = nullptr;
-    for (DomNode* child = intrinsic_children; child; child = child->next_sibling) {
+    for (DomNode* child = intrinsic_children; child; child = layout_paint_next(child)) {
         if (child->is_element() &&
             intrinsic_element_has_explicit_box_decoration_break(child->as_element())) {
             explicit_box_decoration_run_sizing = true;
@@ -5751,7 +5755,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
         }
     }
     for (DomNode* child = is_flex_container ? nullptr : intrinsic_children;
-         child; child = child->next_sibling) {
+         child; child = layout_paint_next(child)) {
         IntrinsicSizes child_sizes = {0, 0};
         bool is_inline = false;
         bool child_is_float = false;
@@ -5792,7 +5796,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
                     // Only trim leading whitespace if this is the first child or preceded only by whitespace.
                     // If there's inline content before this text node, leading whitespace should
                     // collapse to a single space (which contributes to intrinsic width).
-                    bool has_inline_before = ((child->prev_sibling != nullptr ||
+                    bool has_inline_before = ((layout_paint_previous(child) != nullptr ||
                                                has_generated_inline_before) &&
                                               has_inline_content &&
                                               inline_max_sum > 0);
@@ -6956,7 +6960,7 @@ static bool intrinsic_append_inline_text(StrBuf* output, DomNode* node,
         return false;
     }
     if (!allow_inline_descendants) return false;
-    for (DomNode* child = element->first_child; child; child = child->next_sibling) {
+    for (DomNode* child = layout_render_child_list(element); child; child = child->next_sibling) {
         if (!intrinsic_append_inline_text(output, child, state,
                                           allow_inline_descendants)) {
             return false;
@@ -6970,7 +6974,7 @@ StrBuf* layout_collect_inline_text(DomElement* element, bool allow_inline_descen
     StrBuf* text = strbuf_new();
     if (!text) return nullptr;
     IntrinsicInlineTextState state;
-    for (DomNode* child = element->first_child; child; child = child->next_sibling) {
+    for (DomNode* child = layout_render_child_list(element); child; child = child->next_sibling) {
         if (!intrinsic_append_inline_text(text, child, &state,
                                           allow_inline_descendants)) {
             strbuf_free(text);
@@ -6987,7 +6991,8 @@ StrBuf* layout_collect_inline_text(DomElement* element, bool allow_inline_descen
 
 static LayoutTextIntrinsicLineOptions intrinsic_inline_text_options(LayoutContext* lycon,
                                                                     ViewBlock* block) {
-    return intrinsic_text_line_options(lycon, block->as_element(), block->first_child, true);
+    DomElement* element = block->as_element();
+    return intrinsic_text_line_options(lycon, element, layout_render_child_list(element), true);
 }
 
 static bool intrinsic_measure_direct_text(LayoutContext* lycon, ViewBlock* block,

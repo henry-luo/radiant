@@ -2,6 +2,7 @@
 #include "resource_observer.hpp"
 #include "stylesheet_sync.hpp"
 #include "network_integration.h"
+#include "view.hpp"
 #include "lambda/input/css/css_engine.hpp"
 #include "lambda/input/css/css_parser.hpp"
 #include "lambda/input/css/dom_element.hpp"
@@ -36,8 +37,8 @@ struct CssResourceCompletion {
 void process_css_resource(NetworkResource* res, struct DomDocument* doc) {
     if (!res || (res->state != STATE_COMPLETED && res->state != STATE_CACHED) || !doc) return;
     DomElement* owner = network_resource_owner(res, doc);
-    // A retired link cannot turn its downloaded sheet into a document-wide rule source.
-    if (res->owner_node.address && !owner) return;
+    // The requesting link must still belong to this document's cascade at delivery.
+    if (res->owner_node.address && (!owner || !dom_element_is_connected(owner) || dom_shadow_root(owner))) return;
     CssResourceCompletion completion{res, doc};
 
     // the initial loader already parsed prefetched links; deliver completion without a second sheet.
@@ -104,6 +105,9 @@ void process_css_resource(NetworkResource* res, struct DomDocument* doc) {
         log_error("network: failed to add stylesheet to document");
         return;
     }
+
+    // an existing view needs the new rule source before layout or the load listener can read it.
+    if (doc->view_tree && doc->view_tree->root) radiant_recascade_document(doc);
 
     // schedule reflow for entire document (CSS affects all elements)
     if (res->manager && doc->root) {

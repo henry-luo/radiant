@@ -51,6 +51,30 @@ static RenderEffectBackdrop render_effect_backdrop_begin(RasterRenderContext* rd
     return backdrop;
 }
 
+static bool render_prepare_svg_mask_image(DomDocument* document, const CssMaskPaint& mask,
+        int index, ImageSurface* source, MaskLayerOptions& options) {
+    BackgroundTilePlan tiles = {};
+    if (!render_css_mask_tile_plan(mask, index, source, &tiles)) return false;
+    if (options.svg_viewport && options.prepared_image == source->self &&
+        options.prepared_generation == source->generation &&
+        options.prepared_width == tiles.tile_w && options.prepared_height == tiles.tile_h) return true;
+    // Other views and mask layers can use the same source at different viewport sizes.
+    image_surface_destroy(options.svg_viewport);
+    options.svg_viewport = nullptr;
+    MemContext* memory = document ? (MemContext*)document->services.mem_ctx : nullptr;
+    ImageSurface* viewport = render_surface_create_budgeted(memory, tiles.tile_w, tiles.tile_h);
+    if (!viewport) return false;
+    if (!render_media_draw_svg_picture(source->pic, viewport, tiles.tile_w, tiles.tile_h)) {
+        image_surface_destroy(viewport);
+        return false;
+    }
+    options.svg_viewport = lam::own(viewport);
+    options.prepared_generation = source->generation;
+    options.prepared_width = tiles.tile_w;
+    options.prepared_height = tiles.tile_h;
+    return true;
+}
+
 CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect, const RdtMatrix& frame) {
     CssMaskPaint mask = {};
     MaskProp* style = block && block->bound ? block->boundary()->mask.get() : nullptr;
@@ -67,14 +91,17 @@ CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect,
     for (int index = 0; index < style->image_count; ++index) {
         MaskLayerOptions& options = style->options(index);
         const char* source = style->image(index).image;
-        options.prepared_image = {};
-        if (!source || !*source || *source == '#') continue;
-        ImageSurface* image = load_document_image(block->doc, ui, source);
-        if (!image || image->width <= 0 || image->height <= 0) continue;
-        if (image->format == IMAGE_FORMAT_SVG) {
-            if (!render_media_rasterize_svg_picture(image, image->width, image->height)) continue;
-        } else image_surface_ensure_decoded(image, image->width, image->height);
-        if (image->pixels) options.prepared_image = image->self;
+        ImageSurface* image = source && *source && *source != '#' ? load_document_image(block->doc, ui, source) : nullptr;
+        bool ready = false;
+        if (image && image->width > 0 && image->height > 0) {
+            if (image->format == IMAGE_FORMAT_SVG) {
+                ready = render_prepare_svg_mask_image(block->doc, mask, index, image, options);
+            } else {
+                image_surface_ensure_decoded(image, image->width, image->height);
+                ready = image->pixels != nullptr;
+            }
+        }
+        options.prepared_image = ready ? image->self : lam::Handle<ImageSurface>{};
     }
     return mask;
 }
@@ -173,6 +200,17 @@ bool render_effect_has_visible_backdrop(View* view, const FilterProp* filter) {
         !view_visibility_is_hidden(view) && !view_backface_is_hidden(view);
 }
 
+BackdropFilterClip render_effect_backdrop_box(const ViewBlock* block, Rect border, float scale) {
+    BackdropFilterClip box = {};
+    box.border = border;
+    const BorderProp* style = block->bound ? block->boundary()->border.get() : nullptr;
+    if (style) {
+        box.radius = radiant_corner_scaled(&style->radius, scale);
+        constrain_corner_radii(&box.radius, border.width, border.height);
+    }
+    return box;
+}
+
 RenderEffectGroup render_effect_group_begin(RasterRenderContext* rdcon,
                                             ViewBlock* block,
                                             const BlockBlot* parent_block) {
@@ -269,14 +307,12 @@ RenderEffectGroup render_effect_group_begin(RasterRenderContext* rdcon,
     }
 
     if (group.has_backdrop_filter) {
-        Rect border_rect = render_geometry_block_border_rect(parent_block, block, scale);
-        rc_apply_filter(rdcon,
-                        border_rect.x,
-                        border_rect.y,
-                        border_rect.width,
-                        border_rect.height,
-                        block->backdrop_filter_prop(),
-                        &rdcon->block.clip);
+        Rect border = render_geometry_block_border_rect(parent_block, block, scale);
+        BackdropFilterClip box = render_effect_backdrop_box(block, border, scale);
+        if (render_geometry_project_backdrop_box(&box, render_state_current_transform(rdcon), &border)) {
+            rc_apply_filter(rdcon, border.x, border.y, border.width, border.height,
+                            block->backdrop_filter_prop(), &rdcon->block.clip, &box);
+        }
     }
 
     group.source_start = rdcon->dl ? rdcon->dl->item_count() : 0;

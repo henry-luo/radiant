@@ -406,7 +406,7 @@ struct CssomValueTarget {
 static bool format_cssom_scalar_value(DomElement* element, const CssValue* value,
     StringBuf* output, int pseudo_type, CssomScalarPolicy compute);
 static bool format_cssom_length_value(DomElement* element, const CssValue* value,
-    StringBuf* output, int pseudo_type);
+    StringBuf* output, int pseudo_type, bool nonnegative = true);
 
 static bool format_css_value(DomElement* element, CssPropertyCode id,
                              const CssValue* value, StringBuf* out,
@@ -1235,11 +1235,11 @@ static bool cssom_append_computed_math(CssFormatter* formatter, const CssValue* 
 }
 
 static bool format_cssom_length_value(DomElement* element, const CssValue* value,
-        StringBuf* output, int pseudo_type) {
+        StringBuf* output, int pseudo_type, bool nonnegative) {
     CssMathResult math;
     if (!cssom_compute_numeric_value(element, value, &math, pseudo_type, true)) return false;
     CssFormatter* formatter = css_formatter_create(output->pool, CSS_FORMAT_COMPACT);
-    return formatter && cssom_append_math_result(formatter, value, math, true) &&
+    return formatter && cssom_append_math_result(formatter, value, math, nonnegative) &&
         copy_text(output, formatter->output->str->chars);
 }
 
@@ -2109,6 +2109,36 @@ static bool serialize_individual_transform(const CssPropAccessor* accessor,
     return true;
 }
 
+static bool serialize_scroll_margin(const CssPropAccessor* accessor, DomElement* element,
+        int pseudo_type, StringBuf* out) {
+    CssPropertyCode property = accessor->id;
+    while (element) {
+        LayoutLogicalSides sides = layout_element_logical_sides(element);
+        LayoutLogicalProperty logical = layout_logical_property(property);
+        CssBoxSide side = logical.valid ? layout_logical_physical_sides(logical, sides).first
+            : radiant_css_box_side(property);
+        CssPropertyCode physical = (CssPropertyCode)(CSS_PROPERTY_SCROLL_MARGIN_TOP + side);
+        StyleTree* style = pseudo_type ? dom_element_get_pseudo_style(element, pseudo_type)
+            : element->specified_style.get();
+        const CssDeclaration* declaration = layout_cascaded_style_declaration(style, physical, sides);
+        if (!declaration) break;
+        CssPropertyCode source = declaration->pending_shorthand_code > 0
+            ? declaration->pending_shorthand_code : declaration->property_code;
+        // substitute against the full winning shorthand before projecting its edge.
+        const CssValue* value = css_resolve_element_var_value(out->pool, element, declaration->value, source);
+        if (!value || !css_property_validate_value(source, value)) break;
+        if (css_value_keyword_equals(value, CSS_VALUE_INHERIT)) {
+            property = physical;
+            element = cssom_inherited_source(element, &pseudo_type);
+            continue;
+        }
+        if (css_value_is_global_keyword(value)) break;
+        const CssValue* component = layout_box_component_value(value, source, side, sides);
+        return format_cssom_length_value(element, component, out, pseudo_type, false);
+    }
+    return copy_text(out, "0px");
+}
+
 static bool serialize_scroll_snap(const CssPropAccessor* accessor,
                                   DomElement* element, int pseudo_type,
                                   StringBuf* out) {
@@ -2328,6 +2358,14 @@ static const CssPropAccessor CSS_PROP_ROWS[] = {
     DERIVED_ROW(CSS_PROPERTY_OVERSCROLL_BEHAVIOR, serialize_scroll_axes, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
     DERIVED_ROW(CSS_PROPERTY_SCROLL_SNAP_TYPE, serialize_scroll_snap, 0),
     DERIVED_ROW(CSS_PROPERTY_SCROLL_SNAP_ALIGN, serialize_scroll_snap, 0),
+    DERIVED_ROW(CSS_PROPERTY_SCROLL_MARGIN_TOP, serialize_scroll_margin, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
+    DERIVED_ROW(CSS_PROPERTY_SCROLL_MARGIN_RIGHT, serialize_scroll_margin, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
+    DERIVED_ROW(CSS_PROPERTY_SCROLL_MARGIN_BOTTOM, serialize_scroll_margin, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
+    DERIVED_ROW(CSS_PROPERTY_SCROLL_MARGIN_LEFT, serialize_scroll_margin, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
+    DERIVED_ROW(CSS_PROPERTY_SCROLL_MARGIN_BLOCK_START, serialize_scroll_margin, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
+    DERIVED_ROW(CSS_PROPERTY_SCROLL_MARGIN_BLOCK_END, serialize_scroll_margin, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
+    DERIVED_ROW(CSS_PROPERTY_SCROLL_MARGIN_INLINE_START, serialize_scroll_margin, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
+    DERIVED_ROW(CSS_PROPERTY_SCROLL_MARGIN_INLINE_END, serialize_scroll_margin, CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
     DERIVED_ROW(CSS_PROPERTY_VISIBILITY, serialize_visibility, 0),
     // hit testing reads the cascade directly; CSSOM must expose that same inherited value.
     DERIVED_ROW(CSS_PROPERTY_POINTER_EVENTS, serialize_decl, CSS_PROP_ACCESSOR_CASCADE_RESOLVED),
@@ -2528,9 +2566,24 @@ CssomCascadeQueryScope::~CssomCascadeQueryScope() {
     hashmap_free(refreshed);
 }
 
+static bool cssom_under_committed_display_none(DomElement* element) {
+    for (DomElement* ancestor = element; ancestor; ancestor = dom_flat_tree_parent(ancestor)) {
+        if (!ancestor->is_synthetic() && ancestor->view_type == RDT_VIEW_NONE &&
+            ancestor->display.outer == CSS_VALUE_NONE) return true;
+        if (ancestor == element->doc->root) break;
+    }
+    return false;
+}
+
 static void cssom_refresh_cascade_chain(DomElement* element) {
     ArrayList* ancestors = cssom_collect_style_ancestors(element);
     if (!ancestors) return;
+    DomDocument* doc = element->doc;
+    UiContext* ui = (UiContext*)doc->js.host_ui_context;
+    // A declaration read inside a committed display:none subtree has no boxes to update.
+    bool retain_geometry = !doc->js.mutation_count && !layout_is_active(doc) &&
+        cssom_under_committed_display_none(element) && layout_document_geometry_current(ui, doc);
+    bool refreshed_style = false;
     // inheritance and declaration-site variables need live ancestors before pointers are borrowed.
     SelectorMatcher matcher;
     selector_matcher_init(&matcher, element->doc->document_pool);
@@ -2548,12 +2601,15 @@ static void cssom_refresh_cascade_chain(DomElement* element) {
         // an unlaid-out descendant (head, defs, display:none) does not make
         // its committed ancestors stale. Recascading them dirties every later
         // focus/visibility query that shares that inheritance chain.
-        if (!element->doc->js.mutation_count && current->styles_resolved() &&
+        if (!doc->js.mutation_count && current->styles_resolved() &&
             !current->needs_style_recompute()) continue;
+        if (retain_geometry && !cssom_under_committed_display_none(current)) retain_geometry = false;
         radiant_cascade_styles_for_element_with_matcher(current, &matcher);
+        refreshed_style = true;
         query.version = current->style_version;
         if (refreshed) CssomRefreshedMap::set(refreshed, query);
     }
+    if (retain_geometry && refreshed_style) layout_publish_document_geometry(ui, doc, false);
     arraylist_free(ancestors);
 }
 

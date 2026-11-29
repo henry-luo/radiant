@@ -636,7 +636,7 @@ inline bool layout_replaced_image_surface_contributes(const ViewBlock* block) {
         block->display.inner == RDT_DISPLAY_REPLACED;
 }
 
-void layout_replaced_image_facts(ReplacedIntrinsicFacts* facts, ImageSurface* image, bool from_image,
+void layout_replaced_image_facts(ReplacedIntrinsicFacts* facts, const ImageSurface* image, bool from_image,
     float density = 1.0f);
 float layout_replaced_image_density(const DomElement* block);
 ReplacedIntrinsicFacts layout_replaced_intrinsic_facts(LayoutContext* lycon,
@@ -4015,8 +4015,7 @@ struct GridResolvedEdges {
 GridResolvedEdges grid_resolve_item_edges(GridContainerLayout* grid, const GridItemProp* item,
                                          bool rows, int explicit_tracks);
 int collect_grid_item_nodes(LayoutContext* lycon, struct ViewBlock* container,
-                            DomNode* first_child, DomNode** nodes, int capacity,
-                            bool initialize_contents);
+                            DomNode** nodes, int capacity, bool initialize_contents);
 int collect_grid_items(GridContainerLayout* grid_layout, struct ViewBlock* container, struct ViewBlock*** items);
 void determine_grid_size(GridContainerLayout* grid_layout);
 void initialize_track_sizes(GridContainerLayout* grid_layout);
@@ -5027,11 +5026,12 @@ void layout_shift_content_baselines(LayoutContext* lycon, ViewBlock* block, floa
 // light-DOM children remain the DOM/API tree and are projected at <slot>.
 DomNode* layout_render_child_list(DomElement* element);
 DomNode* layout_rendered_first_child_node(DomElement* element);
-// Flatten unboxed slots for paint, layer order, and hit testing.
+// Flatten unboxed slots for item layout, paint, layer order, and hit testing.
 DomNode* layout_paint_first_child(DomElement* element);
 DomNode* layout_paint_last_child(DomElement* element);
 DomNode* layout_paint_next(DomNode* node);
 DomNode* layout_paint_previous(DomNode* node);
+DomElement* layout_render_parent_element(DomNode* node);
 ViewElement* layout_render_parent(DomNode* node);
 bool layout_shadow_suppresses_box(DomElement* element);
 bool layout_is_inline_math_box(DomNode* node);
@@ -5164,12 +5164,11 @@ radiant::SizeF layout_measure_anonymous_text(LayoutContext* lycon,
 
 int layout_collect_flattened_item_nodes(LayoutContext* lycon,
                                         DomElement* container,
-                                        DomNode* first_child,
                                         DomNode** nodes, int capacity,
                                         const LayoutFlattenedItemPolicy* policy);
 int layout_count_flattened_item_nodes(DomElement* container, bool include_text);
 int collect_flex_item_nodes(LayoutContext* lycon, ViewBlock* container,
-    DomNode* first_child, DomNode** nodes, int capacity, DomElement* rendered_legend);
+    DomNode** nodes, int capacity, DomElement* rendered_legend);
 bool layout_is_scrollable_overflow(CssEnum overflow);
 
 inline bool layout_dom_text_has_non_whitespace(DomText* text) {

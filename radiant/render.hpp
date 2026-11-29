@@ -96,6 +96,8 @@ struct BackgroundTilePlan {
 bool compute_background_tile_plan(const BackgroundGeometry* bg, Rect position_rect,
         Rect coverage_rect, float intrinsic_w, float intrinsic_h, BackgroundTilePlan* plan,
         float raster_scale, bool intrinsic_ratio = true);
+bool render_css_mask_tile_plan(const CssMaskPaint& mask, int index, const ImageSurface* source,
+        BackgroundTilePlan* tiles, Rect* clip = nullptr);
 
 
 inline float radiant_linear_gradient_used_angle(const LinearGradient* gradient,
@@ -869,11 +871,22 @@ typedef struct {
     int blend_mode;          // CssEnum
 } DlApplyBlendMode;
 
+// A backdrop's output is clipped to its own border in author coordinates.
+struct BackdropFilterClip {
+    Rect border;
+    Corner radius;
+    RdtMatrix inverse;
+    bool transformed;
+
+    bool active() const { return border.width > 0.0f && border.height > 0.0f; }
+};
+
 // Post-processing: apply CSS filter chain
 typedef struct {
     float x, y, w, h;
     lam::Up<FilterProp> filter;  // borrowed from the element's filter prop
     Bound clip;              // rectangular clip bounds at recording time
+    BackdropFilterClip backdrop_clip;
 } DlApplyFilter;
 
 // Box blur on a pixel region (for box-shadow blur deferred to replay)
@@ -1259,7 +1272,8 @@ void dl_apply_blend_mode(DisplayList* dl, int x0, int y0, int w, int h,
                          int blend_mode);
 
 void dl_apply_filter(DisplayList* dl, float x, float y, float w, float h,
-                     FilterProp* filter, const Bound* clip);
+                     FilterProp* filter, const Bound* clip,
+                     const BackdropFilterClip* backdrop_clip = nullptr);
 
 void dl_box_blur_region(DisplayList* dl, int rx, int ry, int rw, int rh, float blur_radius,
                         int clip_type, const float* clip_params,
@@ -1667,6 +1681,7 @@ typedef struct {
     lam::Up<FilterProp> filter;  // borrowed from the element's filter prop
     bool has_clip;
     Bound clip;              // rectangular clip bounds at recording time
+    BackdropFilterClip backdrop_clip;
 } PaintApplyFilter;
 
 typedef struct {
@@ -1745,6 +1760,7 @@ typedef struct PaintEffectGroup {
     lam::Up<FilterProp> filter;           // null = none
     bool backdrop;           // backdrop-filter present
     lam::Up<FilterProp> backdrop_filter;  // backdrop-filter; null = none
+    BackdropFilterClip backdrop_clip;
     bool shadow;             // box-shadow present
     bool isolation;          // forced isolation
     CssMaskPaint mask;    // frame-local style facts; masked display lists remain unretainable.
@@ -2015,7 +2031,8 @@ void paint_composite_opacity(PaintList* pl, int x0, int y0, int w, int h,
                              float opacity, bool premultiplied_source, const CssMaskPaint* mask = nullptr);
 void paint_apply_blend_mode(PaintList* pl, int x0, int y0, int w, int h, int blend_mode);
 void paint_apply_filter(PaintList* pl, float x, float y, float w, float h,
-                        FilterProp* filter, const Bound* clip);
+                        FilterProp* filter, const Bound* clip,
+                        const BackdropFilterClip* backdrop_clip = nullptr);
 void paint_box_blur_region(PaintList* pl, int rx, int ry, int rw, int rh,
                            float blur_radius, int clip_type, const float* clip_params,
                            int exclude_type, const float* exclude_params,
@@ -2607,6 +2624,8 @@ bool render_geometry_pixel_bounds_empty(IRect bounds);
 Rect render_geometry_block_border_rect(const BlockBlot* parent_block,
                                        const ViewBlock* block,
                                        float scale);
+bool render_geometry_project_backdrop_box(BackdropFilterClip* box, const RdtMatrix* transform,
+                                          Rect* projected);
 Rect render_geometry_boundary_rect(const ViewBlock* view, Rect wrapper);
 Rect render_geometry_block_content_rect(const BlockBlot* parent_block,
                                         const ViewBlock* block,
@@ -2741,12 +2760,12 @@ static inline void surface_region_clear(ImageSurface* surface, const IRect* regi
     }
 }
 
-static inline void surface_region_restore_masked(ImageSurface* surface,
-                                                 const uint32_t* saved,
-                                                 const IRect* region,
-                                                 ClipShape* mask,
-                                                 bool restore_inside) {
-    if (!surface || !surface->pixels || !saved || !region || !mask) return;
+template<typename RestorePixel>
+static inline void surface_region_restore_where(ImageSurface* surface,
+                                                const uint32_t* saved,
+                                                const IRect* region,
+                                                RestorePixel restore_pixel) {
+    if (!surface || !surface->pixels || !saved || !region) return;
     int x0 = region->x;
     int y0 = region->y;
     int w = region->w;
@@ -2758,12 +2777,22 @@ static inline void surface_region_restore_masked(ImageSurface* surface,
         for (int col = 0; col < w; col++) {
             float fx = (float)(x0 + col) + 0.5f;
             float fy = (float)(y0 + row) + 0.5f;
-            bool inside = clip_point_in_shape(mask, fx, fy);
-            if (restore_inside ? inside : !inside) {
+            if (restore_pixel(fx, fy)) {
                 px[(y0 + row) * pitch + (x0 + col)] = saved[row * w + col];
             }
         }
     }
+}
+
+static inline void surface_region_restore_masked(ImageSurface* surface,
+                                                 const uint32_t* saved,
+                                                 const IRect* region,
+                                                 ClipShape* mask,
+                                                 bool restore_inside) {
+    if (!mask) return;
+    surface_region_restore_where(surface, saved, region, [&](float x, float y) {
+        return clip_point_in_shape(mask, x, y) == restore_inside;
+    });
 }
 
 // ===== display_list_replay_state.hpp =====
@@ -3698,12 +3727,13 @@ static inline void paint_record_apply_blend_mode(PaintRecordTarget* target, cons
 
 static inline void paint_record_apply_filter(PaintRecordTarget* target, const char* op,
                                              float x, float y, float w, float h,
-                                             FilterProp* filter, const Bound* clip) {
+                                             FilterProp* filter, const Bound* clip,
+                                             const BackdropFilterClip* backdrop_clip) {
     if (!paint_record_ready(target)) {
         paint_record_missing(target, op);
         return;
     }
-    paint_apply_filter(target->paint_list, x, y, w, h, filter, clip);
+    paint_apply_filter(target->paint_list, x, y, w, h, filter, clip, backdrop_clip);
     paint_record_lower_pending(target);
 }
 
@@ -3917,7 +3947,8 @@ void rc_composite_opacity(RasterRenderContext* rdcon, int x0, int y0, int w, int
 void rc_apply_blend_mode(RasterRenderContext* rdcon, int x0, int y0, int w, int h,
                          int blend_mode);
 void rc_apply_filter(RasterRenderContext* rdcon, float x, float y, float w, float h,
-                     FilterProp* filter, const Bound* clip);
+                     FilterProp* filter, const Bound* clip,
+                     const BackdropFilterClip* backdrop_clip = nullptr);
 void rc_box_blur_region(RasterRenderContext* rdcon, int rx, int ry, int rw, int rh,
                         float blur_radius, int clip_type, const float* clip_params,
                         int exclude_type = 0, const float* exclude_params = nullptr,
@@ -4530,6 +4561,7 @@ typedef struct RenderEffectGroup {
 } RenderEffectGroup;
 
 bool render_effect_has_visible_backdrop(View* view, const FilterProp* filter);
+BackdropFilterClip render_effect_backdrop_box(const ViewBlock* block, Rect border, float scale);
 RenderEffectGroup render_effect_group_begin(RasterRenderContext* rdcon,
                                             ViewBlock* block,
                                             const BlockBlot* parent_block);
@@ -4547,6 +4579,7 @@ void layout_html_doc(UiContext* uicon, DomDocument* doc, bool is_reflow,
                      struct PagedFlowState* paged = nullptr);
 // shared continuous-document checkpoint; true means a current geometry snapshot exists.
 bool layout_update_document(UiContext* uicon, DomDocument* doc);
+bool layout_document_geometry_current(UiContext* uicon, DomDocument* doc);
 void layout_publish_document_geometry(UiContext* uicon, DomDocument* doc, bool clear_layout_flags = true);
 void layout_invalidate_document_geometry(ViewTree* tree);
 void view_pool_destroy(ViewTree* tree);
@@ -4687,6 +4720,8 @@ bool render_media_paint_svg_image(PaintList* paint, ImageSurface* image, Rect im
     const Rect* content_rect, float raster_scale, FontContext* fonts, UiContext* ui = nullptr, uint8_t opacity = 255);
 bool render_media_rasterize_svg_picture(ImageSurface* surface, int target_width,
                                         int target_height);
+bool render_media_draw_svg_picture(RdtPicture* picture, ImageSurface* target,
+        float viewport_width, float viewport_height);
 void render_image_view(struct RasterRenderContext* rdcon, ViewBlock* view);
 void render_surface_content(struct RasterRenderContext* rdcon, ViewBlock* view, ImageSurface* surface,
                             ScaleMode scale_mode = SCALE_MODE_LINEAR);
