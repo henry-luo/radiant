@@ -1,0 +1,15 @@
+{
+  "name": "Scene3D resume excludes paused handler time",
+  "viewport": {"width": 320, "height": 200},
+  "events": [
+    {"type": "wait", "ms": 200},
+    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"runtime_faulted": 0}},
+    {"type": "snapshot_render_stats", "source": "scene3d", "target": "#scene", "name": "before"},
+    {"type": "click", "target": {"selector": "#load"}},
+    {"type": "wait", "ms": 300},
+    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"runtime_faulted": 0, "runtime_paused": 0, "runtime_ticks": {"baseline": "before", "min": 3}}},
+    {"type": "click", "target": {"selector": "#replace"}},
+    {"type": "wait", "ms": 300},
+    {"type": "assert_render_stats", "source": "scene3d", "target": "#new-scene", "fields": {"runtime_faulted": 0, "runtime_paused": 0, "runtime_ticks": {"min": 3}}}
+  ]
+}

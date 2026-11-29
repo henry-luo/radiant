@@ -662,6 +662,7 @@ Scene3dPhysics* scene3d_physics_create(DomElement* root, char* diagnostic, size_
         return nullptr;
     }
     PhysicsError error = {};
+    state->compile_count++;
     bool valid = scene3d_physics_scene_identity_available(state, &error) &&
                  physics_scene_compile(&state->scene, physics_dom_source(), root);
     if (valid && physics_scene_animation_conflict(state->scene, root)) {
@@ -702,6 +703,16 @@ void scene3d_physics_destroy(Scene3dPhysics* state) {
     state->~Scene3dPhysics();
     mem_free(state);
 }
+void scene3d_physics_note_audio_parameter(Scene3dPhysics* state, DomElement* root) {
+    if (!state || state->document != root->doc || state->epoch == DOM_MUTATION_EPOCH_UNSTAMPED ||
+        dom_node_ref_validate(state->document, state->root) != root ||
+        state->source_generation + 1u != root->layer_generation)
+        return;
+    // Only fast-forward a clean physics source; any earlier scene edit still needs admission.
+    state->source_generation = root->layer_generation;
+    state->epoch = root->doc->mutation_epoch;
+}
+uint64_t scene3d_physics_compile_count(Scene3dPhysics* state) { return state ? state->compile_count : 0; }
 // bodies and colliders keep their identities/owners, and the world its stepping.
 static bool physics_scene_same_structure(const PhysicsScene& before, const PhysicsScene& after) {
     if (after.bodies.size() != before.bodies.size() || after.colliders.size() != before.colliders.size() ||
@@ -827,6 +838,7 @@ Scene3dPhysicsRefresh scene3d_physics_refresh(Scene3dPhysics* state, DomElement*
         physics_scene_diagnostic(diagnostic, capacity, message);
         return SCENE3D_PHYSICS_REJECT;
     };
+    state->compile_count++;
     if (!physics_scene_compile(&current, physics_dom_source(), root))
         return reject(current.diagnostic);
     // reject before a world transaction or structural replacement can invalidate published views mid-tick.

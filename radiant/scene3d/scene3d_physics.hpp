@@ -11,6 +11,8 @@ struct Scene3dAnimationEvents;
 Scene3dPhysics* scene3d_physics_create(DomElement* root, char* diagnostic, size_t capacity, bool automatic,
                                        Scene3dRuntime* runtime);
 void scene3d_physics_destroy(Scene3dPhysics* state);
+void scene3d_physics_note_audio_parameter(Scene3dPhysics* state, DomElement* root);
+uint64_t scene3d_physics_compile_count(Scene3dPhysics* state);
 bool scene3d_physics_play(Scene3dPhysics* state, bool playing);
 bool scene3d_physics_playing(Scene3dPhysics* state);
 bool scene3d_physics_character_profile(Scene3dPhysics* state, uint64_t body, PhysicsCharacterProfile* profile,

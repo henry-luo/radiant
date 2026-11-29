@@ -3,6 +3,8 @@
 #include "lambda/core/mark_reader.hpp"
 #include "lambda/core/lambda-decimal.hpp"
 #include "lambda/core/physics_scene.hpp"
+#include "lambda/input/input.hpp"
+#include "lambda/input/input-parsers.h"
 #include "lambda/input/css/dom_element.hpp"
 #include "lambda/input/css/dom_lifecycle.hpp"
 #include "lib/color.h"
@@ -22,6 +24,7 @@
 #include "lib/strbuf.h"
 #include "lib/url.h"
 #include "../layout.hpp"
+#include "../dom_mutation_record.hpp"
 #include "../platform.hpp"
 #include "../radiant.hpp"
 #include "../render.hpp"
@@ -424,6 +427,8 @@ struct Scene3dRegistry : DomDocumentResourceData {
     Scene3dEntry* entries;
     unsigned count;
     uint64_t navigation_sequence, physics_sequence;
+    double clock_anchor_ms, clock_anchor_scheduler;
+    bool clock_anchor_valid, clock_anchor_virtual;
 };
 // build-only references never survive projection; IDs and GPU payloads are copied.
 struct Scene3dDefinition {
@@ -529,6 +534,23 @@ ItemReader scene3d_value(DomElement* node, const char* key) {
     Element* backing = dom_element_backing(node);
     return backing ? ElementReader(backing).get_attr(key) : ItemReader();
 }
+// DOM attributes are strings; parse structured values for the duration of their consumer.
+struct Scene3dObjectValue {
+    Pool* pool = nullptr;
+    ItemReader value;
+    Scene3dObjectValue(DomElement* node, const char* key) : value(scene3d_value(node, key)) {
+        if (!value.isString()) return;
+        const String* text = value.asString();
+        if (text->len > 16 * 1024 * 1024 || strlen(text->chars) != text->len) return;
+        pool = pool_create();
+        Input* input = pool ? Input::create(pool) : nullptr;
+        if (!input) return;
+        bool valid = false;
+        Item parsed = parse_json_to_item_strict(input, text->chars, &valid);
+        if (valid && get_type_id(parsed) == LMD_TYPE_MAP) value = ItemReader(parsed.to_const());
+    }
+    ~Scene3dObjectValue() { if (pool) pool_destroy(pool); }
+};
 bool scene3d_present(DomElement* node, const char* key) {
     return node->has_attribute(key) || !scene3d_value(node, key).isNull();
 }
@@ -993,7 +1015,8 @@ static int scene3d_uniform_value(ItemReader value, float* values, unsigned capac
 }
 bool scene3d_uniform_numbers(DomElement* material, const char* name, float* values, unsigned capacity, unsigned* count,
                              bool* color) {
-    ItemReader uniforms = scene3d_value(material, "uniforms");
+    Scene3dObjectValue object(material, "uniforms");
+    ItemReader uniforms = object.value;
     if (!uniforms.isMap() || !uniforms.asMap().has(name))
         return false;
     return scene3d_uniform_value(uniforms.asMap().get(name), values, capacity, count, color) == 1;
@@ -1520,7 +1543,8 @@ static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool 
     Pool* pool = build->entry->projection.pool;
     *result = nullptr;
     *count = 0;
-    ItemReader uniforms = scene3d_value(node, "uniforms");
+    Scene3dObjectValue object(node, "uniforms");
+    ItemReader uniforms = object.value;
     if (!uniforms.isNull() && (!uniforms.isMap() || uniforms.asMap().size() > SCENE_SHADER_UNIFORM_LIMIT))
         return scene3d_fail(build->entry, "shader uniforms must be a map of at most 32 values");
     // an empty map allocates nothing, which must not read as an allocation failure
@@ -2819,8 +2843,8 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
         (material->lambert || material->standard || material->shader || material->depth_only ||
          scene3d_present(node, "skeleton") || scene3d_present(node, "morph-weights")))
         return scene3d_fail(build->entry, "drawables require basic color without deformation");
-    if (material->transmission && (material->depth_only || scene3d_transparent(material, geometry)))
-        return scene3d_fail(build->entry, "transmission requires color with opaque or masked coverage");
+    if (material->transmission && material->depth_only)
+        return scene3d_fail(build->entry, "transmission requires color output");
     if (particles) {
         Scene3dEmitterView view = {};
         if (material->lambert || material->standard || material->shader || material->depth_only ||
@@ -2881,7 +2905,8 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
             return scene3d_fail(build->entry,
                                 "instance-count must be an integer in 1..16384 without instance matrices");
         instances = count ? count / 16 : (unsigned)requested;
-        ItemReader authored = scene3d_value(node, "instance-data");
+        Scene3dObjectValue object(node, "instance-data");
+        ItemReader authored = object.value;
         if (!authored.isNull()) {
             if (!authored.isMap() || authored.asMap().size() > SCENE_INSTANCE_DATA_LIMIT)
                 return scene3d_fail(build->entry, "instance-data must be a map of at most 6 attributes");
@@ -3729,8 +3754,6 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             if (!scene3d_material_values(entry, source->as_element(), material)) return false;
             material->pose_version = pose_version;
         }
-        if (material->transmission && scene3d_transparent(mesh))
-            return scene3d_fail(entry, "transmission requires opaque or masked coverage");
     }
     for (unsigned i = 0; i < entry->simulation_count; i++) {
         Scene3dSimulation* simulation = entry->simulations[i];
@@ -3802,6 +3825,22 @@ static Scene3dRegistry* scene3d_registry(DomDocument* document, bool create) {
         document->services.scene3d_registry = registry;
     }
     return registry;
+}
+void scene3d_clock_anchor_set(DomDocument* document, double clock_ms, double scheduler_time, bool is_virtual) {
+    auto* registry = scene3d_registry(document, false);
+    if (!registry) return;
+    registry->clock_anchor_ms = clock_ms;
+    registry->clock_anchor_scheduler = scheduler_time;
+    registry->clock_anchor_virtual = is_virtual;
+    registry->clock_anchor_valid = true;
+}
+bool scene3d_clock_anchor_get(DomDocument* document, double* clock_ms, double* scheduler_time, bool* is_virtual) {
+    auto* registry = scene3d_registry(document, false);
+    if (!registry || !registry->clock_anchor_valid) return false;
+    *clock_ms = registry->clock_anchor_ms;
+    *scheduler_time = registry->clock_anchor_scheduler;
+    *is_virtual = registry->clock_anchor_virtual;
+    return true;
 }
 uint64_t* scene3d_navigation_sequence(DomDocument* document) {
     auto* registry = scene3d_registry(document, true);
@@ -3895,6 +3934,7 @@ void scene3d_release_subtree(DomNode* root) {
             link = &entry->next;
     }
 }
+static void scene3d_note_audio_parameter(DomNode* target);
 static Scene3dEntry* scene3d_entry(DomElement* root, bool create) {
     if (!root || !scene3d_tag(root, "scene3d"))
         return nullptr;
@@ -3907,6 +3947,11 @@ static Scene3dEntry* scene3d_entry(DomElement* root, bool create) {
             return entry;
     if (!create)
         return nullptr;
+    static const RadiantSceneAudioMutationOps audio_mutation_ops = {scene3d_note_audio_parameter};
+    if (!radiant_dom_scene_audio_mutation_register(&audio_mutation_ops)) {
+        log_error("scene3d registry: audio mutation observer registration failed");
+        return nullptr;
+    }
     if (registry->count >= 8) {
         log_error("scene3d registry: viewport quota exceeded");
         return nullptr;
@@ -3931,6 +3976,23 @@ static Scene3dEntry* scene3d_entry(DomElement* root, bool create) {
     registry->entries = entry;
     registry->count++;
     return entry;
+}
+static void scene3d_note_audio_parameter(DomNode* target) {
+    if (!target || !target->is_element() || !scene3d_tag(target->as_element(), "audio-source")) return;
+    for (DomNode* node = dom_shadow_including_parent(target); node; node = dom_shadow_including_parent(node)) {
+        if (!node->is_element() || !scene3d_tag(node->as_element(), "scene3d")) continue;
+        auto* root = node->as_element();
+        auto* entry = scene3d_entry(root, false);
+        if (entry) {
+            scene3d_physics_note_audio_parameter(entry->physics, root);
+            // Pitch and gain are excluded from visual hashing; retain only an otherwise clean projection.
+            if (entry->mutation_epoch != DOM_MUTATION_EPOCH_UNSTAMPED && entry->projection.pool &&
+                entry->source_generation + 1u == root->layer_generation) {
+                entry->source_generation = root->layer_generation;
+                entry->mutation_epoch = root->doc->mutation_epoch;
+            }
+        }
+    }
 }
 const char* scene3d_diagnostic(DomElement* root) {
     Scene3dEntry* e = scene3d_entry(root, false);
@@ -4091,6 +4153,7 @@ bool scene3d_stats(DomElement* root, Scene3dStats* stats) {
     if (!e || !stats)
         return false;
     *stats = e->stats;
+    stats->physics_compiles = scene3d_physics_compile_count(e->physics);
     native_gl_stats(e->graphics, &stats->graphics);
     scene3d_runtime_stats(e->runtime, &stats->runtime);
     PoolStats pool = {};
@@ -5227,15 +5290,19 @@ static int scene3d_draw_compare(const void* a, const void* b) {
     const Scene3dMesh* right = *(Scene3dMesh* const*)b;
     if (left->material->depth_only != right->material->depth_only)
         return left->material->depth_only ? -1 : 1;
-    unsigned l = scene3d_transparent(left)      ? 2
-                 : left->material->transmission ? 1
+    unsigned l = left->material->transmission  ? 1
+                 : scene3d_transparent(left)    ? 2
                                                 : 0,
-             r = scene3d_transparent(right)      ? 2
-                 : right->material->transmission ? 1
+             r = right->material->transmission  ? 1
+                 : scene3d_transparent(right)    ? 2
                                                  : 0;
     if (l != r)
         return l < r ? -1 : 1;
-    if (scene3d_transparent(left) && left->depth != right->depth)
+    bool left_blended = scene3d_transparent(left), right_blended = scene3d_transparent(right);
+    // In the transmission pass opaque coverage must establish depth before sorted blended glass.
+    if (l == 1 && left_blended != right_blended)
+        return left_blended ? 1 : -1;
+    if (left_blended && right_blended && left->depth != right->depth)
         return left->depth < right->depth ? -1 : 1;
     return left->order < right->order ? -1 : left->order > right->order ? 1 : 0;
 }
@@ -6840,6 +6907,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     Scene3dSourceKeys keys = {entry->appearance_key, entry->transform_key};
     bool reproject = false;
     if (entry->mutation_epoch != root->doc->mutation_epoch) {
+        entry->stats.source_hashes++;
         source_key = 5381;
         keys = {};
         unsigned count = 0;
@@ -7014,7 +7082,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         // reserve every declared level's program before a camera reveals it; geometry remains retained.
         if (!mesh->material->shader) {
             Scene3dPass warm = pass;
-            warm.tone = scene3d_transparent(mesh) ? (unsigned)p->tone_mapping : 0;
+            warm.tone = scene3d_transparent(mesh) && !mesh->material->transmission ? (unsigned)p->tone_mapping : 0;
             if (!scene3d_mesh_program(entry, warm, mesh, nullptr).id) {
                 scene3d_retire_snapshot(entry);
                 return nullptr;
@@ -7027,7 +7095,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
             continue;
         }
         mesh->view_visible = scene3d_mesh_in_view(entry, mesh, lens, view, pass.viewport);
-        transparent_visible |= mesh->view_visible && scene3d_transparent(mesh);
+        transparent_visible |= mesh->view_visible && scene3d_transparent(mesh) && !mesh->material->transmission;
         transmission_active |= mesh->view_visible && mesh->material->transmission &&
                                mesh->material->physical_values[SCENE_TRANSMISSION] > 0;
     }
@@ -7053,6 +7121,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     }
     memcpy(pass.background, p->background, sizeof(pass.background));
     pass.frame = ++entry->frame;
+    // alpha coverage blends transmissive surfaces once in linear light, before tone mapping.
     for (int i = 0; rendered && i < p->mesh_count; i++)
         if (p->meshes[i]->view_visible && p->meshes[i]->material->transmission)
             rendered = scene3d_draw_mesh(entry, pass, p->meshes[i]);
@@ -7066,7 +7135,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     pass.display_output = true;
     pass.frame = ++entry->frame;
     for (int i = 0; rendered && i < p->mesh_count; i++)
-        if (p->meshes[i]->view_visible && scene3d_transparent(p->meshes[i]))
+        if (p->meshes[i]->view_visible && scene3d_transparent(p->meshes[i]) && !p->meshes[i]->material->transmission)
             rendered = scene3d_draw_mesh(entry, pass, p->meshes[i]);
     if (rendered && show_skeleton)
         rendered = scene3d_draw_skeleton(entry, root, projection);

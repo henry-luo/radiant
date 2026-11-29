@@ -13,6 +13,9 @@ struct ViewBlock;
 struct RasterRenderContext;
 struct PaintList;
 struct Scene3dRuntime;
+// the document retains the clock-domain relation when a viewport is replaced.
+void scene3d_clock_anchor_set(DomDocument* document, double clock_ms, double scheduler_time, bool is_virtual);
+bool scene3d_clock_anchor_get(DomDocument* document, double* clock_ms, double* scheduler_time, bool* is_virtual);
 static constexpr unsigned SCENE3D_NODE_LIMIT = 8192, SCENE3D_INSTANCE_LIMIT = 16384;
 
 enum Scene3dTickPhase {
@@ -85,6 +88,8 @@ struct Scene3dStats {
     NativeGlStats graphics;
     Scene3dRuntimeStats runtime;
     uint64_t projection_generation, snapshot_generation;
+    uint64_t physics_compiles; // source compilations for the currently retained physics owner
+    uint64_t source_hashes; // visual source scans since the viewport was created
     uint64_t projection_bytes, projection_reserved_bytes, snapshot_bytes;
     uint32_t meshes, geometries, textures;
     uint32_t environment_builds;    // environment captures and prefilters since the viewport was created

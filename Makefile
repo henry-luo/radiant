@@ -190,6 +190,18 @@ test-navigation-cli: $(LAYOUT_EXE_DEP)
 test-scene3d-index-sharing:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 "$(LAMBDA_HOST)" view test/fixtures/scene3d/index-sharing.html --headless --event-file test/fixtures/scene3d/index-sharing.json
 
+.PHONY: test-scene3d-physics-audio
+test-scene3d-physics-audio:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/physics-audio-invalidation.html --headless --event-file test/fixtures/scene3d/physics-audio-invalidation.json
+
+.PHONY: test-scene3d-transmission-alpha
+test-scene3d-transmission-alpha:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 "$(LAMBDA_HOST)" view test/fixtures/scene3d/transmission-alpha.html --headless --event-file test/fixtures/scene3d/transmission-alpha.json
+
+.PHONY: test-scene3d-runtime-resume
+test-scene3d-runtime-resume:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" "$(LAMBDA_HOST)" view test/fixtures/scene3d/runtime-resume.ls --event-file test/fixtures/scene3d/runtime-resume.json
+
 test-native: check-input-facade $(NATIVE_TEST_BINS)
 	@mkdir -p temp
 	@rc=0; for test_bin in $(NATIVE_TEST_BINS); do ./$$test_bin || rc=1; done; exit $$rc

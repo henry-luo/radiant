@@ -6,8 +6,14 @@
 #include "lambda/input/css/dom_lifecycle.hpp"
 #include "lib/str.h"
 #include "lib/mem_grow.hpp"
+#include "lib/provider.hpp"
 #include "lib/log.h"
 #include <string.h>
+
+static const RadiantSceneAudioMutationOps* scene_audio_mutation_ops = nullptr;
+bool radiant_dom_scene_audio_mutation_register(const RadiantSceneAudioMutationOps* operations) {
+    return lambda_provider_register(&scene_audio_mutation_ops, operations, &RadiantSceneAudioMutationOps::parameter_changed);
+}
 
 static inline uint32_t dom_mutation_bit(DomJsMutationKind kind) {
     uint32_t slot = (uint32_t)kind;
@@ -156,6 +162,11 @@ void radiant_dom_mutation_begin(DomDocument* doc, DomJsMutationKind kind,
     if (inherited_change) doc->style_content_epoch++;
     dom_layer_note_mutation(target, !inherited_change);
     if (parent && (!target || parent != target->parent)) dom_layer_note_mutation(parent);
+    if (kind == DOM_JS_MUTATION_ATTRIBUTE && attribute_name &&
+        (!strcmp(attribute_name, "pitch") || !strcmp(attribute_name, "gain"))) {
+        const auto* operations = lambda_provider_load(&scene_audio_mutation_ops);
+        if (operations) operations->parameter_changed(target);
+    }
     bool has_pending_structural_record = false;
     if (doc->js.mutation_record_count > 0) {
         DomJsMutationRecord* last = &doc->js.mutation_records[doc->js.mutation_record_count - 1];

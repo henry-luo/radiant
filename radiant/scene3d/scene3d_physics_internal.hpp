@@ -39,6 +39,7 @@ struct Scene3dPhysics {
     Scene3dRuntime* runtime = nullptr;
     uint32_t epoch = 0;
     uint64_t generation = 1;
+    uint64_t compile_count = 0;
     uint32_t source_generation = 0;
     uint64_t world_identity = 0;
     uint64_t* next_identity = nullptr;

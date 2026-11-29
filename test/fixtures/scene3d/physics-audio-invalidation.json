@@ -1,0 +1,17 @@
+{
+  "name": "Audio parameters preserve physics admission while authored edits remain visible",
+  "viewport": {"width": 128, "height": 128},
+  "events": [
+    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128,
+      "pixels": [[64, 64, 255, 0, 0]]},
+    {"type": "snapshot_render_stats", "source": "scene3d", "target": "#scene", "name": "initial"},
+    {"type": "script", "js": "document.getElementById('speaker').setAttribute('pitch', '1.25'); document.getElementById('speaker').setAttribute('gain', '0.4')"},
+    {"type": "scene3d", "target": "#scene", "op": "snapshot", "width": 128, "height": 128},
+    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"physics_compiles": {"baseline": "initial", "eq": 0}, "source_hashes": {"baseline": "initial", "eq": 0}}},
+    {"type": "script", "js": "document.getElementById('body').setAttribute('position', '1.5 0 0'); document.getElementById('speaker').setAttribute('pitch', '1.3')"},
+    {"type": "scene3d", "target": "#scene", "op": "snapshot", "width": 128, "height": 128},
+    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"physics_compiles": {"baseline": "initial", "eq": 1}, "source_hashes": {"baseline": "initial", "min": 1}}},
+    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128,
+      "pixels": [[64, 64, 0, 0, 0], [100, 64, 255, 0, 0]]}
+  ]
+}

@@ -1,0 +1,18 @@
+<html
+  <head
+    <style
+      "html,body{margin:0}scene3d{display:block;width:128px;height:128px}">>
+  <body
+    <main id: "owner",
+      <button id: "load",
+        "Pause, load and resume">
+      <button id: "replace",
+        "Pause, load and replace">
+      <scene3d id: "scene", camera: "camera", width: 128, height: 128,
+        <physics state: 'playing'>
+        <camera id: "camera", type: 'perspective', position: [0, 0, 5], target: [0, 0, 0]>
+        <rigid-body id: "body", type: 'fixed',
+          <collider id: "shape", shape: 'box', size: [1, 1, 1]>
+          <mesh
+            <geometry type: 'box', size: [1, 1, 1]>
+            <material type: 'basic', color: "#ff0000">>>>>>>

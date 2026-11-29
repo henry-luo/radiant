@@ -4,8 +4,10 @@
 #include "lib/mem.h"
 #include "lib/str.h"
 #include "../event.hpp"
+#include "../document_clock.hpp"
 #include "scene3d.hpp"
 #include <math.h>
+#include <uv.h>
 
 static constexpr struct {
     const char *name;
@@ -36,9 +38,10 @@ struct Scene3dRuntime {
     Scene3dCommandBatch commands[SCENE3D_COMMAND_BATCH_LIMIT];
     unsigned command_count;
     double previous_host_time;
+    double clock_anchor_ms, clock_anchor_scheduler;
     double animation_ahead;
     unsigned max_substeps;
-    bool sampling, admitting, clock_work;
+    bool sampling, admitting, clock_work, clock_anchor_valid, clock_anchor_virtual;
     const char* diagnostic;
 };
 
@@ -329,9 +332,25 @@ bool scene3d_runtime_advance(Scene3dRuntime* runtime, double elapsed) {
     runtime->stats.interpolation = fmin(1, runtime->stats.debt / runtime->stats.timestep);
     return true;
 }
+static double scene3d_runtime_clock(Scene3dRuntime* runtime, bool* is_virtual) {
+    double now_ms = 0;
+    *is_virtual = radiant_document_clock(runtime->document, &now_ms);
+    // rAF may expose a frozen frame timestamp; real elapsed time needs the monotonic host clock.
+    return *is_virtual ? now_ms : (double)uv_hrtime() / 1e6;
+}
 static void scene3d_runtime_tick(AnimationInstance* driver, float) {
     auto* runtime = (Scene3dRuntime*)driver->target;
-    double now = animation_clock_time(runtime->document->state->animation_scheduler, driver, 0);
+    auto* scheduler = runtime->document->state->animation_scheduler;
+    bool is_virtual = false;
+    double clock_ms = scene3d_runtime_clock(runtime, &is_virtual);
+    if (isfinite(clock_ms)) {
+        runtime->clock_anchor_ms = clock_ms;
+        runtime->clock_anchor_scheduler = scheduler->current_time;
+        runtime->clock_anchor_virtual = is_virtual;
+        runtime->clock_anchor_valid = true;
+        scene3d_clock_anchor_set(runtime->document, clock_ms, scheduler->current_time, is_virtual);
+    }
+    double now = animation_clock_time(scheduler, driver, 0);
     DomNode* root = dom_node_ref_validate(runtime->document, runtime->root);
     bool attached = false;
     for (auto* parent = root; parent; parent = parent->parent)
@@ -340,6 +359,9 @@ static void scene3d_runtime_tick(AnimationInstance* driver, float) {
             break;
         }
     double elapsed = now - runtime->previous_host_time;
+    // A display-link sample may precede a newly started driver's host timestamp.
+    if (elapsed < 0 && runtime->previous_host_time == 0)
+        return;
     runtime->previous_host_time = now;
     if (!attached || !scene3d_runtime_advance(runtime, elapsed) ||
         !scene3d_runtime_needs_clock(runtime) || runtime->stats.paused ||
@@ -360,6 +382,22 @@ static bool scene3d_runtime_schedule(Scene3dRuntime* runtime) {
         runtime->previous_host_time = 0;
         runtime->driver = animation_clock_driver_start(runtime->document->state->animation_scheduler, ANIM_TIMELINE,
                                                        runtime, scene3d_runtime_tick, scene3d_runtime_released);
+        double anchor_ms = runtime->clock_anchor_ms, anchor_scheduler = runtime->clock_anchor_scheduler;
+        bool anchor_virtual = runtime->clock_anchor_virtual;
+        // a replacement viewport has no samples yet; the document's last scene supplies the same clock relation.
+        bool anchored = runtime->clock_anchor_valid ||
+            scene3d_clock_anchor_get(runtime->document, &anchor_ms, &anchor_scheduler, &anchor_virtual);
+        if (runtime->driver && anchored &&
+            runtime->document->state->animation_scheduler->host_time_anchored) {
+            bool is_virtual = false;
+            double now_ms = scene3d_runtime_clock(runtime, &is_virtual);
+            // Relate clock domains through their last common frame; their absolute origins can differ.
+            if (isfinite(now_ms) && is_virtual == anchor_virtual && now_ms >= anchor_ms) {
+                double start = anchor_scheduler + (now_ms - anchor_ms) / 1000.0;
+                if (start > runtime->driver->start_time)
+                    runtime->driver->start_time = start;
+            }
+        }
         return runtime->driver != nullptr;
     }
     return true;

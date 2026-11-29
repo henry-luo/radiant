@@ -1,0 +1,10 @@
+<!doctype html>
+<html><head><style>html,body{margin:0}scene3d{display:block;width:128px;height:128px}</style></head>
+<body><scene3d id="scene" camera="camera" background="#223344">
+  <camera id="camera" type="orthographic" position="0 0 4" target="0 0 0" view-height="3"></camera>
+  <light type="hemisphere" intensity="1" color="#ffffff" ground-color="#ffffff"></light>
+  <mesh position="0 0 -0.5"><geometry type="plane" size="4 4 1"></geometry>
+    <material type="basic" color="#e6b041"></material></mesh>
+  <mesh id="glass" visible="false"><geometry type="plane" size="2 2 1"></geometry>
+    <material id="finish" type="physical" color="#6aaaff" transmission="0.8" roughness="0.12" alpha-mode="blend" opacity="0"></material></mesh>
+</scene3d></body></html>

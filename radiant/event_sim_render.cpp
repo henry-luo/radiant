@@ -211,7 +211,7 @@ static bool read_metrics(EventSimContext* context, UiContext* ui, MapReader& arg
         if (!exists) return true;
         graphics_metrics(metrics, stats.graphics);
 #define METRIC(field) metrics->put(#field, stats.field)
-        METRIC(projection_generation); METRIC(snapshot_generation);
+        METRIC(projection_generation); METRIC(snapshot_generation); METRIC(physics_compiles); METRIC(source_hashes);
         METRIC(projection_bytes); METRIC(projection_reserved_bytes); METRIC(snapshot_bytes);
         METRIC(meshes); METRIC(geometries); METRIC(textures); METRIC(environment_builds); METRIC(shadow_passes);
         METRIC(shader_links); METRIC(material_links); METRIC(shader_programs); METRIC(simulation_steps); METRIC(transmission_captures); METRIC(postprocess_passes);

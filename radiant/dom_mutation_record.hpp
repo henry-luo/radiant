@@ -2,6 +2,10 @@
 
 #include "lambda/input/css/dom_element.hpp"
 
+// Scene3D supplies an optional observer without making DOM mutation depend on its renderer.
+struct RadiantSceneAudioMutationOps { void (*parameter_changed)(DomNode* target); };
+bool radiant_dom_scene_audio_mutation_register(const RadiantSceneAudioMutationOps* operations);
+
 // Record native invalidation and retain the affected nodes for reconciliation.
 void radiant_dom_record_mutation_detail(DomDocument* document, DomJsMutationKind kind,
                                         DomNode* target, DomNode* parent, uint32_t sequence,

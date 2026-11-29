@@ -2032,6 +2032,13 @@ static int render_output_render_raster_target(UiContext* uicon, ViewTree* view_t
         ? render_document_canvas_background(view_tree->root).c
         : render_output_canvas_background(view_tree->root);
     DocState* state = uicon->document ? (DocState*)uicon->document->state : nullptr;
+    bool window_frame = target->kind == RENDER_OUTPUT_SCREEN && !target->output_file;
+    // a composited page surface omits its GPU viewports and upper segments, so a later
+    // partial CPU replay cannot retain its undamaged pixels.
+    if (window_frame && state && uicon->compositor && uicon->compositor->count &&
+        !state->is_dirty && !state->dirty_tracker.full_repaint &&
+        (state->presentation_damage.pending || dirty_has_regions(&state->dirty_tracker)))
+        state->dirty_tracker.full_repaint = true;
     // A presentation-only frame (paint-only commit, §3 A1 of Radiant_Design_Animation_Repaint)
     // records before it clears: its damage includes the new bounds the recording reveals,
     // and the recording itself must see the whole tree, not just the old bounds.
@@ -2042,7 +2049,6 @@ static int render_output_render_raster_target(UiContext* uicon, ViewTree* view_t
     bool selective = clear_result.selective;
     // A full live-window frame may cut up to four native viewports out of the page for the GPU presenter
     // (vibe/radiant/Radiant_Design_GPU_Compositor.md); every other window frame presents the page alone.
-    bool window_frame = target->kind == RENDER_OUTPUT_SCREEN && !target->output_file;
     if (window_frame && uicon->compositor) uicon->compositor->count = 0;
     RenderCompositorFrame compositor_frame = {};
     compositor_frame.list = &display_list;
