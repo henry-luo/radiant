@@ -167,6 +167,8 @@ struct Scene3dShader {
     const char *vertex, *fragment; // borrowed from the material element during projection only
     Scene3dShaderUniform* uniforms;
     unsigned uniform_count;
+    NativeGlResource validated_programs[SCENE_SHADER_PROGRAM_LIMIT];
+    unsigned validated_program_count;
     bool alpha_to_coverage;
 };
 enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHADER };
@@ -218,6 +220,8 @@ struct Scene3dMesh {
     Scene3dMatrix world;
     Scene3dMatrix local_instance;
     NativeGlResource instances, vertices, instance_data[SCENE_INSTANCE_DATA_LIMIT], particle_positions, particle_births;
+    Scene3dInstanceData* retained_data;
+    unsigned retained_data_count, retained_data_capacity;
     bool gpu_particles, cpu_particles, particle_fading, particle_sorted, particle_billboard;
     bool particle_trail;
     NativeGlResource particle_trails;
@@ -605,7 +609,8 @@ static bool scene3d_appearance_attribute(DomElement* node, const char* tag, cons
         ItemReader authored = scene3d_value(node, key);
         return authored.isNull() || authored.isString();
     }
-    if (!strcmp(key, "intensity") || !strcmp(key, "position"))
+    if (!strcmp(key, "intensity") || !strcmp(key, "position") || !strcmp(key, "target") ||
+        !strcmp(key, "distance"))
         return !strcmp(tag, "light");
     if (!strcmp(key, "density"))
         return !strcmp(tag, "fog");
@@ -629,6 +634,76 @@ struct Scene3dSourceKeys {
     uint64_t appearance = 5381, transforms = 5381;
 };
 
+// Numeric uniform values can refresh retained materials; binding names, shapes and samplers remain structural.
+static int scene3d_uniform_value(ItemReader value, float* values, unsigned capacity, unsigned* count, bool* color);
+static bool scene3d_hash_uniforms(DomElement* node, uint64_t* structure, uint64_t* appearance) {
+    Scene3dObjectValue object(node, "uniforms");
+    ItemReader value = object.value;
+    if (value.isNull()) return true;
+    if (!value.isMap() || value.asMap().size() > SCENE_SHADER_UNIFORM_LIMIT) return false;
+    MapReader map = value.asMap();
+    auto entries = map.entries();
+    const char* name;
+    ItemReader item;
+    float numbers[SCENE_SHADER_VALUE_LIMIT];
+    while (entries.next(&name, &item)) {
+        unsigned count; bool color;
+        int kind = scene3d_uniform_value(item, numbers, SCENE_SHADER_VALUE_LIMIT, &count, &color);
+        if (kind < 0) return false;
+        *structure = hash_djb2_add_extend(*structure, name, strlen(name) + 1);
+        *structure = hash_djb2_add_extend(*structure, &kind, sizeof(kind));
+        if (kind == 1) {
+            *structure = hash_djb2_add_extend(*structure, &count, sizeof(count));
+            *appearance = hash_djb2_add_extend(*appearance, numbers, count * sizeof(float));
+        } else {
+            const char* reference = item.isString() ? item.cstring() : item.asSymbol()->chars;
+            if (!reference) return false;
+            *structure = hash_djb2_add_extend(*structure, reference, strlen(reference) + 1);
+        }
+    }
+    return true;
+}
+// Reserve geometrically bounded instance buffers so ordinary count changes retain their GPU bindings.
+static unsigned scene3d_instance_capacity(unsigned count) {
+    unsigned capacity = 16;
+    while (capacity < count) capacity *= 2;
+    return capacity;
+}
+static bool scene3d_has_instance_data(DomElement* node) {
+    Scene3dObjectValue object(node, "instance-data");
+    return object.value.isMap() && object.value.asMap().size() != 0;
+}
+// Instance layout stays structural, while value edits update retained buffers.
+static bool scene3d_hash_instance_data(DomElement* node, uint64_t* structure, uint64_t* appearance) {
+    Scene3dObjectValue object(node, "instance-data");
+    ItemReader value = object.value;
+    if (value.isNull()) return true;
+    if (!value.isMap() || value.asMap().size() > SCENE_INSTANCE_DATA_LIMIT) return false;
+    MapReader map = value.asMap();
+    auto entries = map.entries();
+    const char* name;
+    ItemReader item;
+    while (entries.next(&name, &item)) {
+        if (!item.isArray()) return false;
+        int64_t length = item.asArray().length();
+        if (scene3d_present(node, "instance-count")) {
+            float count;
+            if (!scene3d_number(node, "instance-count", 1, &count) || count < 1 ||
+                count > SCENE3D_INSTANCE_LIMIT || floorf(count) != count || length < (int64_t)count ||
+                length > 4 * (int64_t)count || length % (int64_t)count) return false;
+            length /= (int64_t)count;
+        }
+        *structure = hash_djb2_add_extend(*structure, name, strlen(name) + 1);
+        *structure = hash_djb2_add_extend(*structure, &length, sizeof(length));
+    }
+    const char* text = node->get_attribute("instance-data");
+    if (text) *appearance = hash_djb2_add_extend(*appearance, text, strlen(text) + 1);
+    else {
+        Item item = scene3d_value(node, "instance-data").item();
+        *appearance = hash_djb2_add_extend(*appearance, &item.item, sizeof(item.item));
+    }
+    return true;
+}
 // camera view attributes affect only the main pass. Appearance edits refresh draw records in place.
 static bool scene3d_hash_source(DomNode* node, uint64_t* hash, unsigned* count, unsigned depth,
                                bool projection, Scene3dSourceKeys* keys) {
@@ -655,6 +730,40 @@ static bool scene3d_hash_source(DomNode* node, uint64_t* hash, unsigned* count, 
             if (projection && depth == 0 && scene3d_inspection_attribute(key)) continue;
             if (camera && (scene3d_pose_attribute(key) || scene3d_camera_lens_attribute(key))) continue;
             uint64_t* destination = hash;
+            if (keys && !strcmp(key, "instance-count") && !strcmp(tag, "mesh") &&
+                scene3d_has_instance_data(element)) {
+                float number;
+                if (!scene3d_number(element, key, 1, &number) || number < 1 ||
+                    number > SCENE3D_INSTANCE_LIMIT || floorf(number) != number) return false;
+                unsigned count = (unsigned)number, capacity = scene3d_instance_capacity(count);
+                *hash = hash_djb2_add_extend(*hash, key, strlen(key) + 1);
+                *hash = hash_djb2_add_extend(*hash, &capacity, sizeof(capacity));
+                if (!appearance_started) {
+                    keys->appearance = dom_node_ref_identity_hash(dom_node_ref(node), keys->appearance, 0);
+                    appearance_started = true;
+                }
+                keys->appearance = hash_djb2_add_extend(keys->appearance, &count, sizeof(count));
+                continue;
+            }
+            if (keys && !strcmp(key, "instance-data") && !strcmp(tag, "mesh")) {
+                if (!appearance_started) {
+                    keys->appearance = dom_node_ref_identity_hash(dom_node_ref(node), keys->appearance, 0);
+                    appearance_started = true;
+                }
+                *hash = hash_djb2_add_extend(*hash, key, strlen(key) + 1);
+                if (!scene3d_hash_instance_data(element, hash, &keys->appearance)) return false;
+                continue;
+            }
+            if (keys && !strcmp(key, "uniforms") &&
+                (!strcmp(tag, "material") || !strcmp(tag, "effect") || !strcmp(tag, "simulation"))) {
+                if (!appearance_started) {
+                    keys->appearance = dom_node_ref_identity_hash(dom_node_ref(node), keys->appearance, 0);
+                    appearance_started = true;
+                }
+                *hash = hash_djb2_add_extend(*hash, key, strlen(key) + 1);
+                if (!scene3d_hash_uniforms(element, hash, &keys->appearance)) return false;
+                continue;
+            }
             if (keys && scene3d_appearance_attribute(element, tag, key, !depth)) {
                 if (!appearance_started) {
                     keys->appearance = dom_node_ref_identity_hash(dom_node_ref(node), keys->appearance, 0);
@@ -1102,7 +1211,7 @@ static bool scene3d_collect_definitions(Scene3dBuild* build, DomElement* node, u
     auto& binds_pose = build->entry->projection.binds_authored_pose;
     if (!binds_pose)
         binds_pose = scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone") ||
-                     scene3d_tag(node, "animation-clip") || scene3d_tag(node, "motion-controller") ||
+                     scene3d_tag(node, "motion-controller") ||
                      scene3d_tag(node, "physics") || scene3d_tag(node, "rigid-body") ||
                      scene3d_tag(node, "particle-emitter") || scene3d_tag(node, "environment");
     if (!scene3d_validate_text_attributes(build->entry, node))
@@ -2028,8 +2137,16 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
     strbuf_free(vertex);
     strbuf_free(fragment);
     static const char* host[] = {"model_matrix", "view_matrix", "projection_matrix", "camera_position"};
-    if (program.id && !scene3d_shader_validate(build, shader->uniforms, shader->uniform_count, program, host, 4))
-        return {};
+    // a material's bindings are shared by its draws; validate each linked variant once per projection.
+    bool validated = false;
+    for (unsigned i = 0; i < shader->validated_program_count; i++)
+        if (shader->validated_programs[i].id == program.id) { validated = true; break; }
+    if (program.id && !validated) {
+        if (!scene3d_shader_validate(build, shader->uniforms, shader->uniform_count, program, host, 4))
+            return {};
+        if (shader->validated_program_count < SCENE_SHADER_PROGRAM_LIMIT)
+            shader->validated_programs[shader->validated_program_count++] = program;
+    }
     return program;
 }
 // programs the finished projection no longer uses are released; a failed one keeps them all
@@ -2458,6 +2575,19 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
     mesh->world = world;
     mesh->clockwise = geometry->topology == SCENE_TRIANGLES && clockwise;
     mesh->instance_count = count;
+    if (data_count) {
+        mesh->retained_data = (Scene3dInstanceData*)pool_alloc(p->pool, data_count * sizeof(Scene3dInstanceData));
+        if (!mesh->retained_data) return false;
+        memcpy(mesh->retained_data, data, data_count * sizeof(Scene3dInstanceData));
+        mesh->retained_data_count = data_count;
+        mesh->retained_data_capacity = matrices ? count : scene3d_instance_capacity(count);
+        for (unsigned i = 0; i < data_count; i++) {
+            float* values = (float*)pool_calloc(p->pool, mesh->retained_data_capacity * data[i].components * sizeof(float));
+            if (!values) return false;
+            memcpy(values, data[i].values, count * data[i].components * sizeof(float));
+            mesh->retained_data[i].values = values;
+        }
+    }
     mesh->pose_index = build->pose_index;
     mesh->local_instance = local_instance;
     mesh->visible = true;
@@ -2558,13 +2688,13 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
                                                  0};
             }
         // SH3: `instance-count` instances without matrices all read the one identity matrix
-        unsigned divisor = unit && count > 1 ? count : 1;
+        unsigned divisor = unit && data_count ? mesh->retained_data_capacity : unit && count > 1 ? count : 1;
         for (unsigned i = 0; i < 4; i++)
             attributes[attribute_count++] = {mesh->instances,       i + 4,  4, 16 * sizeof(float),
                                              i * 4 * sizeof(float), divisor};
         for (unsigned i = 0; i < data_count; i++) {
-            NativeGlResource buffer = native_gl_buffer(build->entry->graphics, data[i].values,
-                                                       count * data[i].components * sizeof(float), false);
+            NativeGlResource buffer = native_gl_buffer(build->entry->graphics, mesh->retained_data[i].values,
+                                                       mesh->retained_data_capacity * data[i].components * sizeof(float), false);
             if (!scene3d_resource(build, buffer))
                 return false;
             mesh->instance_data[i] = buffer;
@@ -3613,10 +3743,17 @@ static bool scene3d_refresh_dynamic(Scene3dEntry* entry, DomElement* root, bool 
 // SH2: each numeric uniform restarts from its authored value, then takes a playing track's `uniforms.<name>`
 static bool scene3d_refresh_uniforms(Scene3dEntry* entry, DomElement* node, Scene3dShaderUniform* uniforms,
                                      unsigned count) {
+    Scene3dObjectValue object(node, "uniforms");
+    ItemReader authored = object.value;
+    if (count && (!authored.isMap() || authored.asMap().size() != count)) return false;
     for (unsigned u = 0; u < count; u++) {
         Scene3dShaderUniform* uniform = &uniforms[u];
         if (!uniform->values)
-            continue; // samplers carry no numbers
+            continue; // sampler references remain structural
+        unsigned length; bool color;
+        if (scene3d_uniform_value(authored.asMap().get(uniform->name), uniform->authored,
+                                  uniform->length, &length, &color) != 1 || length != uniform->length)
+            return false;
         memcpy(uniform->values, uniform->authored, uniform->length * sizeof(float));
         char property[32];
         snprintf(property, sizeof(property), "uniforms.%s", uniform->name);
@@ -3628,6 +3765,38 @@ static bool scene3d_refresh_uniforms(Scene3dEntry* entry, DomElement* node, Scen
                 uniform->values[c] = (float)value.numbers[c];
         }
     }
+    return true;
+}
+static bool scene3d_refresh_instance_data(Scene3dEntry* entry, DomElement* node, Scene3dMesh* mesh) {
+    if (!mesh->retained_data_count) return true;
+    Scene3dObjectValue object(node, "instance-data");
+    ItemReader authored = object.value;
+    if (!authored.isMap() || authored.asMap().size() != mesh->retained_data_count)
+        return scene3d_fail(entry, "instance-data must be a map of at most 6 attributes");
+    if (scene3d_present(node, "instance-count")) {
+        float count;
+        if (!scene3d_number(node, "instance-count", 1, &count) || count < 1 ||
+            count > mesh->retained_data_capacity || floorf(count) != count || mesh->instance_matrices)
+            return scene3d_fail(entry, "instance-count must be an integer in 1..16384 without instance matrices");
+        mesh->instance_count = (unsigned)count;
+    }
+    uint64_t hash = mesh->instance_matrices ?
+        hashmap_xxhash3(mesh->instance_matrices, mesh->instance_count * 16 * sizeof(float), mesh->instance_count, 0) : 0;
+    for (unsigned i = 0; i < mesh->retained_data_count; i++) {
+        const Scene3dInstanceData& data = mesh->retained_data[i];
+        ItemReader value = authored.asMap().get(data.name);
+        unsigned length = mesh->instance_count * data.components;
+        if (!value.isArray() || value.asArray().length() != length)
+            return scene3d_fail(entry, "instance data needs 1 to 4 numbers per instance under a GLSL name");
+        float* numbers = const_cast<float*>(data.values);
+        for (unsigned j = 0; j < length; j++)
+            if (!scene3d_scalar(value.asArray().get(j), &numbers[j]))
+                return scene3d_fail(entry, "invalid instance data value");
+        if (!native_gl_buffer_update(entry->graphics, mesh->instance_data[i], numbers, length * sizeof(float)))
+            return false;
+        hash = hashmap_xxhash3(numbers, length * sizeof(float), hash, 0);
+    }
+    mesh->instance_hash = hash;
     return true;
 }
 static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool projected) {
@@ -3670,6 +3839,7 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             return false;
         mesh->visible = pose.visible;
         mesh->world = scene3d_multiply(pose.world, mesh->local_instance);
+        if (!projected && !scene3d_refresh_instance_data(entry, node->as_element(), mesh)) return false;
         if (scene3d_tag(node->as_element(), "particle-emitter")) {
             Scene3dEmitterView particles = {};
             if (!scene3d_particles_view(entry->particles, node->as_element(), &particles))
