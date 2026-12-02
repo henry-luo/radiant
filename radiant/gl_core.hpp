@@ -52,6 +52,7 @@ struct NativeGlDraw {
     NativeGlDrawMode mode = NATIVE_GL_DRAW_FILL;
     bool additive = false; // premultiplied color adds to the existing scene
     bool transparent_depth_write = false; // retain fragment depth during alpha blending
+    bool opaque_no_depth_write = false; // suppress depth writes for an opaque color draw
 };
 struct NativeGlUniform { NativeGlResource program; int location; uint64_t generation; };
 // Holds the context current across a run of calls (one scene frame): each call then skips
