@@ -3,6 +3,8 @@
 #include "lambda/core/mark_reader.hpp"
 #include "lambda/core/lambda-decimal.hpp"
 #include "lambda/core/physics_scene.hpp"
+#include "lambda/core/print.h"
+#include "lambda/format/format.h"
 #include "lambda/input/input.hpp"
 #include "lambda/input/input-parsers.h"
 #include "lambda/input/css/dom_element.hpp"
@@ -97,31 +99,82 @@ static const Scene3dLane scene3d_lanes[] = {{0, 3, offsetof(Scene3dVertex, posit
                                             {12, 3, offsetof(Scene3dVertex, morph_normals)},
                                             {13, 3, offsetof(Scene3dVertex, morph_normals) + 3 * sizeof(float)}};
 static constexpr unsigned SCENE_LANE_COUNT = sizeof(scene3d_lanes) / sizeof(*scene3d_lanes);
+struct Scene3dMesh;
+struct Scene3dAssetBatch;
+struct Scene3dIndexBinding;
+// a stable owner slot permits a published binding to be exchanged without changing its owning pool.
+struct Scene3dResourceSlot {
+    NativeGlResource value;
+    Scene3dResourceSlot *next, **previous;
+    Scene3dAssetBatch* batch;
+};
+struct Scene3dTextureUse;
+struct Scene3dTextureState {
+    NativeGlResource variants[2]; // linear and sRGB
+    unsigned variant_leases[2];
+    Scene3dTextureUse* users;
+    Scene3dTextureState *next, **previous;
+    Scene3dTextureState *retire_next, **retire_previous;
+    uint64_t upload_key;
+};
+struct Scene3dTextureUse {
+    Scene3dTextureState* texture;
+    struct Scene3dMaterial* material;
+    struct Scene3dShaderUniform* uniform;
+    Scene3dTextureUse *next_input, *next_user, **previous_user;
+    uint64_t hash;
+    unsigned slot, uv_requirement;
+    bool srgb, variant_srgb;
+};
 struct Scene3dGeometry {
+    Scene3dMesh* consumers;
+    Scene3dGeometry *retiring_unit_next, *index_pending_next, *index_owned_next;
+    Scene3dIndexBinding* index_binding;
+    Scene3dResourceSlot *vertex_owner, *unit_owner;
     NativeGlResource vertices, indices;
     unsigned vertex_count, index_count, vertex_stride;
     Scene3dTopology topology;
     Scene3dVec center;
     NativeGlResource unit_vertices;
+    unsigned unit_users;
     unsigned bone_index_count, morph_count;
+    // Wide targets share one dynamically blended vertex buffer across their consumers.
+    const Scene3dGeometrySource* wide_morph_source;
+    void* wide_morph_vertices;
+    float* wide_morph_last_weights;
+    bool wide_morph_uploaded;
     bool has_colors, has_tangents, rgba, vertex_alpha, has_uv0, has_uv1, source_uvs;
     unsigned lanes, offsets[SCENE_LANE_COUNT];
+    uint64_t vertex_hash;
     uint64_t hash;     // of the uploaded vertices and indices, so environment captures survive re-projection
     Scene3dVec lo, hi; // bounds of the undeformed vertices, which fit shadow frustums
     float maximum_point_size;
+    bool branch_local;
+};
+struct Scene3dInlineTexture {
+    Scene3dResourceSlot* slot;
+    uint64_t upload_key, hash;
+    bool srgb, alpha;
 };
 struct Scene3dMaterial {
+    Scene3dMesh* consumers;
+    Scene3dMaterial* next_owned;
+    Scene3dTextureUse* textures;
     DomNodeRef source;
     uint64_t pose_version;
+    uint32_t sampled_generation;
+    bool branch_local, sampled, animated;
     float color[4], emissive[3]; // emissive is linear color times its intensity
+    float mtoon_shade[3], mtoon_shading[3]; // shade color, shift, boundary width and shift-map scale
     float pbr[2];                // standard materials: metalness, roughness
     // standard materials' maps (metalness in B and roughness in G; occlusion in R) and their strengths
     NativeGlResource maps[SCENE_MAP_COUNT];
+    Scene3dInlineTexture inline_texture;
     float normal_scale, occlusion_strength;
     float outdoor[SCENE_OUTDOOR_COUNT], foliage_color[3], wind_gust[3];
     float alpha_cutoff; // alpha-mode 'mask': fragments below it are discarded; 0 otherwise
-    bool source_transparent;
-    bool lambert, standard, physical, transparent, force_opaque, depth_only, display_blend;
+    bool source_transparent, authored_transparent;
+    bool lambert, standard, physical, mtoon, transparent, force_opaque, depth_only, display_blend;
     int side;
     float physical_values[SCENE_PHYSICAL_COUNT], physical_colors[SCENE_PHYSICAL_COLORS][3], dielectric;
     bool transmission; // declared factor/map/track; numeric playback does not change the program key
@@ -130,6 +183,12 @@ struct Scene3dMaterial {
     uint64_t texture_hash;        // of its textures' sources and samplers
     struct Scene3dShader* shader; // a shader material's program inputs; null for the built-in models
 };
+struct Scene3dMaterialEditRef {
+    DomNode* source;
+    Scene3dMaterial *live, *candidate;
+};
+using Scene3dMaterialEdits =
+    TypedHashMap<Scene3dMaterialEditRef, HashMapPointerMemberKeyOps<Scene3dMaterialEditRef, &Scene3dMaterialEditRef::source>>;
 // A shader-material or simulation uniform as authored: numbers (a float, vector, mat4 or an array of
 // them; a color string is three linear numbers) or what a sampler reads: a texture, or a simulation
 // variable's latest records. `components` per element comes from the linked programs; uniforms no
@@ -194,6 +253,8 @@ struct Scene3dInstanceData {
 struct Scene3dShaderProgram {
     uint64_t key, generation;
     NativeGlResource program;
+    unsigned users;
+    bool effect, retire_when_unused;
 };
 static constexpr unsigned SCENE_LOD_LEVEL_LIMIT = 16;
 struct Scene3dLodChoice {
@@ -203,8 +264,9 @@ struct Scene3dLodChoice {
     unsigned selected;
     bool initialized, used;
 };
+struct Scene3dObjectPose;
 struct Scene3dLod {
-    int pose_index;
+    Scene3dObjectPose* pose;
     Scene3dMatrix world;
     float distances[SCENE_LOD_LEVEL_LIMIT], hysteresis;
     unsigned count;
@@ -216,7 +278,10 @@ struct Scene3dLodBranch {
     Scene3dLodBranch* parent;
 };
 struct Scene3dMesh {
-    int pose_index;
+    Scene3dMesh *geometry_previous, *geometry_next, *material_previous, *material_next;
+    Scene3dResourceSlot* vertex_owner;
+    unsigned instance_divisor;
+    Scene3dObjectPose* pose;
     Scene3dGeometry* geometry;
     Scene3dMaterial* material;
     Scene3dMatrix world;
@@ -224,6 +289,8 @@ struct Scene3dMesh {
     NativeGlResource instances, vertices, instance_data[SCENE_INSTANCE_DATA_LIMIT], particle_positions, particle_births;
     Scene3dInstanceData* retained_data;
     unsigned retained_data_count, retained_data_capacity;
+    uint32_t sampled_generation;
+    bool sampled;
     bool gpu_particles, cpu_particles, particle_fading, particle_sorted, particle_billboard;
     bool particle_trail;
     NativeGlResource particle_trails;
@@ -258,6 +325,7 @@ struct Scene3dMesh {
     NativeGlResource palette;
     float morph_weights[2], morph_base_weights[2];
     NativeGlResource program, shader_shadow_program; // shader programs linked for this mesh's instance attributes
+    float *wide_morph_weights, *wide_morph_base_weights;
 };
 enum { SCENE_LAYER_SCENE, SCENE_LAYER_ENVIRONMENT, SCENE_LAYER_UNUSED };
 // Four RGBA texels per light; four records share a texture row.
@@ -306,10 +374,112 @@ struct Scene3dFog {
 struct Scene3dObjectPose {
     DomNodeRef source;
     Scene3dMatrix world, local;
-    int parent;
+    Scene3dObjectPose* parent;
     uint32_t local_generation;
     bool visible, local_visible, local_valid;
+    bool world_changed, animated, animation_dirty;
 };
+// a direct scene child has a range of pose/draw memberships. For render-only
+// branches, its private draw allocations can retire independently of the scene.
+struct Scene3dDrawStorage {
+    Pool* pool;
+    Scene3dMaterial* materials;
+    Scene3dGeometry* index_users;
+    NativeGlResource* resources;
+    int resource_count, resource_capacity;
+    Scene3dResourceSlot* resource_slots;
+    unsigned resource_slot_count;
+    NativeGlResource identity;
+    unsigned geometry_count, texture_count;
+};
+struct Scene3dSourceKeys {
+    uint64_t appearance = 5381, transforms = 5381;
+};
+struct Scene3dSourceFingerprint {
+    DomNodeRef source;
+    uint64_t key;
+    Scene3dSourceKeys keys;
+    unsigned nodes;
+    uint32_t generation;
+    struct Scene3dSharedDefinition* asset = nullptr;
+    struct Scene3dSharedDefinition* child_texture = nullptr;
+    uint64_t local_key = 0, child_key = 0;
+};
+struct Scene3dBranchId {
+    const char* name;
+    Scene3dBranchId* next;
+};
+enum Scene3dAssetKind { SCENE_ASSET_NONE, SCENE_ASSET_GEOMETRY, SCENE_ASSET_MATERIAL, SCENE_ASSET_TEXTURE };
+struct Scene3dSharedDefinition {
+    DomNodeRef source;
+    Scene3dGeometrySource* geometry_source;
+    Pool* revision;
+    Scene3dSharedDefinition *next_revision, **previous_revision;
+    const char* name;
+    Scene3dGeometry* geometries[SCENE_TOPOLOGY_COUNT];
+    Scene3dMaterial* material;
+    Scene3dTextureState* texture_state;
+    uint64_t texture_hash;
+    Scene3dAssetKind kind;
+    bool texture_alpha, branch_local;
+};
+struct Scene3dIdRef {
+    const char* name;
+    Scene3dSharedDefinition* asset;
+};
+using Scene3dIdMap = TypedHashMap<Scene3dIdRef, HashMapCStrMemberKeyOps<Scene3dIdRef, &Scene3dIdRef::name>>;
+struct Scene3dSourceIndex {
+    DomNodeRef source;
+    int index;
+    static uint64_t hash(const Scene3dSourceIndex& value, uint64_t seed0, uint64_t seed1) {
+        return dom_node_ref_identity_hash(value.source, seed0, seed1);
+    }
+    static bool equals(const Scene3dSourceIndex& left, const Scene3dSourceIndex& right) {
+        return dom_node_ref_identity_compare(left.source, right.source) == 0;
+    }
+};
+
+using Scene3dSourceMap = TypedHashMap<Scene3dSourceIndex, Scene3dSourceIndex>;
+
+struct Scene3dBranch {
+    Scene3dSourceFingerprint fingerprint;
+    uint64_t source_weight;
+    Scene3dSourceFingerprint* resources;
+    int resource_count;
+    int pose_first, pose_count, mesh_first, mesh_count;
+    int previous;
+    bool patchable, exported_assets, hidden_definitions, hidden_assets;
+    uint64_t definition_key;
+    unsigned definition_count;
+    uint32_t definition_generation;
+    Scene3dBranchId* ids;
+    Scene3dDrawStorage draws;
+};
+struct Scene3dIndexBinding {
+    NativeGlResource buffer;
+    size_t length;
+    unsigned users;
+    char* bytes() { return reinterpret_cast<char*>(this + 1); }
+};
+struct Scene3dIndexBuffer {
+    const char* bytes;
+    size_t length;
+    Scene3dIndexBinding* binding;
+};
+using Scene3dIndexBufferMap = TypedHashMap<Scene3dIndexBuffer,
+    HashMapLenStrMemberKeyOps<Scene3dIndexBuffer, &Scene3dIndexBuffer::bytes, &Scene3dIndexBuffer::length>>;
+struct Scene3dUnitBinding {
+    Scene3dGeometry* geometry;
+    Scene3dResourceSlot* staged;
+};
+using Scene3dUnitBindingMap = TypedHashMap<Scene3dUnitBinding,
+    HashMapPointerMemberKeyOps<Scene3dUnitBinding, &Scene3dUnitBinding::geometry>>;
+// uploads for unchanged declarations are staged together and owned by the scene once published.
+struct Scene3dAssetBatch {
+    Scene3dDrawStorage storage;
+    Scene3dAssetBatch *next, **previous;
+};
+enum Scene3dPoseBinding { SCENE_POSE_NONE, SCENE_POSE_ENVIRONMENT, SCENE_POSE_SERVICES };
 struct Scene3dProjection {
     Pool* pool;
     uint64_t pose_version;
@@ -317,10 +487,15 @@ struct Scene3dProjection {
     int mesh_count, mesh_capacity;
     Scene3dLod** lods;
     int lod_count, lod_capacity;
-    bool frustum_culling, requires_pose_projection;
+    bool frustum_culling;
+    Scene3dPoseBinding pose_binding;
     NativeGlResource identity;
     NativeGlResource* resources;
     int resource_count, resource_capacity;
+    Scene3dResourceSlot* resource_slots;
+    Scene3dTextureState* named_textures;
+    Scene3dTextureState* retiring_textures;
+    Scene3dGeometry* retiring_units;
     Scene3dMatrix camera_world;
     Scene3dEffect effects[SCENE_EFFECT_LIMIT];
     unsigned effect_count, linear_effects, display_effects;
@@ -347,10 +522,22 @@ struct Scene3dProjection {
     bool environment_imaged;
     uint64_t environment_image_hash;
     unsigned geometry_count, texture_count;
-    Scene3dObjectPose* poses;
+    Scene3dObjectPose** poses;
     int pose_count, pose_capacity;
-    int* dynamic_objects;
+    Scene3dObjectPose** dynamic_objects;
     int dynamic_count, dynamic_capacity;
+    Scene3dBranch* branches;
+    int branch_count;
+    Scene3dSourceMap source_branches;
+    uint64_t root_key;
+    Scene3dSourceKeys root_keys;
+    uint32_t source_epoch;
+    Scene3dIdMap ids;
+    Scene3dIndexBufferMap indices;
+    Scene3dAssetBatch* shared_uploads;
+    Scene3dSharedDefinition* revisions;
+    unsigned definition_count;
+    size_t id_limit;
 };
 struct Scene3dProgramState {
     uint64_t frame;
@@ -431,37 +618,53 @@ struct Scene3dEntry {
 static const char* scene3d_admit_services(void* owner);
 static const char* scene3d_sample_services(void* owner, double time);
 static void scene3d_audio_poll(void* owner, double now_ms);
+// The journal lends weak node identities for one observation interval.
+static constexpr unsigned SCENE3D_SOURCE_WRITES = 1024;
 struct Scene3dRegistry : DomDocumentResourceData {
     DomDocument* document;
     Scene3dEntry* entries;
     unsigned count;
     uint64_t navigation_sequence, physics_sequence;
+    uint32_t source_epoch_start, source_epoch_end, camera_epoch_start, attribute_epoch_start;
+    DomNodeRef attribute_writes[SCENE3D_SOURCE_WRITES];
     double clock_anchor_ms, clock_anchor_scheduler;
     bool clock_anchor_valid, clock_anchor_virtual;
 };
 // build-only references never survive projection; IDs and GPU payloads are copied.
 struct Scene3dDefinition {
     DomElement* source;
+    Scene3dBranch* owner;
     char id[128];
+    unsigned subtree_end;
     Scene3dGeometrySource* geometry_source;
     Scene3dGeometry* geometries[SCENE_TOPOLOGY_COUNT];
     Scene3dMaterial* material;
+    Scene3dTextureState* texture_state;
+    Scene3dResourceSlot* staged_variants[2];
+    Scene3dDrawStorage* texture_staging;
+    Scene3dInlineTexture* inline_texture;
+    const Scene3dInlineTexture* reuse_inline_texture;
+    bool reuse_texture_variants;
     // a texture uploads once per color space it is read in: sRGB for colors, linear for data maps
     NativeGlResource texture, linear_texture;
     uint64_t texture_hash;
     bool texture_alpha;
-    bool thumbnail_skip;
+    bool thumbnail_skip, hidden;
+    Scene3dSharedDefinition* resident;
+    Scene3dDefinition* next_borrow;
 };
 struct Scene3dDefinitionRef {
     const char* id;
     DomElement* source;
     Scene3dDefinition* definition;
 };
-struct Scene3dIndexBuffer {
-    const char* bytes;
-    size_t length;
-    NativeGlResource buffer;
+struct Scene3dStagedShader {
+    Scene3dShader* resident;
+    Scene3dShader copy;
+    Scene3dStagedShader* next;
 };
+static void scene3d_destroy_index_map(Scene3dEntry* entry, Scene3dIndexBufferMap& indices);
+
 struct Scene3dBuild {
     Scene3dEntry* entry;
     UiContext* ui;
@@ -471,21 +674,42 @@ struct Scene3dBuild {
     lam::Own<hashmap> inline_texture_images;
     TypedHashMap<Scene3dDefinitionRef, HashMapCStrMemberKeyOps<Scene3dDefinitionRef, &Scene3dDefinitionRef::id>> by_id;
     TypedHashMap<Scene3dDefinitionRef, HashMapPointerMemberKeyOps<Scene3dDefinitionRef, &Scene3dDefinitionRef::source>> by_node;
-    TypedHashMap<Scene3dIndexBuffer, HashMapLenStrMemberKeyOps<Scene3dIndexBuffer, &Scene3dIndexBuffer::bytes,
-                                                             &Scene3dIndexBuffer::length>> index_buffers;
     const char* camera;
     const char* environment; // the id of the environment that lights the scene
     unsigned char layer;
     DomElement* mesh_source;
     Scene3dLodBranch* lod;
-    int pose_index;
+    Scene3dObjectPose* pose;
     bool model_thumbnail;
+    bool patching, needs_compile;
+    Scene3dDrawStorage* draws;
+    Scene3dBranch* branch;
+    Scene3dDrawStorage* asset_storage;
+    Scene3dAssetBatch* staged_assets;
+    Scene3dIndexBufferMap staged_indices;
+    Scene3dGeometry* index_pending;
+    unsigned index_uploads;
+    Scene3dUnitBindingMap staged_units;
+    Scene3dDefinition* borrowed;
+    Scene3dStagedShader* staged_shaders;
+    Pool* lookup_pool;
+    const Scene3dIdMap *entering, *leaving;
+    const Scene3dMaterialEdits* material_edits;
+
+    Pool* asset_pool() const {
+        return asset_storage ? asset_storage->pool : entry->projection.pool;
+    }
+
+    Pool* draw_pool() const {
+        return draws ? draws->pool : entry->projection.pool;
+    }
 
     ~Scene3dBuild() {
         if (inline_texture_images) image_resource_cache_cleanup(&inline_texture_images);
-        index_buffers.destroy();
         by_node.destroy();
         by_id.destroy();
+        scene3d_destroy_index_map(entry, staged_indices);
+        staged_units.destroy();
         mem_free(definitions);
     }
 };
@@ -507,6 +731,37 @@ static bool scene3d_fail(Scene3dEntry* entry, const char* message) {
     log_error("scene3d projection: %s", message);
     return false;
 }
+
+static Scene3dDrawStorage* scene3d_shared_asset_storage(Scene3dBuild* build) {
+    if (!build->staged_assets) {
+        Pool* pool = mem_pool_create((MemContext*)build->root->doc->services.mem_ctx,
+                                     MEM_ROLE_RENDER, "scene3d.shared_uploads");
+        auto* batch = pool ? (Scene3dAssetBatch*)pool_calloc(pool, sizeof(Scene3dAssetBatch)) : nullptr;
+        if (!batch) {
+            mem_pool_destroy(pool);
+            scene3d_fail(build->entry, "shared asset staging allocation failed");
+            return nullptr;
+        }
+        batch->storage.pool = pool;
+        build->staged_assets = batch;
+    }
+    return &build->staged_assets->storage;
+}
+
+struct Scene3dAssetScope {
+    Scene3dBuild* build;
+    Scene3dDrawStorage* previous;
+    bool valid;
+
+    Scene3dAssetScope(Scene3dBuild* build, Scene3dDefinition* definition, Scene3dDrawStorage* staging = nullptr)
+        : build(build), previous(build->asset_storage) {
+        build->asset_storage = definition->resident ? scene3d_shared_asset_storage(build)
+            : staging ? staging : definition->owner ? &definition->owner->draws : nullptr;
+        valid = !definition->resident || build->asset_storage;
+    }
+    ~Scene3dAssetScope() { build->asset_storage = previous; }
+    explicit operator bool() const { return valid; }
+};
 bool scene3d_tag(DomElement* node, const char* tag) {
     return strcmp(node->local_name(), tag) == 0;
 }
@@ -637,9 +892,6 @@ static bool scene3d_appearance_attribute(DomElement* node, const char* tag, cons
     return false;
 }
 
-struct Scene3dSourceKeys {
-    uint64_t appearance = 5381, transforms = 5381;
-};
 
 // Numeric uniform values can refresh retained materials; binding names, shapes and samplers remain structural.
 static int scene3d_uniform_value(ItemReader value, float* values, unsigned capacity, unsigned* count, bool* color);
@@ -711,9 +963,51 @@ static bool scene3d_hash_instance_data(DomElement* node, uint64_t* structure, ui
     }
     return true;
 }
+struct Scene3dSourceAttributeHash {
+    StringBuf* number_text = nullptr;
+
+    ~Scene3dSourceAttributeHash() { if (number_text) stringbuf_free(number_text); }
+
+    uint64_t add(uint64_t hash, DomElement* element, const char* key) {
+        Element* backing = dom_element_backing(element);
+        if (backing && !element->has_recorded_attributes() && !dom_attribute_is_internal(key)) {
+            const ShapeEntry* field = markup_attribute_field((const TypeMap*)backing->type, key);
+            if (field && !field->ns) {
+                Item value = map_shape_field_to_item(backing->data, field);
+                if (const String* text = value.get_safe_string())
+                    return hash_djb2_add_extend(hash, text->chars, strlen(text->chars) + 1);
+                ItemReader scalar(value.to_const());
+                if (!scalar.isNumber() || scalar.getType() == LMD_TYPE_COMPLEX) {
+                    // keep Mark lookup semantics for compound values, including spread attributes.
+                    Item authored = scene3d_value(element, key).item();
+                    return hash_djb2_add_extend(hash, &authored.item, sizeof(authored.item));
+                }
+                if (element->storage_owner()) {
+                    // hash the same lexical bytes as the DOM getter without interning them.
+                    if (scalar.getType() == LMD_TYPE_INT) {
+                        char text[PRINT_INT_VALUE_CHARS_CAP];
+                        size_t length = print_int_value_chars(text, lambda_int_item_value(value));
+                        if (length) return hash_djb2_add_extend(hash, text, length + 1);
+                    }
+                    if (!number_text) number_text = stringbuf_new(element->storage_pool());
+                    if (number_text) {
+                        stringbuf_reset(number_text);
+                        format_number(number_text, value);
+                        return hash_djb2_add_extend(hash, number_text->str->chars, number_text->length + 1);
+                    }
+                }
+            }
+        }
+        const char* text = element->get_attribute(key);
+        if (text) return hash_djb2_add_extend(hash, text, strlen(text) + 1);
+        Item value = scene3d_value(element, key).item();
+        return hash_djb2_add_extend(hash, &value.item, sizeof(value.item));
+    }
+};
+
 // camera view attributes affect only the main pass. Appearance edits refresh draw records in place.
 static bool scene3d_hash_source(DomNode* node, uint64_t* hash, unsigned* count, unsigned depth,
-                               bool projection, Scene3dSourceKeys* keys) {
+                               bool projection, Scene3dSourceKeys* keys, Scene3dSourceAttributeHash& values, bool shallow = false) {
     // navigation owns its own validation/cache; its edits do not replace GPU resources.
     if (projection && node->is_element() &&
         (scene3d_navigation_tag(node->as_element()) || scene3d_audio_tag(node->as_element())))
@@ -785,30 +1079,23 @@ static bool scene3d_hash_source(DomNode* node, uint64_t* hash, unsigned* count, 
                 destination = &keys->transforms;
             }
             *destination = hash_djb2_add_extend(*destination, key, strlen(key) + 1);
-            const char* text = element->get_attribute(key);
-            if (text)
-                *destination = hash_djb2_add_extend(*destination, text, strlen(text) + 1);
-            else {
-                // compound attributes are immutable Lambda values; hash their identity without
-                // retaining GC pointers or walking large vertex/index arrays on every camera move.
-                Item value = scene3d_value(element, key).item();
-                *destination = hash_djb2_add_extend(*destination, &value.item, sizeof(value.item));
-            }
+            *destination = values.add(*destination, element, key);
         }
     } else if (node->is_text() && node->as_text()->native_string) {
         String* text = node->as_text()->native_string;
         *hash = hash_djb2_add_extend(*hash, text->chars, text->len + 1);
     }
-    if (node->is_element())
+    if (!shallow && node->is_element())
         for (DomNode* child = node->as_element()->first_child; child; child = child->next_sibling)
-            if (!scene3d_hash_source(child, hash, count, depth + 1, projection, keys))
+            if (!scene3d_hash_source(child, hash, count, depth + 1, projection, keys, values))
                 return false;
     const uint8_t end = 0xff;
     *hash = hash_djb2_add_extend(*hash, &end, sizeof(end));
     return true;
 }
 bool scene3d_source_key(DomNode* node, uint64_t* hash, unsigned* count, unsigned depth, bool projection) {
-    return scene3d_hash_source(node, hash, count, depth, projection, nullptr);
+    Scene3dSourceAttributeHash values;
+    return scene3d_hash_source(node, hash, count, depth, projection, nullptr, values);
 }
 const char* scene3d_text(DomElement* node, const char* key) {
     ItemReader value = scene3d_value(node, key);
@@ -1171,23 +1458,112 @@ static bool scene3d_shader_shadow_name(const char* name) {
         if (!strcmp(name, reserved)) return true;
     return false;
 }
-static bool scene3d_resource(Scene3dBuild* build, NativeGlResource resource) {
+static bool scene3d_resource(Scene3dBuild* build, NativeGlResource resource, bool private_draw = false,
+                             Scene3dResourceSlot** replaceable = nullptr, Scene3dDrawStorage* storage = nullptr) {
     if (!resource.id)
         return scene3d_fail(build->entry, native_gl_diagnostic(build->entry->graphics));
     Scene3dProjection* p = &build->entry->projection;
-    if (!lam::pool_grow_array(p->pool, &p->resources, &p->resource_capacity, p->resource_count + 1, 32)) {
+    Scene3dDrawStorage* draws = storage ? storage : private_draw ? build->draws : build->asset_storage;
+    Pool* pool = draws ? draws->pool : p->pool;
+    if (replaceable) {
+        auto* slot = (Scene3dResourceSlot*)pool_alloc(pool, sizeof(Scene3dResourceSlot));
+        if (!slot) {
+            native_gl_release(build->entry->graphics, resource);
+            return scene3d_fail(build->entry, "resource registry allocation failed");
+        }
+        auto*& head = draws ? draws->resource_slots : p->resource_slots;
+        auto* batch = build->staged_assets;
+        if (batch && draws != &batch->storage)
+            batch = nullptr;
+        *slot = {resource, head, !draws || batch ? &head : nullptr, batch};
+        if (head && slot->previous)
+            head->previous = &slot->next;
+        head = *replaceable = slot;
+        if (draws)
+            draws->resource_slot_count++;
+        return true;
+    }
+    auto*& resources = draws ? draws->resources : p->resources;
+    int& count = draws ? draws->resource_count : p->resource_count;
+    int& capacity = draws ? draws->resource_capacity : p->resource_capacity;
+    if (!lam::pool_grow_array(pool, &resources, &capacity, count + 1, draws ? 8 : 32)) {
         // failed adoption must release the just-created resource before discarding the projection.
         native_gl_release(build->entry->graphics, resource);
         return scene3d_fail(build->entry, "resource registry allocation failed");
     }
-    p->resources[p->resource_count++] = resource;
+    resources[count++] = resource;
     return true;
 }
+static Scene3dAssetKind scene3d_asset_kind(const char* tag) {
+    if (!strcmp(tag, "geometry")) return SCENE_ASSET_GEOMETRY;
+    if (!strcmp(tag, "material")) return SCENE_ASSET_MATERIAL;
+    if (!strcmp(tag, "texture")) return SCENE_ASSET_TEXTURE;
+    return SCENE_ASSET_NONE;
+}
+
+static void scene3d_copy_asset(Scene3dSharedDefinition* asset, const Scene3dDefinition& definition) {
+    asset->geometry_source = definition.geometry_source;
+    asset->material = definition.material;
+    asset->texture_state = definition.texture_state;
+    asset->texture_hash = definition.texture_hash;
+    asset->texture_alpha = definition.texture_alpha;
+    memcpy(asset->geometries, definition.geometries, sizeof(asset->geometries));
+}
+
+static Scene3dDefinition* scene3d_borrow_definition(Scene3dBuild* build, const char* name, const char* tag) {
+    const Scene3dIdRef key = {name, nullptr};
+    if ((build->entering && build->entering->get(key)) || (build->leaving && build->leaving->get(key)))
+        return nullptr;
+    const auto* record = build->entry->projection.ids.get(key);
+    if (!record || !record->asset || record->asset->kind != scene3d_asset_kind(tag))
+        return nullptr;
+    auto* asset = record->asset;
+    if (asset->branch_local) {
+        // a new cross-branch binding requires full admission of its owner and consumers.
+        build->needs_compile = true;
+        return nullptr;
+    }
+    auto* node = dom_node_ref_validate(build->root->doc, asset->source);
+    if (!node || !node->is_element())
+        return nullptr;
+    auto* borrowed = (Scene3dDefinition*)pool_calloc(build->lookup_pool, sizeof(Scene3dDefinition));
+    if (!borrowed)
+        return nullptr;
+    borrowed->source = node->as_element();
+    borrowed->resident = asset;
+    borrowed->geometry_source = asset->geometry_source;
+    borrowed->material = asset->material;
+    borrowed->texture_state = asset->texture_state;
+    if (auto* state = borrowed->texture_state) {
+        borrowed->linear_texture = state->variants[0];
+        borrowed->texture = state->variants[1];
+    }
+    borrowed->texture_hash = asset->texture_hash;
+    borrowed->texture_alpha = asset->texture_alpha;
+    memcpy(borrowed->geometries, asset->geometries, sizeof(borrowed->geometries));
+    borrowed->next_borrow = build->borrowed;
+    build->borrowed = borrowed;
+    build->by_id.set({record->name, borrowed->source, borrowed});
+    return build->by_id.oom() ? nullptr : borrowed;
+}
+
 static Scene3dDefinition* scene3d_definition(Scene3dBuild* build, DomElement* source, const char* reference,
                                              const char* tag) {
     Scene3dDefinitionRef key = {reference, source, nullptr};
     const auto* found = reference ? build->by_id.get(key) : build->by_node.get(key);
-    return found && scene3d_tag(found->source, tag) ? found->definition : nullptr;
+    if (!found)
+        return build->patching && reference ? scene3d_borrow_definition(build, reference, tag) : nullptr;
+    if (!scene3d_tag(found->source, tag))
+        return nullptr;
+    auto* definition = found->definition;
+    if (definition->owner && definition->owner != build->branch) {
+        if (build->patching) {
+            build->needs_compile = true;
+            return nullptr;
+        }
+        definition->owner->exported_assets = true;
+    }
+    return definition;
 }
 
 static bool scene3d_validate_text_attributes(Scene3dEntry* entry, DomElement* node) {
@@ -1219,42 +1595,60 @@ static bool scene3d_validate_text_attributes(Scene3dEntry* entry, DomElement* no
     return !invalid_map || scene3d_fail(entry, "material texture reference requires a string or symbol");
 }
 
-static bool scene3d_collect_definitions(Scene3dBuild* build, DomElement* node, unsigned depth) {
+static bool scene3d_read_definition_id(Scene3dEntry* entry, DomElement* node, char (&name)[128]) {
+    if (!scene3d_validate_text_attributes(entry, node))
+        return false;
+    const char* id = scene3d_text(node, "id");
+    if (!id)
+        return true;
+    const size_t length = strlen(id);
+    if (!length || length >= sizeof(name))
+        return scene3d_fail(entry, "invalid scene ID");
+    str_copy(name, sizeof(name), id, length);
+    return true;
+}
+
+static bool scene3d_valid_child_text(Scene3dEntry* entry, DomNode* child) {
+    const auto* text = child->is_text() ? child->as_text()->native_string.get() : nullptr;
+    return !text || strspn(text->chars, " \t\r\n") == text->len ||
+           scene3d_fail(entry, "scene children must be scene elements");
+}
+
+static bool scene3d_collect_definitions(Scene3dBuild* build, DomElement* node, unsigned depth, bool hidden = false) {
     if (depth > 64 || build->definition_count == SCENE3D_NODE_LIMIT)
         return scene3d_fail(build->entry, "scene hierarchy quota exceeded");
     Scene3dDefinition* d = &build->definitions[build->definition_count++];
     d->source = node;
-    // these services can bind authored ancestor transforms and require a full projection.
-    auto& binds_pose = build->entry->projection.requires_pose_projection;
-    if (!binds_pose)
-        binds_pose = scene3d_tag(node, "motion-controller") || scene3d_audio_tag(node) ||
-                     scene3d_tag(node, "physics") || scene3d_tag(node, "rigid-body") ||
-                     scene3d_tag(node, "particle-emitter") || scene3d_tag(node, "environment") ||
-                     scene3d_present(node, "physics") || scene3d_present(node, "physics-body");
-    if (!scene3d_validate_text_attributes(build->entry, node))
-        return false;
-    const char* id = scene3d_text(node, "id");
-    if (id) {
-        size_t length = strlen(id);
-        if (!length || length >= sizeof(d->id))
-            return scene3d_fail(build->entry, "invalid scene ID");
-        str_copy(d->id, sizeof(d->id), id, length);
+    d->hidden = hidden || scene3d_audio_tag(node) || scene3d_navigation_tag(node);
+    // Bind matrices, simulation sources and captures can depend on authored ancestor transforms.
+    auto& pose_binding = build->entry->projection.pose_binding;
+    if (pose_binding != SCENE_POSE_SERVICES) {
+        if (scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone") ||
+            scene3d_tag(node, "motion-controller") || scene3d_tag(node, "physics") ||
+            scene3d_tag(node, "rigid-body") || scene3d_tag(node, "particle-emitter") ||
+            scene3d_audio_tag(node) || scene3d_present(node, "physics") ||
+            scene3d_present(node, "physics-body"))
+            pose_binding = SCENE_POSE_SERVICES;
+        else if (scene3d_tag(node, "environment"))
+            pose_binding = SCENE_POSE_ENVIRONMENT;
     }
+    if (!scene3d_read_definition_id(build->entry, node, d->id))
+        return false;
     Scene3dDefinitionRef definition = {d->id, node, d};
     if (build->by_id.get(definition)) {
-        if (id) return scene3d_fail(build->entry, "duplicate scene ID");
+        if (d->id[0]) return scene3d_fail(build->entry, "duplicate scene ID");
     } else build->by_id.set(definition);
     build->by_node.set(definition);
     if (build->by_id.oom() || build->by_node.oom())
         return scene3d_fail(build->entry, "definition index allocation failed");
     for (DomNode* child = node->first_child; child; child = child->next_sibling) {
         if (child->is_element()) {
-            if (!scene3d_collect_definitions(build, child->as_element(), depth + 1))
+            if (!scene3d_collect_definitions(build, child->as_element(), depth + 1, d->hidden))
                 return false;
-        } else if (child->is_text() && child->as_text()->native_string &&
-                   strspn(child->as_text()->native_string->chars, " \t\r\n") != child->as_text()->native_string->len)
-            return scene3d_fail(build->entry, "scene children must be scene elements");
+        } else if (!scene3d_valid_child_text(build->entry, child))
+            return false;
     }
+    d->subtree_end = build->definition_count;
     return true;
 }
 
@@ -1265,14 +1659,16 @@ static Scene3dGeometrySource* scene3d_geometry_source(Scene3dBuild* build, Scene
     }
     if (definition->geometry_source)
         return definition->geometry_source;
-    auto* source = (Scene3dGeometrySource*)pool_calloc(build->entry->projection.pool, sizeof(Scene3dGeometrySource));
+    Pool* pool = definition->owner ? definition->owner->draws.pool : build->asset_pool();
+    auto* source = (Scene3dGeometrySource*)pool_calloc(pool, sizeof(Scene3dGeometrySource));
     if (!source) {
         scene3d_fail(build->entry, "geometry source allocation failed");
         return nullptr;
     }
     char diagnostic[256] = {};
-    if (!scene3d_read_geometry(definition->source, build->entry->projection.pool, source, diagnostic,
-                               sizeof(diagnostic))) {
+    if (!scene3d_read_geometry(definition->source, pool, source, diagnostic, sizeof(diagnostic),
+                               SCENE3D_GEOMETRY_VERTEX_LIMIT, SCENE3D_GEOMETRY_VERTEX_LIMIT * 6,
+                               ANIMATION_VALUE_COMPONENT_LIMIT)) {
         scene3d_fail(build->entry, diagnostic);
         return nullptr;
     }
@@ -1297,7 +1693,7 @@ static Scene3dVertex scene3d_source_vertex(const Scene3dGeometrySource* source, 
         memcpy(vertex.skin_indices, source->deformation[0] + index * 4, sizeof(vertex.skin_indices));
         memcpy(vertex.skin_weights, source->deformation[1] + index * 4, sizeof(vertex.skin_weights));
     }
-    for (unsigned t = 0; t < source->morph_count; t++)
+    for (unsigned t = 0; t < source->morph_count && t < 2; t++)
         for (unsigned c = 0; c < 3; c++) {
             unsigned offset = t * source->vertex_count * 3 + index * 3 + c;
             vertex.morph_positions[t][c] = source->deformation[2][offset];
@@ -1318,7 +1714,7 @@ static void scene3d_append_quad(Scene3dVertex* vertices, uint32_t* indices, unsi
 }
 static bool scene3d_expand_drawable(Scene3dBuild* build, const Scene3dGeometrySource* source, Scene3dGeometry* geometry,
                                     Scene3dVertex** vertices, uint32_t** indices) {
-    Pool* pool = build->entry->projection.pool;
+    Pool* pool = build->asset_pool();
     Scene3dTopology kind = geometry->topology;
     unsigned count = source->index_count ? source->index_count : source->vertex_count;
     if (source->bone_index_count || source->morph_count)
@@ -1415,17 +1811,10 @@ static bool scene3d_expand_drawable(Scene3dBuild* build, const Scene3dGeometrySo
     }
     return true;
 }
-static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition* definition,
-                                         Scene3dTopology topology = SCENE_TRIANGLES) {
-    Scene3dGeometrySource* source = scene3d_geometry_source(build, definition);
-    if (!source)
-        return nullptr;
-    if (definition->geometries[topology])
-        return definition->geometries[topology];
-    Scene3dProjection* p = &build->entry->projection;
-    auto* geometry = (Scene3dGeometry*)pool_calloc(p->pool, sizeof(Scene3dGeometry));
-    if (!geometry)
-        return nullptr;
+static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySource* source,
+                                  Scene3dTopology topology, Scene3dGeometry* geometry,
+                                  Scene3dVertex*& vertices, uint32_t*& indices) {
+    Pool* pool = build->asset_pool();
     geometry->topology = topology;
     geometry->source_uvs = source->source_uvs;
     geometry->vertex_count = source->vertex_count;
@@ -1442,39 +1831,40 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
     if (source->sizes)
         for (unsigned i = 0; i < source->vertex_count; i++)
             geometry->maximum_point_size = fmaxf(geometry->maximum_point_size, source->sizes[i]);
-    Scene3dVertex* vertices = nullptr;
-    uint32_t* indices = source->indices;
+    vertices = nullptr;
+    indices = source->indices;
     if (topology == SCENE_TRIANGLES) {
         if ((geometry->index_count ? geometry->index_count : geometry->vertex_count) % 3) {
             scene3d_fail(build->entry, "invalid geometry component counts");
-            return nullptr;
+            return false;
         }
-        vertices = (Scene3dVertex*)pool_calloc(p->pool, sizeof(Scene3dVertex) * geometry->vertex_count);
+        vertices = (Scene3dVertex*)pool_calloc(pool, sizeof(Scene3dVertex) * geometry->vertex_count);
         if (!vertices)
-            return nullptr;
+            return false;
         for (unsigned i = 0; i < geometry->vertex_count; i++)
             vertices[i] = scene3d_source_vertex(source, i);
         if (!source->normals) {
-            float* sums = (float*)pool_calloc(p->pool, geometry->vertex_count * 3 * sizeof(float));
+            float* sums = (float*)pool_calloc(pool, geometry->vertex_count * 3 * sizeof(float));
             if (!sums)
-                return nullptr;
+                return false;
             mesh_accumulate_normals(source->positions, indices,
                                     geometry->index_count ? geometry->index_count : geometry->vertex_count, sums);
             for (unsigned i = 0; i < geometry->vertex_count; i++)
                 memcpy(vertices[i].normal, sums + i * 3, sizeof(vertices[i].normal));
+            pool_free(pool, sums);
         }
         for (unsigned i = 0; i < geometry->vertex_count; i++) {
             Scene3dVec n = {vertices[i].normal[0], vertices[i].normal[1], vertices[i].normal[2]};
             if (!scene3d_normalize(&n)) {
                 scene3d_fail(build->entry, "degenerate geometry normals");
-                return nullptr;
+                return false;
             }
             vertices[i].normal[0] = n.x;
             vertices[i].normal[1] = n.y;
             vertices[i].normal[2] = n.z;
         }
     } else if (!scene3d_expand_drawable(build, source, geometry, &vertices, &indices))
-        return nullptr;
+        return false;
     geometry->lo = source->lo;
     geometry->hi = source->hi;
     geometry->center = Scene3dVec{source->lo.x * .5f + source->hi.x * .5f, source->lo.y * .5f + source->hi.y * .5f,
@@ -1484,7 +1874,7 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
                       (geometry->has_uv1 ? 1u << 5 : 0);
     if (geometry->bone_index_count || topology == SCENE_LINE || topology == SCENE_SEGMENTS)
         geometry->lanes |= (1u << 6) | (1u << 7);
-    for (unsigned t = 0; t < geometry->morph_count; t++)
+    for (unsigned t = 0; t < geometry->morph_count && t < 2; t++)
         geometry->lanes |= (1u << (8 + t)) | (1u << (10 + t));
     for (unsigned lane = 0; lane < SCENE_LANE_COUNT; lane++)
         if (geometry->lanes & (1u << lane)) {
@@ -1499,55 +1889,282 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
                 memmove((char*)vertices + i * geometry->vertex_stride + geometry->offsets[lane],
                         (char*)(vertices + i) + scene3d_lanes[lane].offset, bytes);
             }
-    geometry->hash = hashmap_xxhash3(vertices, geometry->vertex_stride * geometry->vertex_count,
-                                     geometry->vertex_stride, geometry->index_count);
+    geometry->vertex_hash = hashmap_xxhash3(vertices, geometry->vertex_stride * geometry->vertex_count,
+                                            geometry->vertex_stride, geometry->vertex_count);
+    if (source->morph_count > 2) {
+        size_t bytes = (size_t)source->morph_count * source->vertex_count * 3 * sizeof(float);
+        geometry->vertex_hash = hashmap_xxhash3(source->deformation[2], bytes, geometry->vertex_hash, 0);
+        if (source->deformation[3])
+            geometry->vertex_hash = hashmap_xxhash3(source->deformation[3], bytes, geometry->vertex_hash, 1);
+    }
+    geometry->hash = geometry->vertex_hash;
     geometry->hash = hash_fnv1a_64_extend(geometry->hash, &geometry->topology, sizeof(geometry->topology));
     geometry->hash = hash_fnv1a_64_extend(geometry->hash, &geometry->source_uvs, sizeof(geometry->source_uvs));
     if (geometry->index_count)
         geometry->hash = hashmap_xxhash3(indices, sizeof(uint32_t) * geometry->index_count, geometry->hash, 0);
+    return true;
+}
+
+static void scene3d_destroy_index_binding(Scene3dEntry* entry, Scene3dIndexBinding* binding) {
+    native_gl_release(entry->graphics, binding->buffer);
+    pool_free(entry->projection.pool, binding);
+}
+
+static void scene3d_destroy_index_map(Scene3dEntry* entry, Scene3dIndexBufferMap& indices) {
+    size_t cursor = 0;
+    Scene3dIndexBuffer* item;
+    while (indices.next(&cursor, &item))
+        scene3d_destroy_index_binding(entry, item->binding);
+    indices.destroy();
+}
+
+static bool scene3d_release_index(Scene3dEntry* entry, Scene3dIndexBinding* binding) {
+    if (!binding)
+        return false;
+    assert(binding->users);
+    if (--binding->users)
+        return false;
+    entry->projection.indices.erase({binding->bytes(), binding->length, nullptr});
+    scene3d_destroy_index_binding(entry, binding);
+    entry->stats.patch_shared_index_buffers_retired++;
+    return true;
+}
+
+static bool scene3d_bind_index(Scene3dBuild& build, Scene3dGeometry& geometry, const uint32_t* indices) {
+    auto* entry = build.entry;
+    auto& projection = entry->projection;
+    Scene3dIndexBuffer key = {(const char*)indices, sizeof(uint32_t) * geometry.index_count, nullptr};
+    const auto* found = projection.indices.get(key);
+    if (!found)
+        found = build.staged_indices.get(key);
+    auto* binding = found ? found->binding : nullptr;
+    if (!binding) {
+        auto& cache = build.patching ? build.staged_indices : projection.indices;
+        if (!cache.initialized() && !cache.init(8))
+            return scene3d_fail(entry, "index buffer cache allocation failed");
+        binding = (Scene3dIndexBinding*)pool_alloc(projection.pool, sizeof(Scene3dIndexBinding) + key.length);
+        if (!binding)
+            return scene3d_fail(entry, "index buffer key allocation failed");
+        *binding = {native_gl_buffer(entry->graphics, indices, key.length), key.length, 0};
+        if (!binding->buffer.id) {
+            pool_free(projection.pool, binding);
+            return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+        }
+        // the key has the same lifetime as the device buffer, independent of source revisions.
+        memcpy(binding->bytes(), indices, key.length);
+        cache.set({binding->bytes(), binding->length, binding});
+        if (cache.oom()) {
+            scene3d_destroy_index_binding(entry, binding);
+            return scene3d_fail(entry, "index buffer cache allocation failed");
+        }
+        if (build.patching)
+            build.index_uploads++;
+    }
+    geometry.index_binding = binding;
+    geometry.indices = binding->buffer;
+    if (geometry.branch_local) {
+        geometry.index_owned_next = build.asset_storage->index_users;
+        build.asset_storage->index_users = &geometry;
+    }
+    if (build.patching) {
+        geometry.index_pending_next = build.index_pending;
+        build.index_pending = &geometry;
+    } else {
+        binding->users++;
+    }
+    return true;
+}
+
+static bool scene3d_commit_indices(Scene3dBuild& build) {
+    if (!build.index_pending)
+        return true;
+    auto& projection = build.entry->projection;
+    size_t cursor = 0, previous = 0;
+    Scene3dIndexBuffer* index;
+    while (build.staged_indices.next(&cursor, &index)) {
+        projection.indices.set(*index);
+        if (projection.indices.oom()) {
+            // staging only inserts keys absent from the current projection.
+            cursor = 0;
+            while (cursor < previous && build.staged_indices.next(&cursor, &index))
+                projection.indices.erase(*index);
+            return scene3d_fail(build.entry, "index buffer cache allocation failed");
+        }
+        previous = cursor;
+    }
+    while (auto* geometry = build.index_pending) {
+        build.index_pending = geometry->index_pending_next;
+        geometry->index_pending_next = nullptr;
+        geometry->index_binding->users++;
+    }
+    build.staged_indices.destroy();
+    build.entry->stats.patch_shared_index_buffers_uploaded += build.index_uploads;
+    return true;
+}
+
+static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition* definition,
+                                         Scene3dTopology topology = SCENE_TRIANGLES) {
+    if (definition && definition->geometries[topology])
+        return definition->geometries[topology];
+    if (!definition) {
+        scene3d_fail(build->entry, "missing geometry reference");
+        return nullptr;
+    }
+    Scene3dAssetScope scope(build, definition);
+    if (!scope)
+        return nullptr;
+    Scene3dGeometrySource* source = scene3d_geometry_source(build, definition);
+    if (!source)
+        return nullptr;
+    Scene3dProjection* p = &build->entry->projection;
+    Pool* pool = build->asset_pool();
+    auto* geometry = (Scene3dGeometry*)pool_calloc(pool, sizeof(Scene3dGeometry));
+    if (!geometry)
+        return nullptr;
+    geometry->branch_local = definition->owner != nullptr;
+    Scene3dVertex* vertices;
+    uint32_t* indices;
+    if (!scene3d_pack_geometry(build, source, topology, geometry, vertices, indices))
+        return nullptr;
     geometry->vertices =
         native_gl_buffer(build->entry->graphics, vertices, geometry->vertex_stride * geometry->vertex_count, false);
-    if (!scene3d_resource(build, geometry->vertices))
-        return nullptr;
-    if (geometry->index_count) {
-        // identical immutable index streams can share one upload, even when their vertex buffers differ.
-        Scene3dIndexBuffer key = {(const char*)indices, sizeof(uint32_t) * geometry->index_count, {}};
-        const Scene3dIndexBuffer* cached = build->index_buffers.get(key);
-        if (cached) geometry->indices = cached->buffer;
-        else {
-            geometry->indices = native_gl_buffer(build->entry->graphics, indices, key.length);
-            if (!scene3d_resource(build, geometry->indices))
-                return nullptr;
-            key.buffer = geometry->indices;
-            build->index_buffers.set(key);
-            if (build->index_buffers.oom()) {
-                scene3d_fail(build->entry, "index buffer cache allocation failed");
-                return nullptr;
-            }
+    if (geometry->morph_count > 2) {
+        // Geometry may outlive the definition pool when it is shared across branches.
+        auto* retained = (Scene3dGeometrySource*)pool_calloc(pool, sizeof(Scene3dGeometrySource));
+        size_t delta_bytes = (size_t)source->morph_count * source->vertex_count * 3 * sizeof(float);
+        if (retained) {
+            retained->vertex_count = source->vertex_count;
+            retained->morph_count = source->morph_count;
+            retained->deformation[2] = (float*)pool_alloc(pool, delta_bytes);
+            if (source->deformation[3]) retained->deformation[3] = (float*)pool_alloc(pool, delta_bytes);
         }
-    }
-    p->geometry_count++;
+        if (!retained || !retained->deformation[2] || (source->deformation[3] && !retained->deformation[3])) {
+            if (geometry->vertices.id) native_gl_release(build->entry->graphics, geometry->vertices);
+            scene3d_fail(build->entry, "morph source retention failed");
+            return nullptr;
+        }
+        memcpy(retained->deformation[2], source->deformation[2], delta_bytes);
+        if (source->deformation[3]) memcpy(retained->deformation[3], source->deformation[3], delta_bytes);
+        geometry->wide_morph_source = retained;
+        geometry->wide_morph_vertices = vertices;
+        geometry->wide_morph_last_weights = (float*)pool_alloc(pool, geometry->morph_count * sizeof(float));
+        if (!geometry->wide_morph_last_weights) {
+            if (geometry->vertices.id) native_gl_release(build->entry->graphics, geometry->vertices);
+            scene3d_fail(build->entry, "morph staging allocation failed");
+            return nullptr;
+        }
+    } else pool_free(pool, vertices);
+    const bool named_shared = p->branches && !geometry->branch_local &&
+                              (definition->resident || definition->id[0]);
+    if (!scene3d_resource(build, geometry->vertices, false, named_shared ? &geometry->vertex_owner : nullptr))
+        return nullptr;
+    if (geometry->index_count && !scene3d_bind_index(*build, *geometry, indices))
+        return nullptr;
+    if (indices && indices != source->indices)
+        pool_free(pool, indices);
+    if (build->asset_storage)
+        build->asset_storage->geometry_count++;
+    else
+        p->geometry_count++;
     definition->geometries[topology] = geometry;
     return geometry;
 }
 
 // `srgb` is the slot's default: base color and emission are sRGB, data maps linear;
 // a texture's own `color-space` overrides it
+static uint64_t scene3d_texture_upload_key(DomElement* source) {
+    Scene3dSourceAttributeHash attributes;
+    uint64_t key = 5381;
+    for (const char* field : {"src", "wrap-s", "wrap-t", "min-filter", "mag-filter", "max-size", "width", "height"})
+        key = attributes.add(key, source, field);
+    return key;
+}
+
+static bool scene3d_texture_space(Scene3dEntry* entry, DomElement* source, bool* srgb) {
+    const char* space = scene3d_text(source, "color-space");
+    if (space && strcmp(space, "srgb") && strcmp(space, "linear"))
+        return scene3d_fail(entry, "invalid texture color space");
+    if (space)
+        *srgb = !strcmp(space, "srgb");
+    return true;
+}
+
+static void scene3d_link_named_texture(Scene3dProjection& projection, Scene3dTextureState* state) {
+    auto*& head = projection.named_textures;
+    state->previous = &head;
+    state->next = head;
+    if (head)
+        head->previous = &state->next;
+    head = state;
+}
+
+static bool scene3d_release_texture_variant(Scene3dEntry* entry, Scene3dTextureState* state, unsigned variant) {
+    auto& handle = state->variants[variant];
+    if (!handle.id)
+        return false;
+    native_gl_release(entry->graphics, handle);
+    handle = {};
+    entry->projection.texture_count--;
+    return true;
+}
+
+static void scene3d_queue_texture_retirement(Scene3dProjection& projection, Scene3dTextureState* state) {
+    if (state->retire_previous)
+        return;
+    auto*& head = projection.retiring_textures;
+    state->retire_previous = &head;
+    state->retire_next = head;
+    if (head)
+        head->retire_previous = &state->retire_next;
+    head = state;
+}
+
+static void scene3d_unqueue_texture_retirement(Scene3dTextureState* state) {
+    if (!state->retire_previous)
+        return;
+    *state->retire_previous = state->retire_next;
+    if (state->retire_next)
+        state->retire_next->retire_previous = state->retire_previous;
+    state->retire_previous = nullptr;
+    state->retire_next = nullptr;
+}
+
+static void scene3d_drain_texture_retirements(Scene3dEntry* entry) {
+    while (auto* state = entry->projection.retiring_textures) {
+        scene3d_unqueue_texture_retirement(state);
+        for (unsigned variant = 0; variant < 2; variant++)
+            if (!state->variant_leases[variant] && scene3d_release_texture_variant(entry, state, variant)) {
+                entry->stats.patch_texture_resources_retired++;
+                entry->stats.patch_texture_unused_variants_released++;
+            }
+    }
+}
+
 static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* definition, bool srgb = true) {
     if (!definition) {
-        scene3d_fail(build->entry, "missing texture reference");
+        if (!build->needs_compile)
+            scene3d_fail(build->entry, "missing texture reference");
         return {};
     }
-    const char* space = scene3d_text(definition->source, "color-space");
-    if (space && strcmp(space, "srgb") && strcmp(space, "linear")) {
-        scene3d_fail(build->entry, "invalid texture color space");
+    if (!scene3d_texture_space(build->entry, definition->source, &srgb))
         return {};
-    }
-    if (space)
-        srgb = !strcmp(space, "srgb");
     NativeGlResource* cached = srgb ? &definition->texture : &definition->linear_texture;
+    if (!cached->id && definition->reuse_texture_variants)
+        *cached = definition->texture_state->variants[srgb];
     if (cached->id)
         return *cached;
+    auto* inline_texture = definition->inline_texture;
+    const auto upload_key = inline_texture ? scene3d_texture_upload_key(definition->source) : 0;
+    if (const auto* live = definition->reuse_inline_texture;
+        inline_texture && live && live->slot && live->upload_key == upload_key && live->srgb == srgb) {
+        *inline_texture = *live;
+        definition->texture_hash = live->hash;
+        definition->texture_alpha = live->alpha;
+        return *cached = live->slot->value;
+    }
+    Scene3dAssetScope scope(build, definition, definition->texture_staging);
+    if (!scope)
+        return {};
     if (definition->source->first_child) {
         scene3d_fail(build->entry, "texture cannot have children");
         return {};
@@ -1642,8 +2259,26 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
     // SVG raster dimensions change its sampled content even when the source URL is unchanged.
     unsigned extent[] = {(unsigned)image->width, (unsigned)image->height};
     definition->texture_hash = hash_fnv1a_64_extend(definition->texture_hash, extent, sizeof(extent));
+    auto& projection = build->entry->projection;
+    if (!build->patching && !definition->texture_state && projection.branches && !definition->owner && definition->id[0]) {
+        definition->texture_state = (Scene3dTextureState*)pool_calloc(projection.pool, sizeof(Scene3dTextureState));
+        if (!definition->texture_state) {
+            scene3d_fail(build->entry, "texture ownership allocation failed");
+            return {};
+        }
+        definition->texture_state->upload_key = scene3d_texture_upload_key(definition->source);
+        scene3d_link_named_texture(projection, definition->texture_state);
+    }
     NativeGlResource texture = native_gl_texture(build->entry->graphics, image, sampler);
-    if (!scene3d_resource(build, texture))
+    if (!texture.id) {
+        scene3d_fail(build->entry, native_gl_diagnostic(build->entry->graphics));
+        return {};
+    }
+    if (definition->texture_state && !build->patching)
+        definition->texture_state->variants[srgb] = texture;
+    else if (!scene3d_resource(build, texture, false,
+                 definition->texture_state ? &definition->staged_variants[srgb]
+                 : inline_texture ? &inline_texture->slot : nullptr))
         return {};
     for (unsigned y = 0; y < (unsigned)image->height && !definition->texture_alpha; y++)
         for (unsigned x = 0; x < (unsigned)image->width; x++)
@@ -1652,15 +2287,87 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
                 break;
             }
     *cached = texture;
-    build->entry->projection.texture_count++;
+    if (inline_texture) {
+        inline_texture->upload_key = upload_key;
+        inline_texture->hash = definition->texture_hash;
+        inline_texture->srgb = srgb;
+        inline_texture->alpha = definition->texture_alpha;
+        // a pending inline upload stays owned by its staging transaction.
+        if (build->patching)
+            return texture;
+    }
+    if (build->asset_storage)
+        build->asset_storage->texture_count++;
+    else
+        build->entry->projection.texture_count++;
     return texture;
+}
+
+static void scene3d_link_texture_use(Scene3dTextureUse* use) {
+    auto*& head = use->texture->users;
+    use->previous_user = &head;
+    use->next_user = head;
+    if (head)
+        head->previous_user = &use->next_user;
+    head = use;
+}
+
+static void scene3d_drop_texture_lease(Scene3dEntry* entry, Scene3dTextureUse* use) {
+    auto* state = use->texture;
+    if (--state->variant_leases[use->variant_srgb] == 0)
+        scene3d_queue_texture_retirement(entry->projection, state);
+}
+
+static void scene3d_link_material_textures(Scene3dMaterial* material) {
+    for (auto* use = material->textures; use; use = use->next_input) {
+        if (!use->texture)
+            continue;
+        use->texture->variant_leases[use->variant_srgb]++;
+        auto* first = material->textures;
+        while (first->texture != use->texture)
+            first = first->next_input;
+        // An indexed entry represents one material even if several inputs use this texture.
+        if (first == use) {
+            use->material = material;
+            scene3d_link_texture_use(use);
+        }
+    }
+}
+
+static void scene3d_unlink_material_textures(Scene3dEntry* entry, Scene3dMaterial* material) {
+    for (auto* use = material->textures; use; use = use->next_input) {
+        if (use->texture)
+            scene3d_drop_texture_lease(entry, use);
+        if (!use->previous_user)
+            continue;
+        *use->previous_user = use->next_user;
+        if (use->next_user)
+            use->next_user->previous_user = use->previous_user;
+        use->previous_user = nullptr;
+    }
+}
+
+static Scene3dTextureUse* scene3d_texture_use(Scene3dBuild* build, const Scene3dDefinition& definition,
+                                             bool srgb, NativeGlResource bound) {
+    auto* use = (Scene3dTextureUse*)pool_calloc(build->asset_pool(), sizeof(Scene3dTextureUse));
+    if (!use) {
+        scene3d_fail(build->entry, "texture binding allocation failed");
+        return nullptr;
+    }
+    use->texture = definition.texture_state;
+    use->hash = definition.texture_hash;
+    use->srgb = srgb;
+    use->variant_srgb = bound.id == definition.texture.id;
+    return use;
 }
 // SH1: GLSL bodies, the drawing state they need, and the values of the uniforms they declare
 // a simulation the projection under construction declares
-static Scene3dSimulation* scene3d_simulation_find(Scene3dEntry* entry, const char* id, size_t length) {
+static Scene3dSimulation* scene3d_simulation_find(Scene3dBuild* build, const char* id, size_t length) {
+    auto* entry = build->entry;
+    const uint64_t generation = entry->projection_generation + !build->patching;
     for (unsigned i = 0; i < entry->simulation_count; i++) {
         Scene3dSimulation* simulation = entry->simulations[i];
-        if (simulation->generation == entry->projection_generation + 1 && strlen(simulation->id) == length &&
+        if (simulation->generation == generation && strlen(simulation->id) == length &&
             !strncmp(simulation->id, id, length))
             return simulation;
     }
@@ -1669,8 +2376,8 @@ static Scene3dSimulation* scene3d_simulation_find(Scene3dEntry* entry, const cha
 // SH1/SH5: a `uniforms` map of numbers, number arrays and "#rrggbb" colors. With `samplers`, any other
 // text names what a sampler reads: a simulation variable as "<simulation>.<variable>", or a texture ID.
 static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool samplers, Scene3dShaderUniform** result,
-                                    unsigned* count, uint64_t* texture_hash, unsigned names = 0) {
-    Pool* pool = build->entry->projection.pool;
+                                    unsigned* count, Scene3dMaterial* material, unsigned names = 0) {
+    Pool* pool = build->asset_pool();
     *result = nullptr;
     *count = 0;
     Scene3dObjectValue object(node, "uniforms");
@@ -1685,6 +2392,7 @@ static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool 
     if (!list)
         return false;
     unsigned used = 0, bound = 0;
+    Scene3dTextureUse** inputs = material ? &material->textures : nullptr;
     float values[SCENE_SHADER_VALUE_LIMIT];
     MapReader map = uniforms.asMap();
     MapReader::EntryIterator entries = map.entries();
@@ -1706,7 +2414,7 @@ static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool 
                 return scene3d_fail(build->entry, "shader sampler quota exceeded");
             if (const char* dot = strchr(reference, '.')) {
                 // SH5: a simulation variable, sampled at its latest records each frame
-                u->simulation = scene3d_simulation_find(build->entry, reference, dot - reference);
+                u->simulation = scene3d_simulation_find(build, reference, dot - reference);
                 while (u->simulation && u->variable < u->simulation->variable_count &&
                        strcmp(u->simulation->variables[u->variable].name, dot + 1))
                     u->variable++;
@@ -1718,8 +2426,24 @@ static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool 
             u->texture = scene3d_texture(build, texture);
             if (!u->texture.id)
                 return false;
-            if (texture_hash)
-                *texture_hash = hash_fnv1a_64_extend(*texture_hash, &texture->texture_hash, sizeof(uint64_t));
+            if (material) {
+                material->texture_hash =
+                    hash_fnv1a_64_extend(material->texture_hash, &texture->texture_hash, sizeof(uint64_t));
+            }
+            if (material || texture->texture_state) {
+                auto* use = scene3d_texture_use(build, *texture, true, u->texture);
+                if (!use)
+                    return false;
+                use->uniform = u;
+                if (material) {
+                    *inputs = use;
+                    inputs = &use->next_input;
+                } else {
+                    // Postprocessing effects are owned by the entire projection.
+                    use->texture->variant_leases[use->variant_srgb]++;
+                    scene3d_link_texture_use(use);
+                }
+            }
             continue;
         }
         u->authored = (float*)pool_alloc(pool, u->length * sizeof(float));
@@ -1736,7 +2460,7 @@ static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool 
 static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefinition* definition,
                                                 Scene3dMaterial* material) {
     DomElement* node = definition->source;
-    Pool* pool = build->entry->projection.pool;
+    Pool* pool = build->asset_pool();
     for (const auto& spec : scene3d_outdoor_specs)
         if (scene3d_present(node, spec.attribute)) {
             scene3d_fail(build->entry, "outdoor factors require a built-in material");
@@ -1756,6 +2480,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         scene3d_fail(build->entry, "shader material requires vertex and fragment sources");
         return nullptr;
     }
+    shader->vertex = pool_strdup(pool, shader->vertex);
+    shader->fragment = pool_strdup(pool, shader->fragment);
+    if (!shader->vertex || !shader->fragment)
+        return nullptr;
     material->shader = shader;
     material->source = dom_node_ref(node);
     for (unsigned c = 0; c < 4; c++)
@@ -1786,7 +2514,7 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
     }
     material->side = side && !strcmp(side, "double") ? 2 : side && !strcmp(side, "back") ? 1 : 0;
     material->transparent = material->source_transparent;
-    if (!scene3d_shader_uniforms(build, node, true, &shader->uniforms, &shader->uniform_count, &material->texture_hash))
+    if (!scene3d_shader_uniforms(build, node, true, &shader->uniforms, &shader->uniform_count, material))
         return nullptr;
     for (unsigned i = 0; i < shader->uniform_count; i++) {
         const char* name = shader->uniforms[i].name;
@@ -1810,6 +2538,17 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
 }
 // projection and retained pose refresh must read the same animated material values.
 static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene3dMaterial* material) {
+    if (material->mtoon) {
+        float shade[4];
+        if (!scene3d_animated_color(entry, node, shade, "mtoon-shade", "#000000") ||
+            !scene3d_animated_number(entry, node, "mtoon-shift", 0, &material->mtoon_shading[0]) ||
+            !scene3d_animated_number(entry, node, "mtoon-toony", .9f, &material->mtoon_shading[1]) ||
+            !scene3d_animated_number(entry, node, "mtoon-shift-scale", 1, &material->mtoon_shading[2]) ||
+            !isfinite(material->mtoon_shading[0]) || !isfinite(material->mtoon_shading[2]) ||
+            !(material->mtoon_shading[1] >= 0 && material->mtoon_shading[1] <= 1))
+            return scene3d_fail(entry, "invalid MToon shading factors");
+        memcpy(material->mtoon_shade, shade, 3 * sizeof(float));
+    }
     if (!material->shader) {
         for (unsigned i = 0; i < SCENE_OUTDOOR_COUNT; i++) {
             const auto& spec = scene3d_outdoor_specs[i];
@@ -1878,33 +2617,55 @@ static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene
     }
     return true;
 }
-// map coordinates live on the texture reference, independent of the image and other maps.
-static bool scene3d_map_coordinates(Scene3dBuild* build, Scene3dDefinition* texture, Scene3dMaterial* material,
-                                    unsigned slot) {
-    if (!texture)
-        return false;
-    float set;
+struct Scene3dTextureCoordinates {
+    float rows[6] = {1, 0, 0, 0, 1, 0};
+    float set = 0;
+    unsigned requirement = 0;
+};
+
+// Map coordinates live on the texture declaration, independent of the image.
+static bool scene3d_map_coordinates(Scene3dEntry* entry, DomElement* source, Scene3dTextureCoordinates* out) {
     bool present;
-    if (!scene3d_number(texture->source, "uv-set", 0, &set) || set < 0 || set > 1 || floorf(set) != set ||
-        !scene3d_components(texture->source, "uv-transform", material->uv_rows[slot], 6, &present))
-        return scene3d_fail(build->entry, "texture requires uv-set 0 or 1 and a six-number UV transform");
-    material->uv_sets[slot] = set;
-    if (set == 1 || scene3d_present(texture->source, "uv-set"))
-        material->required_uvs |= 1u << (unsigned)set;
+    if (!scene3d_number(source, "uv-set", 0, &out->set) || out->set < 0 || out->set > 1 ||
+        floorf(out->set) != out->set || !scene3d_components(source, "uv-transform", out->rows, 6, &present))
+        return scene3d_fail(entry, "texture requires uv-set 0 or 1 and a six-number UV transform");
+    if (out->set == 1 || scene3d_present(source, "uv-set"))
+        out->requirement = 1u << (unsigned)out->set;
     return true;
 }
-static Scene3dMaterial* scene3d_material(Scene3dBuild* build, Scene3dDefinition* definition) {
-    if (!definition) {
-        scene3d_fail(build->entry, "missing material reference");
-        return nullptr;
-    }
-    if (definition->material)
-        return definition->material;
+
+static void scene3d_set_map_coordinates(Scene3dMaterial* material, unsigned slot, const Scene3dTextureCoordinates& uv) {
+    memcpy(material->uv_rows[slot], uv.rows, sizeof(uv.rows));
+    material->uv_sets[slot] = uv.set;
+    material->required_uvs |= uv.requirement;
+}
+
+static bool scene3d_material_map(Scene3dBuild* build, Scene3dMaterial* material, Scene3dDefinition* definition,
+                                 unsigned slot, bool srgb, Scene3dTextureUse**& inputs) {
+    material->maps[slot] = scene3d_texture(build, definition, srgb);
+    if (!material->maps[slot].id)
+        return false;
+    Scene3dTextureCoordinates uv;
+    if (!scene3d_map_coordinates(build->entry, definition->source, &uv))
+        return false;
+    auto* use = scene3d_texture_use(build, *definition, srgb, material->maps[slot]);
+    if (!use)
+        return false;
+    use->slot = slot;
+    use->uv_requirement = uv.requirement;
+    *inputs = use;
+    inputs = &use->next_input;
+    scene3d_set_map_coordinates(material, slot, uv);
+    material->texture_hash = hash_fnv1a_64_extend(material->texture_hash, &use->hash, sizeof(use->hash));
+    return true;
+}
+static Scene3dMaterial* scene3d_build_material(Scene3dBuild* build, Scene3dDefinition* definition) {
     DomElement* node = definition->source;
     Scene3dProjection* p = &build->entry->projection;
-    Scene3dMaterial* material = (Scene3dMaterial*)pool_calloc(p->pool, sizeof(Scene3dMaterial));
+    Scene3dMaterial* material = (Scene3dMaterial*)pool_calloc(build->asset_pool(), sizeof(Scene3dMaterial));
     if (!material)
         return nullptr;
+    material->branch_local = definition->owner != nullptr;
     material->texture_hash = HASH_FNV1A_64_OFFSET_BASIS;
     const char* type = scene3d_text(node, "type");
     if (type && !strcmp(type, "shader")) {
@@ -1940,6 +2701,15 @@ static Scene3dMaterial* scene3d_material(Scene3dBuild* build, Scene3dDefinition*
     material->lambert = !strcmp(type, "lambert");
     material->physical = !strcmp(type, "physical");
     material->standard = !strcmp(type, "standard") || material->physical;
+    if (!scene3d_flag(node, "mtoon", false, &material->mtoon) || (material->mtoon && (!material->standard || material->physical))) {
+        scene3d_fail(build->entry, "MToon requires a standard material");
+        return nullptr;
+    }
+    if (!material->mtoon && (scene3d_present(node, "mtoon-shade") || scene3d_present(node, "mtoon-shift") ||
+                             scene3d_present(node, "mtoon-toony") || scene3d_present(node, "mtoon-shift-scale"))) {
+        scene3d_fail(build->entry, "MToon factors require an MToon material");
+        return nullptr;
+    }
     material->source = dom_node_ref(node);
     material->transmission =
         material->physical && (scene3d_present(node, "transmission") || scene3d_present(node, "transmission-texture") ||
@@ -1986,7 +2756,8 @@ static Scene3dMaterial* scene3d_material(Scene3dBuild* build, Scene3dDefinition*
     }
     material->alpha_cutoff = mask ? cutoff : 0;
     material->force_opaque = alpha_mode && (!strcmp(alpha_mode, "opaque") || mask);
-    material->source_transparent = material->transparent || (alpha_mode && !strcmp(alpha_mode, "blend"));
+    material->authored_transparent = material->transparent || (alpha_mode && !strcmp(alpha_mode, "blend"));
+    material->source_transparent = material->authored_transparent;
     if (!scene3d_material_values(build->entry, node, material))
         return nullptr;
     const char* side = scene3d_text(node, "side");
@@ -1997,20 +2768,43 @@ static Scene3dMaterial* scene3d_material(Scene3dBuild* build, Scene3dDefinition*
     material->side = side && !strcmp(side, "double") ? 2 : side && !strcmp(side, "back") ? 1 : 0;
     const char* texture = scene3d_text(node, "texture");
     Scene3dDefinition* texture_definition = texture ? scene3d_definition(build, nullptr, texture, "texture") : nullptr;
+    Scene3dDefinition staged_inline = {};
+    auto* parent = node->parent ? node->parent->as_element() : nullptr;
+    const bool fixed_material = !build->patching && p->branches && !definition->owner && definition->id[0] &&
+                                parent && parent->parent == build->root && scene3d_tag(parent, "resources");
     for (DomNode* child = node->first_child; child; child = child->next_sibling)
         if (child->is_element()) {
             if (!scene3d_tag(child->as_element(), "texture") || texture_definition) {
                 scene3d_fail(build->entry, "invalid material child");
                 return nullptr;
             }
-            texture_definition = scene3d_definition(build, child->as_element(), nullptr, "texture");
+            if (definition->inline_texture) {
+                // the resource transaction validates the child shape and indexes its name.
+                if (const char* name = scene3d_text(child->as_element(), "id")) {
+                    texture_definition = scene3d_definition(build, nullptr, name, "texture");
+                    if (!texture_definition) {
+                        if (!build->needs_compile)
+                            scene3d_fail(build->entry, "missing texture reference");
+                        return nullptr;
+                    }
+                } else {
+                    staged_inline.source = child->as_element();
+                    staged_inline.inline_texture = definition->inline_texture;
+                    staged_inline.reuse_inline_texture = definition->reuse_inline_texture;
+                    texture_definition = &staged_inline;
+                }
+            } else {
+                texture_definition = scene3d_definition(build, child->as_element(), nullptr, "texture");
+                if (texture_definition && fixed_material && !texture_definition->id[0])
+                    texture_definition->inline_texture = &material->inline_texture;
+            }
         }
+    Scene3dTextureUse** inputs = &material->textures;
     if (texture || texture_definition) {
-        material->maps[SCENE_MAP_BASE] = scene3d_texture(build, texture_definition);
-        if (!material->maps[SCENE_MAP_BASE].id || !scene3d_map_coordinates(build, texture_definition, material, 0))
+        if (!scene3d_material_map(build, material, texture_definition, SCENE_MAP_BASE, true, inputs))
             return nullptr;
-        material->texture_hash =
-            hash_fnv1a_64_extend(material->texture_hash, &texture_definition->texture_hash, sizeof(uint64_t));
+        if (texture_definition->inline_texture)
+            material->inline_texture = *texture_definition->inline_texture;
         // image alpha participates in the same ordered transparent pass.
         material->transparent = material->transparent || texture_definition->texture_alpha;
         material->source_transparent = material->source_transparent || texture_definition->texture_alpha;
@@ -2021,16 +2815,15 @@ static Scene3dMaterial* scene3d_material(Scene3dBuild* build, Scene3dDefinition*
         const char* reference = scene3d_text(node, spec.attribute);
         if (!reference)
             continue;
-        if (!material->standard || (slot >= SCENE_MAP_CLEARCOAT && !material->physical)) {
-            scene3d_fail(build->entry, slot >= SCENE_MAP_CLEARCOAT ? "extension maps require a physical material"
-                                                                   : "texture maps require a standard material");
+        bool toon_map = slot >= SCENE_MAP_MTOON_SHADE;
+        if (!material->standard || (toon_map ? !material->mtoon : slot >= SCENE_MAP_CLEARCOAT && !material->physical)) {
+            scene3d_fail(build->entry, toon_map ? "MToon maps require an MToon material" :
+                slot >= SCENE_MAP_CLEARCOAT ? "extension maps require a physical material" : "texture maps require a standard material");
             return nullptr;
         }
         Scene3dDefinition* map = scene3d_definition(build, nullptr, reference, "texture");
-        material->maps[slot] = scene3d_texture(build, map, spec.srgb);
-        if (!material->maps[slot].id || !scene3d_map_coordinates(build, map, material, slot))
+        if (!scene3d_material_map(build, material, map, slot, spec.srgb, inputs))
             return nullptr;
-        material->texture_hash = hash_fnv1a_64_extend(material->texture_hash, &map->texture_hash, sizeof(uint64_t));
     }
     if (!scene3d_number(node, "normal-scale", 1, &material->normal_scale) || !isfinite(material->normal_scale) ||
         !scene3d_number(node, "occlusion-strength", 1, &material->occlusion_strength) ||
@@ -2049,13 +2842,42 @@ static Scene3dMaterial* scene3d_material(Scene3dBuild* build, Scene3dDefinition*
     return material;
 }
 
+static Scene3dMaterial* scene3d_material(Scene3dBuild* build, Scene3dDefinition* definition) {
+    if (!definition) {
+        scene3d_fail(build->entry, "missing material reference");
+        return nullptr;
+    }
+    if (definition->material) {
+        const auto* edit = build->material_edits
+            ? build->material_edits->get({definition->material->source.address, nullptr, nullptr}) : nullptr;
+        if (edit && edit->live == definition->material)
+            return edit->candidate;
+        return definition->material;
+    }
+    if (definition->resident) {
+        build->needs_compile = true;
+        return nullptr;
+    }
+    Scene3dAssetScope scope(build, definition);
+    auto* material = scope ? scene3d_build_material(build, definition) : nullptr;
+    if (material && definition->owner) {
+        auto*& materials = definition->owner->draws.materials;
+        material->next_owned = materials;
+        materials = material;
+    }
+    if (material && !build->patching)
+        scene3d_link_material_textures(material);
+    return material;
+}
+
 static unsigned scene3d_count_bones(DomElement* node, unsigned depth = 0) {
     unsigned count = 0;
     if (depth > 64)
         return 0;
     for (DomNode* child = node->first_child; child; child = child->next_sibling)
         if (child->is_element() && !scene3d_audio_tag(child->as_element())) {
-            count += 1 + scene3d_count_bones(child->as_element(), depth + 1);
+            count += (scene3d_tag(child->as_element(), "bone") ? 1 : 0) +
+                scene3d_count_bones(child->as_element(), depth + 1);
         }
     return count;
 }
@@ -2066,6 +2888,11 @@ static bool scene3d_collect_bones(Scene3dBuild* build, Scene3dMesh* mesh, DomEle
         if (child->is_element()) {
             DomElement* bone = child->as_element();
             if (scene3d_audio_tag(bone)) continue;
+            // transform-only ancestors affect descendants without consuming palette slots.
+            if (scene3d_tag(bone, "bone-group")) {
+                if (!scene3d_collect_bones(build, mesh, bone, depth + 1)) return false;
+                continue;
+            }
             if (!scene3d_tag(bone, "bone") || mesh->bone_count >= mesh->bone_capacity)
                 return false;
             Scene3dMatrix world;
@@ -2091,6 +2918,16 @@ static bool scene3d_collect_bones(Scene3dBuild* build, Scene3dMesh* mesh, DomEle
 static bool scene3d_transparent(const Scene3dMaterial* material, const Scene3dGeometry* geometry) {
     return material->transparent || (!material->force_opaque && geometry->vertex_alpha);
 }
+static bool scene3d_material_matches_geometry(Scene3dEntry* entry, const Scene3dMaterial& material,
+                                              const Scene3dGeometry& geometry) {
+    const unsigned uvs = (geometry.has_uv0 ? 1u : 0u) | (geometry.has_uv1 ? 2u : 0u);
+    if (material.required_uvs & ~uvs)
+        return scene3d_fail(entry, "material requests an absent texture coordinate set");
+    if (material.depth_only && geometry.vertex_alpha && !material.force_opaque)
+        return scene3d_fail(entry, "depth-only material must be opaque");
+    return true;
+}
+
 static bool scene3d_transparent(const Scene3dMesh* mesh) {
     return scene3d_transparent(mesh->material, mesh->geometry) ||
            (mesh->particle_fading && !mesh->material->force_opaque);
@@ -2209,14 +3046,18 @@ static bool scene3d_shadow_blank(Scene3dEntry* entry) {
 }
 // one source-keyed cache serves mesh shaders and custom image passes across reprojections.
 static NativeGlResource scene3d_cached_program(Scene3dEntry* entry, const char* vertex, const char* fragment,
-                                               const char* label) {
+                                               const char* label, bool patching = false,
+                                               bool reuse_only = false) {
     uint64_t key = hash_fnv1a_64_extend_cstr(hash_fnv1a_64_extend_cstr(HASH_FNV1A_64_OFFSET_BASIS, vertex), fragment);
     NativeGlResource program = {};
     for (size_t i = 0; i < entry->shader_program_count && !program.id; i++)
         if (entry->shader_programs[i].key == key) {
-            entry->shader_programs[i].generation = entry->projection_generation + 1;
+            if (!patching)
+                entry->shader_programs[i].generation = entry->projection_generation + 1;
             program = entry->shader_programs[i].program;
         }
+    if (reuse_only)
+        return program;
     if (!program.id) {
         program = native_gl_program(entry->graphics, vertex, fragment);
         if (program.id) {
@@ -2227,7 +3068,8 @@ static NativeGlResource scene3d_cached_program(Scene3dEntry* entry, const char* 
                 scene3d_fail(entry, "shader program cache allocation failed");
                 return {};
             }
-            entry->shader_programs[entry->shader_program_count++] = {key, entry->projection_generation + 1, program};
+            entry->shader_programs[entry->shader_program_count++] = {
+                key, entry->projection_generation + !patching, program, 0, false, false};
             entry->stats.shader_links++;
         } else {
             char message[2048];
@@ -2238,9 +3080,85 @@ static NativeGlResource scene3d_cached_program(Scene3dEntry* entry, const char* 
     return program;
 }
 
+static Scene3dShaderProgram* scene3d_find_shader(Scene3dEntry* entry, NativeGlResource program) {
+    if (program.id)
+        for (size_t i = 0; i < entry->shader_program_count; i++)
+            if (entry->shader_programs[i].program.id == program.id)
+                return &entry->shader_programs[i];
+    return nullptr;
+}
+
+static void scene3d_use_shader(Scene3dEntry* entry, NativeGlResource program) {
+    if (auto* shader = scene3d_find_shader(entry, program))
+        shader->users++;
+}
+
+static void scene3d_drop_shader(Scene3dEntry* entry, NativeGlResource program, bool retire = false) {
+    if (auto* shader = scene3d_find_shader(entry, program)) {
+        assert(shader->users);
+        shader->users--;
+        shader->retire_when_unused |= retire;
+    }
+}
+
+static void scene3d_retire_unused_shaders(Scene3dEntry* entry) {
+    size_t kept = 0;
+    for (size_t i = 0; i < entry->shader_program_count; i++) {
+        const auto& shader = entry->shader_programs[i];
+        if (shader.retire_when_unused && !shader.users && !shader.effect) {
+            native_gl_release(entry->graphics, shader.program);
+            entry->stats.patch_material_programs_retired++;
+        } else {
+            entry->shader_programs[kept++] = shader;
+        }
+    }
+    entry->stats.shader_programs = entry->shader_program_count = kept;
+}
+
+static Scene3dShader* scene3d_stage_shader(Scene3dBuild* build, Scene3dShader* shader) {
+    for (auto* staged = build->staged_shaders; staged; staged = staged->next)
+        if (staged->resident == shader)
+            return &staged->copy;
+    auto* staged = (Scene3dStagedShader*)pool_alloc(build->lookup_pool, sizeof(Scene3dStagedShader));
+    if (!staged)
+        return nullptr;
+    *staged = {shader, *shader, build->staged_shaders};
+    if (shader->uniform_count) {
+        const size_t size = shader->uniform_count * sizeof(Scene3dShaderUniform);
+        staged->copy.uniforms = (Scene3dShaderUniform*)pool_alloc(build->lookup_pool, size);
+        if (!staged->copy.uniforms)
+            return nullptr;
+        // reflection modifies the component counts, but does not sample or write the uniform values.
+        memcpy(staged->copy.uniforms, shader->uniforms, size);
+    }
+    build->staged_shaders = staged;
+    return &staged->copy;
+}
+
+static bool scene3d_shader_has_program(const Scene3dShader* shader, NativeGlResource program) {
+    for (size_t i = 0; i < shader->validated_program_count; i++)
+        if (shader->validated_programs[i].id == program.id)
+            return true;
+    return false;
+}
+
+static void scene3d_commit_shaders(Scene3dEntry* entry, Scene3dStagedShader* first) {
+    for (auto* staged = first; staged; staged = staged->next) {
+        auto& live = *staged->resident;
+        const auto& copy = staged->copy;
+        for (unsigned i = 0; i < live.uniform_count; i++)
+            live.uniforms[i].components = copy.uniforms[i].components;
+        live.validated_programs = copy.validated_programs;
+        live.validated_program_count = copy.validated_program_count;
+        live.validated_program_capacity = copy.validated_program_capacity;
+    }
+    entry->stats.shader_programs = entry->shader_program_count;
+}
+
 // SH6: the projection under construction reuses a program linked by an earlier one
 static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShader* shader,
                                                const Scene3dInstanceData* data, unsigned data_count, bool rgba,
+                                               bool private_material, bool retained_material = false,
                                                bool shadow_depth = false) {
     Scene3dEntry* entry = build->entry;
     static const char* types[] = {"float", "vec2", "vec3", "vec4"};
@@ -2259,7 +3177,9 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
     strbuf_append_str(fragment, "out vec4 fragment_color;\n#line 1\n");
     strbuf_append_str(fragment, shadow_depth ? "void main(){fragment_color=vec4(1.0);}" : shader->fragment);
     NativeGlResource program = scene3d_cached_program(entry, vertex->str, fragment->str,
-                                                       shadow_depth ? "shader shadow caster" : "shader material");
+                                                       shadow_depth ? "shader shadow caster" : "shader material",
+                                                        build->patching,
+                                                        build->patching && private_material);
     strbuf_free(vertex);
     strbuf_free(fragment);
     const char* host[12] = {"model_matrix", "view_matrix", "projection_matrix", "camera_position",
@@ -2272,14 +3192,23 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
         host[host_count++] = "scene_skin_active";
     }
     // a material's bindings are shared by its draws; validate each linked variant once per projection.
-    bool validated = false;
-    for (size_t i = 0; i < shader->validated_program_count; i++)
-        if (shader->validated_programs[i].id == program.id) { validated = true; break; }
-    if (program.id && !validated) {
-        if (!scene3d_shader_validate(build, shader->uniforms, shader->uniform_count, program, host,
-                                     host_count, shader->shadow_input, shader->shadow_caster))
+    if (!program.id) {
+        build->needs_compile = build->patching && private_material;
+        return {};
+    }
+    if (!scene3d_shader_has_program(shader, program)) {
+        if (build->patching && (!private_material || retained_material)) {
+            shader = scene3d_stage_shader(build, shader);
+            if (!shader) {
+                scene3d_fail(entry, "shader binding staging allocation failed");
+                return {};
+            }
+            if (scene3d_shader_has_program(shader, program))
+                return program;
+        }
+        if (!scene3d_shader_validate(build, shader->uniforms, shader->uniform_count, program, host, host_count,
+                                     shader->shadow_input, shader->shadow_caster))
             return {};
-        // a shared material may compile more variants than one scene previously allowed.
         if (shader->validated_program_count == SIZE_MAX ||
             !lam::pool_grow_array(entry->projection.pool, &shader->validated_programs,
                 &shader->validated_program_capacity, shader->validated_program_count + 1, (size_t)4)) {
@@ -2493,6 +3422,7 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                                          host_count, effect->shadow_input, false, true) ||
                 (effect->shadow_input && !scene3d_shadow_blank(entry)))
                 return false;
+            scene3d_find_shader(entry, effect->program)->effect = true;
         }
     return true;
 }
@@ -2734,14 +3664,129 @@ static bool scene3d_drawable_values(Scene3dEntry* entry, DomElement* node, Scene
             return scene3d_fail(entry, "drawable size must be positive and its center finite");
     return true;
 }
+static void scene3d_link_draw(Scene3dEntry* entry, Scene3dMesh* mesh) {
+    auto*& geometry = mesh->geometry->consumers;
+    mesh->geometry_next = geometry;
+    if (geometry)
+        geometry->geometry_previous = mesh;
+    geometry = mesh;
+    if (mesh->vertex_owner && mesh->vertex_owner == mesh->geometry->unit_owner)
+        mesh->geometry->unit_users++;
+
+    auto*& material = mesh->material->consumers;
+    mesh->material_next = material;
+    if (material)
+        material->material_previous = mesh;
+    material = mesh;
+
+    scene3d_use_shader(entry, mesh->program);
+}
+
+static void scene3d_unlink_draw(Scene3dEntry* entry, Scene3dMesh* mesh) {
+    if (mesh->geometry_previous)
+        mesh->geometry_previous->geometry_next = mesh->geometry_next;
+    else
+        mesh->geometry->consumers = mesh->geometry_next;
+    if (mesh->geometry_next)
+        mesh->geometry_next->geometry_previous = mesh->geometry_previous;
+    auto* geometry = mesh->geometry;
+    if (mesh->vertex_owner && mesh->vertex_owner == geometry->unit_owner && --geometry->unit_users == 0) {
+        geometry->retiring_unit_next = entry->projection.retiring_units;
+        entry->projection.retiring_units = geometry;
+    }
+    if (mesh->material_previous)
+        mesh->material_previous->material_next = mesh->material_next;
+    else
+        mesh->material->consumers = mesh->material_next;
+    if (mesh->material_next)
+        mesh->material_next->material_previous = mesh->material_previous;
+    scene3d_drop_shader(entry, mesh->program);
+}
+
+static void scene3d_drain_unit_bindings(Scene3dEntry* entry) {
+    auto& queue = entry->projection.retiring_units;
+    while (auto* geometry = queue) {
+        queue = geometry->retiring_unit_next;
+        geometry->retiring_unit_next = nullptr;
+        if (geometry->unit_users)
+            continue;
+        native_gl_release(entry->graphics, geometry->unit_vertices);
+        geometry->unit_owner->value = {};
+        geometry->unit_vertices = {};
+        entry->stats.patch_shared_vertex_arrays_retired++;
+    }
+}
+
+static NativeGlResource scene3d_mesh_vertices(NativeGlContext* graphics, const Scene3dGeometry& geometry,
+                                              const Scene3dMesh& mesh) {
+    NativeGlAttribute attributes[16] = {};
+    unsigned count = 0;
+    for (unsigned lane = 0; lane < SCENE_LANE_COUNT; lane++)
+        if (geometry.lanes & (1u << lane)) {
+            const auto& field = scene3d_lanes[lane];
+            attributes[count++] = {geometry.vertices, field.location,
+                                   lane == 3 && !geometry.rgba ? 3 : field.components,
+                                   geometry.vertex_stride, geometry.offsets[lane], 0};
+        }
+    for (unsigned i = 0; i < 4; i++)
+        attributes[count++] = {mesh.instances, i + 4, 4, 16 * sizeof(float), i * 4 * sizeof(float),
+                               mesh.instance_divisor};
+    for (unsigned i = 0; i < mesh.retained_data_count; i++)
+        attributes[count++] = {mesh.instance_data[i], 8 + i, mesh.retained_data[i].components, 0, 0, 1};
+    return native_gl_vertices(graphics, attributes, count, geometry.indices);
+}
+
+static bool scene3d_shared_unit(Scene3dBuild* build, Scene3dGeometry* geometry, Scene3dMesh* mesh) {
+    auto& projection = build->entry->projection;
+    if (geometry->unit_vertices.id) {
+        mesh->instances = projection.identity;
+        mesh->vertices = geometry->unit_vertices;
+        mesh->vertex_owner = geometry->unit_owner;
+        return true;
+    }
+    Scene3dDrawStorage* staged = build->patching ? scene3d_shared_asset_storage(build) : nullptr;
+    if (build->patching && !staged)
+        return false;
+    auto& identity = staged && !projection.identity.id ? staged->identity : projection.identity;
+    if (!identity.id) {
+        const auto matrix = scene3d_identity();
+        identity = native_gl_buffer(build->entry->graphics, matrix.v, sizeof(matrix.v), false);
+        if (!scene3d_resource(build, identity, false, nullptr, staged))
+            return false;
+    }
+    mesh->instances = identity;
+    if (const auto* binding = build->staged_units.get({geometry, nullptr})) {
+        mesh->vertices = binding->staged->value;
+        mesh->vertex_owner = geometry->unit_owner ? geometry->unit_owner : binding->staged;
+        return true;
+    }
+    mesh->vertices = scene3d_mesh_vertices(build->entry->graphics, *geometry, *mesh);
+    Scene3dResourceSlot* owner = nullptr;
+    if (!scene3d_resource(build, mesh->vertices, false, geometry->vertex_owner ? &owner : nullptr, staged))
+        return false;
+    if (staged) {
+        if (!build->staged_units.initialized() && !build->staged_units.init(16))
+            return scene3d_fail(build->entry, "vertex array staging allocation failed");
+        build->staged_units.set({geometry, owner});
+        if (build->staged_units.oom())
+            return scene3d_fail(build->entry, "vertex array staging allocation failed");
+        mesh->vertex_owner = geometry->unit_owner ? geometry->unit_owner : owner;
+    } else {
+        geometry->unit_vertices = mesh->vertices;
+        geometry->unit_owner = mesh->vertex_owner = owner;
+    }
+    return true;
+}
+
 static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, Scene3dMaterial* material,
                                 const Scene3dMatrix& world, const float* matrices, unsigned count, bool clockwise,
                                 const Scene3dMatrix& local_instance = scene3d_identity(),
                                 const Scene3dInstanceData* data = nullptr, unsigned data_count = 0) {
     Scene3dProjection* p = &build->entry->projection;
-    if (p->mesh_count >= SCENE3D_NODE_LIMIT)
+    if (p->mesh_count >= (build->patching ? 2 : 1) * SCENE3D_NODE_LIMIT)
         return scene3d_fail(build->entry, "draw record quota exceeded");
-    Scene3dMesh* mesh = (Scene3dMesh*)pool_calloc(p->pool, sizeof(Scene3dMesh));
+    Pool* pool = build->draw_pool();
+    Scene3dMesh* mesh = (Scene3dMesh*)pool_calloc(pool, sizeof(Scene3dMesh));
     if (!mesh)
         return false;
     mesh->geometry = geometry;
@@ -2751,19 +3796,19 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
     mesh->instance_count = count;
     mesh->instance_color = !material->shader && data_count == 1 && !strcmp(data[0].name, "instance_color");
     if (data_count) {
-        mesh->retained_data = (Scene3dInstanceData*)pool_alloc(p->pool, data_count * sizeof(Scene3dInstanceData));
+        mesh->retained_data = (Scene3dInstanceData*)pool_alloc(pool, data_count * sizeof(Scene3dInstanceData));
         if (!mesh->retained_data) return false;
         memcpy(mesh->retained_data, data, data_count * sizeof(Scene3dInstanceData));
         mesh->retained_data_count = data_count;
         mesh->retained_data_capacity = matrices ? count : scene3d_instance_capacity(count);
         for (unsigned i = 0; i < data_count; i++) {
-            float* values = (float*)pool_calloc(p->pool, mesh->retained_data_capacity * data[i].components * sizeof(float));
+            float* values = (float*)pool_calloc(pool, mesh->retained_data_capacity * data[i].components * sizeof(float));
             if (!values) return false;
             memcpy(values, data[i].values, count * data[i].components * sizeof(float));
             mesh->retained_data[i].values = values;
         }
     }
-    mesh->pose_index = build->pose_index;
+    mesh->pose = build->pose;
     mesh->local_instance = local_instance;
     mesh->visible = true;
     mesh->lod = build->lod;
@@ -2772,7 +3817,7 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
     float* bounds;
     unsigned bound_count;
     mesh->authored_bounds = scene3d_present(build->mesh_source, "bounds");
-    if (!scene3d_numbers(build->mesh_source, "bounds", p->pool, &bounds, &bound_count, 6) ||
+    if (!scene3d_numbers(build->mesh_source, "bounds", pool, &bounds, &bound_count, 6) ||
         (mesh->authored_bounds && bound_count != 6))
         return scene3d_fail(build->entry, "bounds requires six ordered finite numbers");
     if (mesh->authored_bounds) {
@@ -2812,11 +3857,19 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
     if (geometry->morph_count) {
         float* values;
         unsigned count;
-        if (!scene3d_numbers(build->mesh_source, "morph-weights", p->pool, &values, &count, 2) ||
+        if (!scene3d_numbers(build->mesh_source, "morph-weights", pool, &values, &count, ANIMATION_VALUE_COMPONENT_LIMIT) ||
             count != geometry->morph_count)
             return scene3d_fail(build->entry, "morph weights must match the geometry targets");
+        if (count > 2) {
+            mesh->wide_morph_weights = (float*)pool_calloc(pool, count * 2 * sizeof(float));
+            if (!mesh->wide_morph_weights) return scene3d_fail(build->entry, "morph weights allocation failed");
+            mesh->wide_morph_base_weights = mesh->wide_morph_weights + count;
+        }
         for (unsigned target = 0; target < count; target++)
-            mesh->morph_base_weights[target] = mesh->morph_weights[target] = values[target];
+            if (mesh->wide_morph_weights)
+                mesh->wide_morph_base_weights[target] = mesh->wide_morph_weights[target] = values[target];
+            else mesh->morph_base_weights[target] = mesh->morph_weights[target] = values[target];
+        pool_free(pool, values);
     }
     const char* skeleton = scene3d_text(build->mesh_source, "skeleton");
     if (skeleton || geometry->bone_index_count) {
@@ -2826,10 +3879,10 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
         if (bones > SCENE_BONE_LIMIT)
             return scene3d_fail(build->entry, "skeleton exceeds 256 bones");
         if (bones) {
-            mesh->bones = (DomNodeRef*)pool_calloc(p->pool, bones * sizeof(DomNodeRef));
-            mesh->inverse_bind = (Scene3dMatrix*)pool_calloc(p->pool, bones * sizeof(Scene3dMatrix));
-            mesh->bone_matrices = (Scene3dMatrix*)pool_calloc(p->pool, bones * sizeof(Scene3dMatrix));
-            mesh->authored_bind = (bool*)pool_calloc(p->pool, bones * sizeof(bool));
+            mesh->bones = (DomNodeRef*)pool_calloc(pool, bones * sizeof(DomNodeRef));
+            mesh->inverse_bind = (Scene3dMatrix*)pool_calloc(pool, bones * sizeof(Scene3dMatrix));
+            mesh->bone_matrices = (Scene3dMatrix*)pool_calloc(pool, bones * sizeof(Scene3dMatrix));
+            mesh->authored_bind = (bool*)pool_calloc(pool, bones * sizeof(bool));
             if (!mesh->bones || !mesh->inverse_bind || !mesh->bone_matrices || !mesh->authored_bind)
                 return false;
             mesh->bone_capacity = bones;
@@ -2845,55 +3898,41 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
             return false;
     }
     bool unit = !matrices;
-    if (unit && !shaded && !data_count && geometry->unit_vertices.id)
-        mesh->vertices = geometry->unit_vertices;
-    else {
-        if (unit && !p->identity.id) {
-            Scene3dMatrix identity = scene3d_identity();
-            p->identity = native_gl_buffer(build->entry->graphics, identity.v, sizeof(identity.v), false);
-            if (!scene3d_resource(build, p->identity))
+    const bool shared_unit = unit && count == 1 && !data_count;
+    // SH3: instanced draws without matrices advance the identity once over their capacity.
+    mesh->instance_divisor = unit && data_count ? mesh->retained_data_capacity : unit && count > 1 ? count : 1;
+    if (shared_unit && (geometry->vertex_owner || (!build->patching && !geometry->branch_local))) {
+        if (!scene3d_shared_unit(build, geometry, mesh))
+            return false;
+    } else {
+        auto& identity = build->patching && !p->identity.id ? build->draws->identity : p->identity;
+        if (unit && !identity.id) {
+            Scene3dMatrix matrix = scene3d_identity();
+            identity = native_gl_buffer(build->entry->graphics, matrix.v, sizeof(matrix.v), false);
+            if (!scene3d_resource(build, identity, build->patching))
                 return false;
         }
         mesh->instances =
-            unit ? p->identity : native_gl_buffer(build->entry->graphics, matrices, count * 16 * sizeof(float), false);
-        if (!unit && !scene3d_resource(build, mesh->instances))
+            unit ? identity : native_gl_buffer(build->entry->graphics, matrices, count * 16 * sizeof(float), false);
+        if (!unit && !scene3d_resource(build, mesh->instances, true))
             return false;
-        NativeGlAttribute attributes[16] = {};
-        unsigned attribute_count = 0;
-        for (unsigned lane = 0; lane < SCENE_LANE_COUNT; lane++)
-            if (geometry->lanes & (1u << lane)) {
-                const Scene3dLane& field = scene3d_lanes[lane];
-                attributes[attribute_count++] = {geometry->vertices,
-                                                 field.location,
-                                                 lane == 3 && !geometry->rgba ? 3 : field.components,
-                                                 geometry->vertex_stride,
-                                                 geometry->offsets[lane],
-                                                 0};
-            }
-        // instances without matrices all read one identity matrix; their attributes still advance
-        unsigned divisor = unit && data_count ? mesh->retained_data_capacity : unit && count > 1 ? count : 1;
-        for (unsigned i = 0; i < 4; i++)
-            attributes[attribute_count++] = {mesh->instances,       i + 4,  4, 16 * sizeof(float),
-                                             i * 4 * sizeof(float), divisor};
         for (unsigned i = 0; i < data_count; i++) {
-            NativeGlResource buffer = native_gl_buffer(build->entry->graphics, mesh->retained_data[i].values,
+            mesh->instance_data[i] = native_gl_buffer(build->entry->graphics, mesh->retained_data[i].values,
                                                        mesh->retained_data_capacity * data[i].components * sizeof(float), false);
-            if (!scene3d_resource(build, buffer))
+            if (!scene3d_resource(build, mesh->instance_data[i], true))
                 return false;
-            mesh->instance_data[i] = buffer;
-            attributes[attribute_count++] = {buffer, 8 + i, data[i].components, 0, 0, 1};
         }
-        mesh->vertices = native_gl_vertices(build->entry->graphics, attributes, attribute_count, geometry->indices);
-        if (!scene3d_resource(build, mesh->vertices))
+        mesh->vertices = scene3d_mesh_vertices(build->entry->graphics, *geometry, *mesh);
+        if (!scene3d_resource(build, mesh->vertices, true, geometry->vertex_owner ? &mesh->vertex_owner : nullptr))
             return false;
-        if (unit && !shaded && !data_count)
-            geometry->unit_vertices = mesh->vertices;
     }
     if (shaded) {
-        mesh->program = scene3d_shader_program(build, material->shader, data, data_count, geometry->rgba);
+        mesh->program = scene3d_shader_program(build, material->shader, data, data_count, geometry->rgba,
+                                               material->branch_local);
         if (!mesh->program.id) return false;
         if (material->shader->shadow_caster && mesh->cast_shadow) {
-            mesh->shader_shadow_program = scene3d_shader_program(build, material->shader, data, data_count, geometry->rgba, true);
+            mesh->shader_shadow_program = scene3d_shader_program(build, material->shader, data, data_count,
+                geometry->rgba, material->branch_local, false, true);
             if (!mesh->shader_shadow_program.id) return false;
         }
     }
@@ -2901,6 +3940,8 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
         return false;
     mesh->order = p->mesh_count;
     p->meshes[p->mesh_count++] = mesh;
+    if (!build->patching)
+        scene3d_link_draw(build->entry, mesh);
     return true;
 }
 
@@ -3151,11 +4192,15 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
                     return scene3d_fail(build->entry, "mesh requires one geometry and one material");
             }
         }
+    if (build->needs_compile)
+        return false;
     int kind = particles ? SCENE_TRIANGLES : scene3d_drawable_kind(node->local_name());
     if (gd && gd->thumbnail_skip) return true;
     Scene3dGeometry* geometry = scene3d_geometry(build, gd, (Scene3dTopology)kind);
+    if (!geometry)
+        return false;
     Scene3dMaterial* material = scene3d_material(build, md);
-    if (!geometry || !material)
+    if (!material)
         return false;
     if (kind != SCENE_TRIANGLES &&
         (material->lambert || material->standard || material->shader || material->depth_only ||
@@ -3193,6 +4238,7 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
         scene3d_particle_bounds(mesh, view);
         return scene3d_particle_trail_mesh(build, material, view, world);
     }
+    Pool* draw_pool = build->draw_pool();
     float* matrices = nullptr;
     unsigned count = 0;
     ItemReader instance_value = scene3d_value(node, "instances");
@@ -3202,7 +4248,7 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
         if ((uint64_t)instances.length() > SCENE3D_INSTANCE_LIMIT)
             return scene3d_fail(build->entry, "instance quota exceeded");
         count = (unsigned)instances.length() * 16;
-        matrices = (float*)pool_alloc(p->pool, count * sizeof(float));
+        matrices = (float*)pool_alloc(draw_pool, count * sizeof(float));
         if (!matrices)
             return false;
         for (unsigned i = 0; i < count / 16; i++) {
@@ -3212,7 +4258,7 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
             if (!scene3d_copy_components(nullptr, instance, matrices + i * 16, 16))
                 return scene3d_fail(build->entry, "invalid instance matrix");
         }
-    } else if (!scene3d_numbers(node, "instances", p->pool, &matrices, &count, SCENE3D_INSTANCE_LIMIT * 16))
+    } else if (!scene3d_numbers(node, "instances", draw_pool, &matrices, &count, SCENE3D_INSTANCE_LIMIT * 16))
         return scene3d_fail(build->entry, "invalid instance data");
     Scene3dInstanceData data[SCENE_INSTANCE_DATA_LIMIT];
     unsigned data_count = 0, instances = 0;
@@ -3242,7 +4288,7 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
                     length % instances)
                     return scene3d_fail(build->entry,
                                         "instance data needs 1 to 4 numbers per instance under a GLSL name");
-                float* values = (float*)pool_alloc(p->pool, length * sizeof(float));
+                float* values = (float*)pool_alloc(draw_pool, length * sizeof(float));
                 if (!values)
                     return false;
                 for (int64_t i = 0; i < length; i++)
@@ -3264,7 +4310,7 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
             return scene3d_fail(build->entry, "instance colors require built-in triangle meshes with instance matrices");
         float* values = nullptr;
         unsigned length = 0;
-        if (!scene3d_numbers(node, "instance-colors", p->pool, &values, &length, SCENE3D_INSTANCE_LIMIT * 3) ||
+        if (!scene3d_numbers(node, "instance-colors", draw_pool, &values, &length, SCENE3D_INSTANCE_LIMIT * 3) ||
             length != count / 16 * 3)
             return scene3d_fail(build->entry, "instance colors require three finite values per instance");
         for (unsigned i = 0; i < length; i++)
@@ -3274,11 +4320,8 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
         colors.values = values;
         colors.components = 3;
     }
-    unsigned present_uvs = (geometry->has_uv0 ? 1u : 0) | (geometry->has_uv1 ? 2u : 0);
-    if (material->required_uvs & ~present_uvs)
-        return scene3d_fail(build->entry, "material requests an absent texture coordinate set");
-    if (material->depth_only && geometry->vertex_alpha && !material->force_opaque)
-        return scene3d_fail(build->entry, "depth-only material must be opaque");
+    if (!scene3d_material_matches_geometry(build->entry, *material, *geometry))
+        return false;
     Scene3dMatrix identity = scene3d_identity();
     bool authored_matrices = count != 0;
     if (!count) {
@@ -3307,6 +4350,9 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
     if (material->shader)
         return scene3d_mesh_record(build, geometry, material, world, authored_matrices ? matrices : nullptr, instances,
                                    scene3d_determinant(world.v) < 0, scene3d_identity(), data, data_count);
+    // an animated material may sample a different alpha before this branch is drawn.
+    if (build->patching && count > 16 && scene3d_animation_targets(build->entry->animation, material->source))
+        return false;
     // transparent instances need individual world bounds for global back-to-front ordering.
     // mirrored opaque instances share each winding batch so culling stays correct.
     if (count == 16 || scene3d_transparent(material, geometry)) {
@@ -3332,8 +4378,9 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
                 if ((scene3d_determinant(matrices + i) < 0) == (sign != 0)) amount++;
             if (!amount) continue;
             // Retain separate arrays: the shadow bounds also read these matrices after projection.
-            float* batch = (float*)pool_alloc(p->pool, amount * 16 * sizeof(float));
-            float* batch_colors = has_colors ? (float*)pool_alloc(p->pool, amount * 3 * sizeof(float)) : nullptr;
+            // keep grouped instance arrays with their draw record for branch-patch rollback.
+            float* batch = (float*)pool_alloc(draw_pool, amount * 16 * sizeof(float));
+            float* batch_colors = has_colors ? (float*)pool_alloc(draw_pool, amount * 3 * sizeof(float)) : nullptr;
             if (!batch || (has_colors && !batch_colors)) return false;
             unsigned used = 0;
             for (unsigned i = 0; i < count; i += 16)
@@ -3617,7 +4664,7 @@ static Scene3dLod* scene3d_project_lod(Scene3dBuild* build, DomElement* node, co
     auto* lod = (Scene3dLod*)pool_calloc(p->pool, sizeof(Scene3dLod));
     if (!lod || !lam::pool_grow_array(p->pool, &p->lods, &p->lod_capacity, p->lod_count + 1, 8))
         return nullptr;
-    lod->pose_index = build->pose_index;
+    lod->pose = build->pose;
     lod->world = world;
     lod->count = count;
     lod->hysteresis = hysteresis;
@@ -3666,29 +4713,165 @@ static bool scene3d_read_fog(Scene3dEntry* entry, DomElement* node) {
     return true;
 }
 
-static bool scene3d_read_object_pose(Scene3dEntry* entry, DomElement* node, Scene3dObjectPose* pose) {
-    // retain authored local values while the clock only changes other
-    // objects. Animated locals are sampled even when the DOM is unchanged.
-    if (!pose->local_valid || pose->local_generation != node->layer_generation ||
-        scene3d_animation_targets(entry->animation, pose->source)) {
-        pose->local_valid = false;
-        if (!scene3d_local(node, &pose->local, entry->animation) ||
-            !scene3d_animated_flag(entry->animation, node, &pose->local_visible))
+static bool scene3d_read_object_pose(Scene3dEntry* entry, DomElement* node, Scene3dObjectPose* pose,
+                                      bool trusted = false, bool reuse_world = false,
+                                      bool animation_changed = true) {
+    const bool animated = !trusted || animation_changed
+        ? scene3d_animation_targets(entry->animation, pose->source) : pose->animated;
+    pose->animation_dirty = animation_changed && (animated || pose->animated);
+    pose->animated = animated;
+    bool local_changed = !pose->local_valid;
+    if (!trusted || local_changed || pose->local_generation != node->layer_generation || pose->animation_dirty) {
+        Scene3dMatrix local;
+        bool visible;
+        if (!scene3d_local(node, &local, entry->animation) ||
+            !scene3d_animated_flag(entry->animation, node, &visible)) {
+            pose->local_valid = false;
             return scene3d_fail(entry, "invalid object transform or visibility");
+        }
+        // A descendant also stamps its ancestors. Only changed local values invalidate their worlds.
+        local_changed |= visible != pose->local_visible || memcmp(local.v, pose->local.v, sizeof(local.v));
+        pose->local = local;
+        pose->local_visible = visible;
         pose->local_generation = node->layer_generation;
         pose->local_valid = true;
     }
-    const auto* parent = pose->parent >= 0 ? &entry->projection.poses[pose->parent] : nullptr;
+    const auto* parent = pose->parent;
+    pose->world_changed = !reuse_world || local_changed || (parent && parent->world_changed);
+    if (!pose->world_changed)
+        return true;
     pose->world = scene3d_multiply(parent ? parent->world : scene3d_identity(), pose->local);
     pose->visible = pose->local_visible && (!parent || parent->visible);
     scene3d_physics_pose(entry->physics, node, &pose->world);
     for (float component : pose->world.v)
         if (!isfinite(component))
             return scene3d_fail(entry, "world transform overflow");
+    entry->stats.pose_world_compositions++;
     return true;
 }
 
-static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, int parent_index = -1) {
+static bool scene3d_patchable_branch(DomElement* root) {
+    return scene3d_visit(root, [](DomElement* node, void*) {
+        auto* parent = dom_parent_element(node);
+        switch (scene3d_asset_kind(node->local_name())) {
+            case SCENE_ASSET_GEOMETRY:
+            case SCENE_ASSET_MATERIAL:
+                return parent && scene3d_drawable_kind(parent->local_name()) >= 0 ?
+                       SCENE3D_VISIT_CHILDREN : SCENE3D_VISIT_ERROR;
+            case SCENE_ASSET_TEXTURE:
+                return parent && scene3d_tag(parent, "material") ? SCENE3D_VISIT_CHILDREN : SCENE3D_VISIT_ERROR;
+            default:
+                break;
+        }
+        if (scene3d_tag(node, "group"))
+            return (!parent || parent->tag() == MARKUP_NAME_SCENE3D || scene3d_tag(parent, "group")) ?
+                   SCENE3D_VISIT_CHILDREN : SCENE3D_VISIT_ERROR;
+        if (scene3d_drawable_kind(node->local_name()) < 0 || scene3d_present(node, "skeleton") ||
+            (parent && parent->tag() != MARKUP_NAME_SCENE3D && !scene3d_tag(parent, "group")))
+            return SCENE3D_VISIT_ERROR;
+        const char* geometry = scene3d_text(node, "geometry");
+        const char* material = scene3d_text(node, "material");
+        if ((geometry && !*geometry) || (material && !*material))
+            return SCENE3D_VISIT_ERROR;
+        return SCENE3D_VISIT_CHILDREN;
+    }, nullptr);
+}
+
+static void scene3d_resource_slots_destroy(NativeGlContext* graphics, Scene3dResourceSlot* first) {
+    for (auto* slot = first; slot; slot = slot->next)
+        native_gl_release(graphics, slot->value);
+}
+
+static void scene3d_draw_storage_destroy(NativeGlContext* graphics, Scene3dDrawStorage* storage,
+                                         Scene3dEntry* retiring = nullptr) {
+    scene3d_resource_slots_destroy(graphics, storage->resource_slots);
+    for (int i = storage->resource_count - 1; i >= 0; i--)
+        native_gl_release(graphics, storage->resources[i]);
+    if (retiring)
+        for (auto* geometry = storage->index_users; geometry; geometry = geometry->index_owned_next)
+            scene3d_release_index(retiring, geometry->index_binding);
+    if (storage->pool)
+        mem_pool_destroy(storage->pool);
+    *storage = {};
+}
+
+static void scene3d_asset_batch_destroy(NativeGlContext* graphics, Scene3dAssetBatch* batch) {
+    // the batch itself lives in the pool it owns.
+    auto storage = batch->storage;
+    scene3d_draw_storage_destroy(graphics, &storage);
+}
+
+static void scene3d_unlink_asset_slot(Pool* projection_pool, Scene3dResourceSlot* slot) {
+    *slot->previous = slot->next;
+    if (slot->next)
+        slot->next->previous = slot->previous;
+    auto* batch = slot->batch;
+    if (batch)
+        batch->storage.resource_slot_count--;
+    pool_free(batch ? batch->storage.pool : projection_pool, slot);
+}
+
+static void scene3d_release_inline_texture(Scene3dEntry* entry, Scene3dResourceSlot* slot, bool published) {
+    if (!slot)
+        return;
+    native_gl_release(entry->graphics, slot->value);
+    scene3d_unlink_asset_slot(entry->projection.pool, slot);
+    if (published) {
+        entry->projection.texture_count--;
+        entry->stats.patch_material_inline_textures_retired++;
+    }
+}
+
+static bool scene3d_asset_batch_empty(const Scene3dAssetBatch& batch) {
+    const auto& storage = batch.storage;
+    return !storage.resource_count && !storage.resource_slots && !storage.geometry_count;
+}
+
+static void scene3d_retire_empty_asset_batch(NativeGlContext* graphics, Scene3dAssetBatch* batch) {
+    if (!batch || !scene3d_asset_batch_empty(*batch))
+        return;
+    *batch->previous = batch->next;
+    if (batch->next)
+        batch->next->previous = batch->previous;
+    scene3d_asset_batch_destroy(graphics, batch);
+}
+
+static bool scene3d_prepare_branch_storage(Scene3dBranch* branch, DomElement* root) {
+    if (!branch || !branch->patchable || branch->draws.pool)
+        return true;
+    branch->draws.pool = mem_pool_create((MemContext*)root->doc->services.mem_ctx, MEM_ROLE_RENDER, "scene3d.branch");
+    return branch->draws.pool != nullptr;
+}
+
+struct Scene3dBranchCapture {
+    Scene3dBuild* build;
+    Scene3dBranch* branch;
+    Scene3dDrawStorage* outer;
+    Scene3dBranch* outer_branch;
+
+    Scene3dBranchCapture(Scene3dBuild* build, Scene3dBranch* branch)
+        : build(build), branch(branch), outer(build->draws), outer_branch(build->branch) {
+        if (!branch)
+            return;
+        auto& projection = build->entry->projection;
+        branch->pose_first = projection.pose_count;
+        branch->mesh_first = projection.mesh_count;
+        build->branch = branch;
+        if (branch->patchable)
+            build->draws = &branch->draws;
+    }
+    ~Scene3dBranchCapture() {
+        if (!branch)
+            return;
+        auto& projection = build->entry->projection;
+        branch->pose_count = projection.pose_count - branch->pose_first;
+        branch->mesh_count = projection.mesh_count - branch->mesh_first;
+        build->draws = outer;
+        build->branch = outer_branch;
+    }
+};
+
+static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, Scene3dObjectPose* parent = nullptr) {
     if (scene3d_navigation_tag(node) || scene3d_audio_tag(node))
         return true; // asset placement/data were validated before projection
     if (build->lod && !scene3d_lod_tag(node))
@@ -3712,16 +4895,17 @@ static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, int pare
     Scene3dProjection* p = &build->entry->projection;
     if (!lam::pool_grow_array(p->pool, &p->poses, &p->pose_capacity, p->pose_count + 1, 32))
         return false;
-    const int pose_index = build->pose_index = p->pose_count++;
-    auto& pose = p->poses[pose_index];
-    pose.source = dom_node_ref(node);
-    pose.parent = parent_index;
-    pose.local_valid = false;
-    if (!scene3d_read_object_pose(build->entry, node, &pose))
+    auto* pose = (Scene3dObjectPose*)pool_calloc(build->draw_pool(), sizeof(Scene3dObjectPose));
+    if (!pose)
         return false;
-    const Scene3dMatrix& world = pose.world;
+    p->poses[p->pose_count++] = build->pose = pose;
+    pose->source = dom_node_ref(node);
+    pose->parent = parent;
+    if (!scene3d_read_object_pose(build->entry, node, pose))
+        return false;
+    const Scene3dMatrix& world = pose->world;
     // resources and objects have distinct child vocabularies; ignored children must never look valid.
-    bool rig = scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone"),
+    bool rig = scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone") || scene3d_tag(node, "bone-group"),
          environment = scene3d_tag(node, "environment");
     bool is_lod = scene3d_tag(node, "lod");
     bool branch = scene3d_tag(node, "scene") || scene3d_tag(node, "group") || is_lod ||
@@ -3761,9 +4945,9 @@ static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, int pare
     if (scene3d_tag(node, "camera") || scene3d_tag(node, "light")) {
         if (!lam::pool_grow_array(p->pool, &p->dynamic_objects, &p->dynamic_capacity, p->dynamic_count + 1, 8))
             return false;
-        p->dynamic_objects[p->dynamic_count++] = pose_index;
-        const Scene3dMatrix parent_world = parent_index >= 0 ? p->poses[parent_index].world : scene3d_identity();
-        if (!scene3d_project_dynamic(build, node, parent_world, world, pose.visible))
+        p->dynamic_objects[p->dynamic_count++] = pose;
+        const Scene3dMatrix parent_world = parent ? parent->world : scene3d_identity();
+        if (!scene3d_project_dynamic(build, node, parent_world, world, pose->visible))
             return false;
     } else if (scene3d_drawable_kind(node->local_name()) >= 0 || scene3d_tag(node, "particle-emitter")) {
         // invisible objects still validate their geometry/material data.
@@ -3776,8 +4960,13 @@ static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, int pare
         return false;
     unsigned level = 0;
     Scene3dLodBranch* parent_lod = build->lod;
+    int child_index = 0;
     if (branch)
-        for (DomNode* child = node->first_child; child; child = child->next_sibling)
+        for (DomNode* child = node->first_child; child; child = child->next_sibling, child_index++) {
+            auto* record = node == build->root && p->branches ? &p->branches[child_index] : nullptr;
+            Scene3dBranchCapture capture(build, record);
+            if (!scene3d_prepare_branch_storage(record, build->root))
+                return false;
             if (child->is_element()) {
                 DomElement* element = child->as_element();
                 if (lod) {
@@ -3789,8 +4978,8 @@ static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, int pare
                 }
                 if (build->lod && !scene3d_lod_tag(element))
                     return scene3d_fail(build->entry, "LOD levels accept geometric content only");
-                if (rig && !scene3d_tag(element, "bone") && !scene3d_audio_tag(element))
-                    return scene3d_fail(build->entry, "skeletons and bones accept bone children");
+                if (rig && !scene3d_tag(element, "bone") && !scene3d_tag(element, "bone-group") && !scene3d_audio_tag(element))
+                    return scene3d_fail(build->entry, "skeletons and bones accept bone and bone-group children");
                 if (scene3d_tag(node, "resources") && !scene3d_tag(element, "geometry") &&
                     !scene3d_tag(element, "collision-geometry") && !scene3d_tag(element, "material") &&
                     !scene3d_tag(element, "texture") && !scene3d_tag(element, "environment") &&
@@ -3810,9 +4999,10 @@ static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, int pare
                     continue;
                 else if (scene3d_tag(element, "animation-clip") || scene3d_tag(element, "motion-controller"))
                     continue;
-                else if (!scene3d_project_node(build, element, pose_index))
+                else if (!scene3d_project_node(build, element, pose))
                     return false;
             }
+        }
     build->lod = parent_lod;
     build->layer = layer;
     return true;
@@ -3823,10 +5013,30 @@ static void scene3d_projection_destroy(Scene3dEntry* entry) {
     native_gl_release(entry->graphics, p->lights.texture);
     native_gl_release(entry->graphics, p->environment_lights.texture);
     native_gl_release(entry->graphics, p->unused_lights.texture);
+    for (auto* asset = p->revisions; asset; asset = asset->next_revision)
+        mem_pool_destroy(asset->revision);
+    p->ids.destroy();
+    p->source_branches.destroy();
+    for (int i = 0; i < p->branch_count; i++)
+        scene3d_draw_storage_destroy(entry->graphics, &p->branches[i].draws);
+    for (auto* state = p->named_textures; state; state = state->next)
+        for (const auto& texture : state->variants)
+            native_gl_release(entry->graphics, texture);
+    scene3d_resource_slots_destroy(entry->graphics, p->resource_slots);
     for (int i = p->resource_count - 1; i >= 0; i--)
         native_gl_release(entry->graphics, p->resources[i]);
+    for (auto* batch = p->shared_uploads; batch;) {
+        auto* next = batch->next;
+        scene3d_asset_batch_destroy(entry->graphics, batch);
+        batch = next;
+    }
+    scene3d_destroy_index_map(entry, p->indices);
     mem_pool_destroy(p->pool);
     *p = {};
+    for (size_t i = 0; i < entry->shader_program_count; i++) {
+        entry->shader_programs[i].users = 0;
+        entry->shader_programs[i].effect = false;
+    }
     // simulations outlive the projection, but its uniforms were allocated from the projection's pool
     for (unsigned i = 0; i < entry->simulation_count; i++) {
         entry->simulations[i]->uniforms = nullptr;
@@ -3929,7 +5139,7 @@ static bool scene3d_refresh_dynamic(Scene3dEntry* entry, DomElement* root, bool 
     build.camera = scene3d_text(root, "camera");
     DomNode* lighting = p->environment.address ? dom_node_ref_validate(root->doc, p->environment) : nullptr;
     for (int i = 0; i < p->dynamic_count; i++) {
-        const auto& pose = p->poses[p->dynamic_objects[i]];
+        const auto& pose = *p->dynamic_objects[i];
         DomNode* source = dom_node_ref_validate(root->doc, pose.source);
         if (!source || !source->is_element() || !source->parent || !source->parent->is_element())
             return false;
@@ -3942,7 +5152,7 @@ static bool scene3d_refresh_dynamic(Scene3dEntry* entry, DomElement* root, bool 
                 build.layer = ancestor == lighting ? SCENE_LAYER_ENVIRONMENT : SCENE_LAYER_UNUSED;
                 break;
             }
-        Scene3dMatrix parent = pose.parent >= 0 ? p->poses[pose.parent].world : scene3d_identity();
+        Scene3dMatrix parent = pose.parent ? pose.parent->world : scene3d_identity();
         Scene3dMatrix world = pose.world;
         bool visible = pose.visible, unused;
         if (cameras_only && (!scene3d_world(entry, source->parent->as_element(), &parent, &unused) ||
@@ -4018,15 +5228,18 @@ static bool scene3d_refresh_instance_data(Scene3dEntry* entry, DomElement* node,
                 return scene3d_fail(entry, "invalid instance data value");
         if (!native_gl_buffer_update(entry->graphics, mesh->instance_data[i], numbers, length * sizeof(float)))
             return false;
+        entry->stats.pose_instance_uploads++;
         hash = hashmap_xxhash3(numbers, length * sizeof(float), hash, 0);
     }
     mesh->instance_hash = hash;
     return true;
 }
-static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool projected, bool refresh_bind) {
+static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool projected,
+                                bool trusted, bool animation_changed, bool refresh_bind) {
     // share the ownership index across the source and bone checks for this pose.
     DomNodeValidationScope owners(root->doc);
     Scene3dProjection* p = &entry->projection;
+    const bool reuse = trusted && p->pose_binding != SCENE_POSE_SERVICES;
     // Atmosphere tracks update render uniforms without recompiling the scene.
     if (!scene3d_animated_color(entry, root, p->background, "background", "transparent") ||
         !scene3d_animated_number(entry, root, "environment-intensity", 1, &p->environment_intensity) ||
@@ -4043,27 +5256,33 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
     uint64_t pose_version = ++p->pose_version;
     // projected objects are in parent-first order. All of a parent's draws share its sampled pose.
     for (int i = 0; !projected && i < p->pose_count; i++) {
-        auto& pose = p->poses[i];
+        auto& pose = *p->poses[i];
         DomNode* node = dom_node_ref_validate(root->doc, pose.source);
         if (!node || !node->is_element() ||
-            (pose.parent < 0 ? node != root : node->parent != p->poses[pose.parent].source.address) ||
-            !scene3d_read_object_pose(entry, node->as_element(), &pose))
+            (!pose.parent ? node != root : node->parent != pose.parent->source.address) ||
+            !scene3d_read_object_pose(entry, node->as_element(), &pose, trusted, reuse, animation_changed))
             return false;
     }
     for (int i = 0; i < p->lod_count; i++) {
         Scene3dLod* lod = p->lods[i];
-        lod->world = p->poses[lod->pose_index].world;
+        lod->world = lod->pose->world;
     }
     // poses update retained draw records; geometry, indices, textures and VAOs keep their resource identities.
     for (int i = 0; i < p->mesh_count; i++) {
         auto* mesh = p->meshes[i];
-        const auto& pose = p->poses[mesh->pose_index];
+        const auto& pose = *mesh->pose;
         DomNode* node = dom_node_ref_validate(root->doc, pose.source);
         if (!node || !node->is_element())
             return false;
-        mesh->visible = pose.visible;
-        mesh->world = scene3d_multiply(pose.world, mesh->local_instance);
-        if (scene3d_tag(node->as_element(), "particle-emitter")) {
+        auto* element = node->as_element();
+        const bool authored_changed = !reuse || !mesh->sampled || mesh->sampled_generation != element->layer_generation;
+        const bool world_changed = !reuse || !mesh->sampled || pose.world_changed;
+        if (world_changed) {
+            mesh->visible = pose.visible;
+            mesh->world = scene3d_multiply(pose.world, mesh->local_instance);
+            entry->stats.pose_draw_transforms++;
+        }
+        if (scene3d_tag(element, "particle-emitter")) {
             // Particle instance buffers are maintained by the emitter, not authored instance-data.
             Scene3dEmitterView particles = {};
             if (!scene3d_particles_view(entry->particles, node->as_element(), &particles))
@@ -4099,17 +5318,21 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             }
             scene3d_particle_bounds(mesh, particles);
             mesh->visible = mesh->visible && particles.count != 0;
-        } else if (!projected && !scene3d_refresh_instance_data(entry, node->as_element(), mesh)) {
+        } else if (!projected && authored_changed && !scene3d_refresh_instance_data(entry, element, mesh)) {
             return false;
         }
-        float determinant = scene3d_determinant(mesh->world.v);
-        if (!isfinite(determinant) || determinant == 0)
+        if (world_changed) {
+            float determinant = scene3d_determinant(mesh->world.v);
+            if (!isfinite(determinant) || determinant == 0)
+                return false;
+            // shader-expanded billboards and ribbons keep camera-facing CCW winding under mirrored transforms.
+            mesh->clockwise = !mesh->particle_billboard && mesh->geometry->topology == SCENE_TRIANGLES &&
+                              (mesh->instance_mirrored != (determinant < 0));
+        }
+        if ((authored_changed || pose.animation_dirty) && !scene3d_drawable_values(entry, element, mesh))
             return false;
-        // shader-expanded billboards and ribbons keep camera-facing CCW winding under mirrored transforms.
-        mesh->clockwise = !mesh->particle_billboard && mesh->geometry->topology == SCENE_TRIANGLES &&
-                          (mesh->instance_mirrored != (determinant < 0));
-        if (!scene3d_drawable_values(entry, node->as_element(), mesh))
-            return false;
+        mesh->sampled_generation = element->layer_generation;
+        mesh->sampled = true;
         if (mesh->bone_count) {
             Scene3dMatrix inverse_mesh;
             if (!scene3d_inverse_affine(mesh->world, &inverse_mesh))
@@ -4141,15 +5364,17 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             }
         }
         if (mesh->geometry->morph_count) {
+            float* target_weights = mesh->wide_morph_weights ? mesh->wide_morph_weights : mesh->morph_weights;
+            const float* base_weights = mesh->wide_morph_weights ? mesh->wide_morph_base_weights : mesh->morph_base_weights;
             AnimationValue weights = {};
             if (scene3d_animation_value(entry->animation, node->as_element(), "morph-weights", &weights)) {
                 if (weights.count != mesh->geometry->morph_count)
                     return false;
                 for (unsigned target = 0; target < weights.count; target++)
-                    mesh->morph_weights[target] = weights.numbers[target];
+                    target_weights[target] = animation_value_data(&weights)[target];
             } else {
                 for (unsigned target = 0; target < mesh->geometry->morph_count; target++)
-                    mesh->morph_weights[target] = mesh->morph_base_weights[target];
+                    target_weights[target] = base_weights[target];
             }
         }
         auto* material = mesh->material;
@@ -4157,9 +5382,19 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
         if (material->pose_version != pose_version) {
             DomNode* source = dom_node_ref_validate(root->doc, material->source);
             if (!source || !source->is_element()) return false;
-            if (material->shader && !scene3d_refresh_uniforms(entry, source->as_element(),
-                    material->shader->uniforms, material->shader->uniform_count)) return false;
-            if (!scene3d_material_values(entry, source->as_element(), material)) return false;
+            auto* element = source->as_element();
+            const bool animated = !reuse || animation_changed || !material->sampled
+                ? scene3d_animation_targets(entry->animation, material->source) : material->animated;
+            if (!reuse || !material->sampled || material->sampled_generation != element->layer_generation ||
+                (animation_changed && (animated || material->animated))) {
+                if (material->shader && !scene3d_refresh_uniforms(entry, element,
+                        material->shader->uniforms, material->shader->uniform_count)) return false;
+                if (!scene3d_material_values(entry, element, material)) return false;
+                material->sampled_generation = element->layer_generation;
+                material->sampled = true;
+                entry->stats.pose_material_samples++;
+            }
+            material->animated = animated;
             material->pose_version = pose_version;
         }
     }
@@ -4344,6 +5579,35 @@ void scene3d_release_subtree(DomNode* root) {
     }
 }
 static void scene3d_note_audio_parameter(DomNode* target);
+static void scene3d_note_source_epoch(DomDocument* document, uint32_t before, DomJsMutationKind kind,
+                                      DomNode* target, const char* attribute, bool covered) {
+    auto* registry = scene3d_registry(document, false);
+    if (!registry)
+        return;
+    const uint32_t after = document->mutation_epoch;
+    // an epoch without a reliable layer stamp starts a new covered interval.
+    if (!covered || after < before)
+        registry->source_epoch_start = after;
+    else if (registry->source_epoch_end != before)
+        registry->source_epoch_start = before;
+    const bool attribute_write = covered && kind == DOM_JS_MUTATION_ATTRIBUTE && target && target->is_element();
+    if (!attribute_write || after < before)
+        registry->attribute_epoch_start = after;
+    else {
+        if (registry->source_epoch_end != before)
+            registry->attribute_epoch_start = before;
+        registry->attribute_writes[after % SCENE3D_SOURCE_WRITES] = dom_node_ref(target);
+    }
+    // camera pose and lens attributes are excluded from every projection fingerprint.
+    bool camera_only = attribute_write && scene3d_tag(target->as_element(), "camera") && attribute &&
+        (scene3d_pose_attribute(attribute) || scene3d_camera_lens_attribute(attribute));
+    if (!camera_only || after < before)
+        registry->camera_epoch_start = after;
+    else if (registry->source_epoch_end != before)
+        registry->camera_epoch_start = before;
+    registry->source_epoch_end = after;
+}
+
 static Scene3dEntry* scene3d_entry(DomElement* root, bool create) {
     if (!root || !scene3d_tag(root, "scene"))
         return nullptr;
@@ -4356,9 +5620,9 @@ static Scene3dEntry* scene3d_entry(DomElement* root, bool create) {
             return entry;
     if (!create)
         return nullptr;
-    static const RadiantSceneAudioMutationOps audio_mutation_ops = {scene3d_note_audio_parameter};
-    if (!radiant_dom_scene_audio_mutation_register(&audio_mutation_ops)) {
-        log_error("scene3d registry: audio mutation observer registration failed");
+    static const RadiantSceneMutationOps mutation_ops = {scene3d_note_audio_parameter, scene3d_note_source_epoch};
+    if (!radiant_dom_scene_mutation_register(&mutation_ops)) {
+        log_error("scene3d registry: mutation observer registration failed");
         return nullptr;
     }
     if (registry->count >= 8) {
@@ -4569,6 +5833,29 @@ bool scene3d_stats(DomElement* root, Scene3dStats* stats) {
     pool_get_detailed_stats(e->projection.pool, &pool);
     stats->projection_bytes = pool.live_bytes;
     stats->projection_reserved_bytes = pool.reserved_bytes;
+    for (int i = 0; i < e->projection.branch_count; i++) {
+        const auto& draws = e->projection.branches[i].draws;
+        stats->geometries += draws.geometry_count;
+        stats->textures += draws.texture_count;
+        if (auto* branch_pool = draws.pool) {
+            PoolStats branch = {};
+            pool_get_detailed_stats(branch_pool, &branch);
+            stats->projection_bytes += branch.live_bytes;
+            stats->projection_reserved_bytes += branch.reserved_bytes;
+        }
+    }
+    for (auto* batch = e->projection.shared_uploads; batch; batch = batch->next) {
+        PoolStats assets = {};
+        pool_get_detailed_stats(batch->storage.pool, &assets);
+        stats->projection_bytes += assets.live_bytes;
+        stats->projection_reserved_bytes += assets.reserved_bytes;
+    }
+    for (auto* asset = e->projection.revisions; asset; asset = asset->next_revision) {
+        PoolStats revision = {};
+        pool_get_detailed_stats(asset->revision, &revision);
+        stats->projection_bytes += revision.live_bytes;
+        stats->projection_reserved_bytes += revision.reserved_bytes;
+    }
     stats->snapshot_bytes = e->snapshot ? (uint64_t)e->snapshot->pitch * e->snapshot->height : 0;
     stats->lods = (unsigned)e->projection.lod_count;
     stats->lod_state_bytes = 0;
@@ -5059,6 +6346,9 @@ float light_falloff(int i, out vec3 l) {
 uniform vec4 eye;   // the camera position (w 1), or for orthographic cameras the direction toward it (w 0)
 uniform mat4 view;  // world to camera: Three.js measures geometry roughness on view-space normals
 uniform vec2 pbr;   // metalness, roughness
+uniform float mtoon;
+uniform vec3 mtoon_shade;
+uniform vec3 mtoon_shading; // shift, toony boundary and shift-map scale
 // maps: metalness in B and roughness in G, occlusion in R, emission; an absent map is white
 uniform sampler2D metal_rough, occlusion, emissive_map, normal_map;
 uniform vec4 maps;  // a normal map (x), its scale (y), occlusion strength (z), vertex tangents (w)
@@ -5080,6 +6370,32 @@ vec3 mapped_normal(sampler2D map,int slot,float scale,vec3 n,float face,bool aut
     tbn[0]*=face;tbn[1]*=face;
     vec3 mapped=texture(map,map_uv(slot)).xyz*2.0-1.0;mapped.xy*=scale;
     return normalize(tbn*mapped);
+}
+// MToon 1.0 blends shade and base colors at the shifted light boundary.
+vec3 mtoon_light(vec3 base,vec3 emission) {
+    float face=gl_FrontFacing?1.0:-1.0;
+    vec3 n=normalize(world_normal)*face;
+    if(maps.x>0.5) n=mapped_normal(normal_map,UV_normal_map,maps.y,n,face,maps.w>0.5);
+    vec3 result=base*(ambient+hemisphere_light(n));
+#ifdef ENVIRONMENT
+    result+=base*textureCubeUV(environment,n,1.0).rgb*environment_intensity;
+#endif
+    vec3 shade=mtoon_shade*vertex_color.rgb;
+#if HAS_mtoon_shade_map
+    shade*=texture(mtoon_shade_map,map_uv(UV_mtoon_shade_map)).rgb;
+#endif
+    float shift=mtoon_shading.x;
+#if HAS_mtoon_shift_map
+    shift+=texture(mtoon_shift_map,map_uv(UV_mtoon_shift_map)).r*mtoon_shading.z;
+#endif
+    float width=1.0-mtoon_shading.y;
+    for(int i=0;i<int(light_count);i++) {
+        vec3 l;float falloff=light_falloff(i,l);
+        float value=dot(n,l)+shift;
+        float blend=(width<=0.0?step(0.0,value):clamp((value+width)/(2.0*width),0.0,1.0))*light_shadow(i);
+        result+=mix(shade,base,blend)*light_texel(i,1).xyz*falloff;
+    }
+    return result/PI+emission;
 }
 float specular_occlusion(float dotNV,float occlusion,float roughness) {
     return clamp(pow(dotNV+occlusion,exp2(-16.0*roughness-1.0))-1.0+occlusion,0.0,1.0);
@@ -5250,7 +6566,8 @@ void main() {
 #endif
     if (opaque > 0.5) base.a = 1.0;
 #ifdef STANDARD
-    vec3 color = standard_light(base.rgb,emissive*texture(emissive_map, map_uv(UV_emissive_map)).rgb);
+    vec3 emission=emissive*texture(emissive_map,map_uv(UV_emissive_map)).rgb;
+    vec3 color = mtoon>0.5?mtoon_light(base.rgb,emission):standard_light(base.rgb,emission);
 #else
     vec3 irradiance = vec3(1.0);
     if (lambert > 0.5) {
@@ -5634,8 +6951,2516 @@ static bool scene3d_read_appearance(Scene3dEntry* entry, DomElement* root) {
 
 static void scene3d_plan_thumbnail(Scene3dBuild* build, float aspect, float width, float height);
 
+static bool scene3d_index_definitions(Scene3dBuild* build) {
+    build->definitions = (Scene3dDefinition*)mem_calloc(SCENE3D_NODE_LIMIT, sizeof(Scene3dDefinition), MEM_CAT_RENDER);
+    return build->definitions && build->by_id.init(64) && build->by_node.init(64) &&
+           scene3d_collect_definitions(build, build->root, 0);
+}
+
+struct Scene3dResourceIndex {
+    TypedHashMap<Scene3dSourceIndex, Scene3dSourceIndex> members = {};
+
+    ~Scene3dResourceIndex() { members.destroy(); }
+
+    bool init(const Scene3dBranch& branch) {
+        if (!members.init(branch.resource_count))
+            return false;
+        for (int i = 1; i < branch.resource_count; i++)
+            members.set({branch.resources[i].source, i});
+        return !members.oom();
+    }
+};
+
+static bool scene3d_read_fingerprint(DomNode* node, Scene3dSourceFingerprint* out,
+                                     Scene3dSourceAttributeHash& values, bool shallow, unsigned depth = 1) {
+    *out = {};
+    out->source = dom_node_ref(node);
+    out->generation = node->is_element() ? node->as_element()->layer_generation : 0;
+    out->key = 5381;
+    return scene3d_hash_source(node, &out->key, &out->nodes, depth, true, &out->keys, values, shallow);
+}
+
+static void scene3d_append_fingerprint(Scene3dSourceFingerprint& aggregate, const Scene3dSourceFingerprint& part) {
+    if (!part.nodes)
+        return; // navigation and audio have their own source owners
+    aggregate.key = hash_djb2_add_extend(aggregate.key, &part.key, sizeof(part.key));
+    aggregate.keys.appearance = hash_djb2_add_extend(aggregate.keys.appearance, &part.keys.appearance,
+                                                     sizeof(part.keys.appearance));
+    aggregate.keys.transforms = hash_djb2_add_extend(aggregate.keys.transforms, &part.keys.transforms,
+                                                     sizeof(part.keys.transforms));
+    aggregate.nodes += part.nodes;
+}
+
+static DomElement* scene3d_leaf_material_texture(DomNode* node) {
+    auto* material = node ? node->as_element() : nullptr;
+    if (!material || !scene3d_tag(material, "material"))
+        return nullptr;
+    auto* child = material->first_child.get();
+    auto* texture = child ? child->as_element() : nullptr;
+    return texture && !child->next_sibling && !texture->first_child && scene3d_tag(texture, "texture") ? texture : nullptr;
+}
+
+static uint64_t scene3d_resource_digest(const Scene3dSourceFingerprint& source) {
+    const uint64_t keys[] = {source.keys.appearance, source.keys.transforms};
+    return hash_djb2_add_extend(source.key, keys, sizeof(keys));
+}
+
+static bool scene3d_read_resource_fingerprint(DomNode* node, Scene3dSourceFingerprint* out,
+                                              Scene3dSourceAttributeHash& values) {
+    auto* child = scene3d_leaf_material_texture(node);
+    if (!child || !scene3d_text(child, "id"))
+        return scene3d_read_fingerprint(node, out, values, false, 2);
+
+    // separate the two digests so a texture-only edit can keep the material record.
+    Scene3dSourceFingerprint texture;
+    if (!scene3d_read_fingerprint(node, out, values, true, 2) ||
+        !scene3d_read_fingerprint(child, &texture, values, true, 3))
+        return false;
+    out->local_key = scene3d_resource_digest(*out);
+    out->child_key = scene3d_resource_digest(texture);
+    scene3d_append_fingerprint(*out, texture);
+    return true;
+}
+
+// the ordered root/branch digests are the render source key. Other Scene3D
+// services still use their own source readers and validation.
+struct Scene3dSourceScan {
+    struct Child {
+        Scene3dSourceFingerprint fingerprint;
+        int previous;
+        int resource_start, resource_count;
+        bool prepared;
+    };
+    Scene3dSourceFingerprint root = {};
+    Child* children = nullptr;
+    int count = 0, capacity = 0;
+    Scene3dSourceFingerprint* resources = nullptr;
+    int resource_count = 0, resource_capacity = 0;
+    Scene3dSourceFingerprint aggregate = {{}, 5381, {}, 0, 0};
+    uint32_t epoch = DOM_MUTATION_EPOCH_UNSTAMPED;
+    bool trust_layers = false;
+    Scene3dSourceMap index = {};
+
+    ~Scene3dSourceScan() {
+        index.destroy();
+        mem_free(children);
+        mem_free(resources);
+    }
+
+    bool add_resource(Child& branch, const Scene3dSourceFingerprint& part) {
+        if (!lam::mem_grow_array(&resources, &resource_capacity, resource_count + 1, 16, MEM_CAT_RENDER))
+            return false;
+        resources[resource_count++] = part;
+        branch.resource_count++;
+        scene3d_append_fingerprint(branch.fingerprint, part);
+        return branch.fingerprint.nodes <= SCENE3D_NODE_LIMIT;
+    }
+
+    bool read_resources(Scene3dEntry* entry, DomNode* node, Child& branch, const Scene3dBranch* cached,
+                        Scene3dSourceAttributeHash& values) {
+        branch.resource_start = resource_count;
+        branch.fingerprint = {dom_node_ref(node), 5381, {}, 0, node->as_element()->layer_generation};
+        Scene3dSourceFingerprint part;
+        if (!scene3d_read_fingerprint(node, &part, values, true) || !add_resource(branch, part))
+            return false;
+        entry->stats.source_nodes_hashed += part.nodes;
+        Scene3dResourceIndex index;
+        for (auto* child = node->as_element()->first_child.get(); child; child = child->next_sibling) {
+            const auto identity = dom_node_ref(child);
+            const auto* previous = cached && branch.resource_count < cached->resource_count
+                ? &cached->resources[branch.resource_count] : nullptr;
+            if (cached && (!previous || dom_node_ref_identity_compare(previous->source, identity))) {
+                if (!index.members.initialized() && !index.init(*cached))
+                    return false;
+                const auto* match = index.members.get({identity, 0});
+                previous = match ? &cached->resources[match->index] : nullptr;
+            }
+            if (previous && child->is_element() && child->as_element()->layer_generation == previous->generation) {
+                part = *previous;
+            } else {
+                if (!scene3d_read_resource_fingerprint(child, &part, values))
+                    return false;
+                entry->stats.source_nodes_hashed += part.nodes;
+                part.asset = previous ? previous->asset : nullptr;
+                part.child_texture = previous ? previous->child_texture : nullptr;
+            }
+            if (!add_resource(branch, part))
+                return false;
+        }
+        return true;
+    }
+
+    bool retain_cached_resources(const Scene3dProjection& projection) {
+        // full compilation discards the old projection before copying the source records.
+        for (int i = 0; i < count; i++) {
+            auto& child = children[i];
+            if (child.resource_count || child.previous < 0)
+                continue;
+            const auto& previous = projection.branches[child.previous];
+            if (!previous.resource_count)
+                continue;
+            if (!lam::mem_grow_array(&resources, &resource_capacity, resource_count + previous.resource_count, 16,
+                                     MEM_CAT_RENDER))
+                return false;
+            child.resource_start = resource_count;
+            child.resource_count = previous.resource_count;
+            memcpy(resources + resource_count, previous.resources, child.resource_count * sizeof(*resources));
+            resource_count += child.resource_count;
+        }
+        return true;
+    }
+
+    const Child* prepared_child(DomNodeRef source) const {
+        const auto* item = index.get({source, 0});
+        if (!item || !children[item->index].prepared)
+            return nullptr;
+        return &children[item->index];
+    }
+
+    bool copy_resources(Child& child, const Scene3dSourceScan& prepared, const Child& candidate) {
+        if (!candidate.resource_count)
+            return true;
+        if (!lam::mem_grow_array(&resources, &resource_capacity, resource_count + candidate.resource_count,
+                                 16, MEM_CAT_RENDER))
+            return false;
+        child.resource_start = resource_count;
+        child.resource_count = candidate.resource_count;
+        memcpy(resources + resource_count, prepared.resources + candidate.resource_start,
+               candidate.resource_count * sizeof(*resources));
+        resource_count += candidate.resource_count;
+        return true;
+    }
+
+    int find_previous(const Scene3dProjection& projection, DomNodeRef source) {
+        if (count < projection.branch_count &&
+            !dom_node_ref_identity_compare(projection.branches[count].fingerprint.source, source))
+            return count;
+        if (projection.source_branches.initialized()) {
+            const auto* item = projection.source_branches.get({source, 0});
+            return item ? item->index : -1;
+        }
+        if (!index.initialized()) {
+            if (!index.init(projection.branch_count))
+                return -1;
+            for (int i = 0; i < projection.branch_count; i++)
+                index.set({projection.branches[i].fingerprint.source, i});
+        }
+        const auto* item = index.get({source, 0});
+        return item ? item->index : -1;
+    }
+
+    bool read(Scene3dEntry* entry, DomElement* node, const Scene3dSourceScan& prepared) {
+        const auto& projection = entry->projection;
+        const auto* registry = scene3d_registry(node->doc, false);
+        epoch = node->doc->mutation_epoch;
+        trust_layers = projection.branches && registry && registry->source_epoch_end == epoch &&
+                                  projection.source_epoch >= registry->source_epoch_start &&
+                                  projection.source_epoch < epoch &&
+                                  entry->mutation_epoch != DOM_MUTATION_EPOCH_UNSTAMPED;
+        if (!trust_layers)
+            entry->stats.source_hashes++;
+        Scene3dSourceAttributeHash values;
+        if (!scene3d_read_fingerprint(node, &root, values, true, 0))
+            return false;
+        scene3d_append_fingerprint(aggregate, root);
+        entry->stats.source_nodes_hashed += root.nodes;
+        for (DomNode* child = node->first_child; child; child = child->next_sibling) {
+            if (count >= SCENE3D_NODE_LIMIT ||
+                !lam::mem_grow_array(&children, &capacity, count + 1, 16, MEM_CAT_RENDER))
+                return false;
+            auto& part = children[count];
+            part = {};
+            auto identity = dom_node_ref(child);
+            part.previous = projection.branch_count ? find_previous(projection, identity) : -1;
+            const auto* cached = part.previous >= 0 ? &projection.branches[part.previous].fingerprint : nullptr;
+            const auto* candidate = trust_layers && prepared.epoch == epoch ? prepared.prepared_child(identity) : nullptr;
+            if (candidate) {
+                part.fingerprint = candidate->fingerprint;
+                if (!copy_resources(part, prepared, *candidate))
+                    return false;
+            } else if (trust_layers && cached && child->is_element() &&
+                child->as_element()->layer_generation == cached->generation) {
+                part.fingerprint = *cached;
+            } else if (child->is_element() && scene3d_tag(child->as_element(), "resources")) {
+                const auto* previous = trust_layers && cached ? &projection.branches[part.previous] : nullptr;
+                if (!read_resources(entry, child, part, previous, values))
+                    return false;
+            } else {
+                if (!scene3d_read_fingerprint(child, &part.fingerprint, values, false))
+                    return false;
+                entry->stats.source_nodes_hashed += part.fingerprint.nodes;
+            }
+            scene3d_append_fingerprint(aggregate, part.fingerprint);
+            if (aggregate.nodes > SCENE3D_NODE_LIMIT)
+                return false;
+            count++;
+        }
+        return true;
+    }
+
+    static uint64_t replace_key(uint64_t aggregate, uint64_t old_key, uint64_t new_key, uint64_t weight) {
+        return aggregate + weight * (hash_djb2_add_extend(0, &new_key, sizeof(new_key)) -
+                                     hash_djb2_add_extend(0, &old_key, sizeof(old_key)));
+    }
+
+    bool read_attributes(Scene3dEntry* entry, DomElement* node, const Scene3dRegistry* registry) {
+        auto& p = entry->projection;
+        epoch = node->doc->mutation_epoch;
+        const auto previous_epoch = p.source_epoch;
+        if (!entry->snapshot || entry->mutation_epoch == DOM_MUTATION_EPOCH_UNSTAMPED ||
+            p.pose_binding != SCENE_POSE_NONE || !p.source_branches.initialized() ||
+            !registry || registry->source_epoch_end != epoch || previous_epoch >= epoch ||
+            previous_epoch < registry->attribute_epoch_start || epoch - previous_epoch > SCENE3D_SOURCE_WRITES)
+            return false;
+        // A structural write cuts the interval. Source ancestry and membership therefore stay fixed.
+        DomNodeValidationScope owners(node->doc);
+        for (auto i = previous_epoch + 1; i <= epoch; i++) {
+            auto* target = dom_node_ref_validate(node->doc, registry->attribute_writes[i % SCENE3D_SOURCE_WRITES]);
+            if (!target || target == node)
+                return false;
+            DomNode* branch = target;
+            auto* parent = dom_shadow_including_parent(branch);
+            while (parent && parent != node) {
+                branch = parent;
+                parent = dom_shadow_including_parent(branch);
+            }
+            if (!parent)
+                continue;
+            if (branch->parent != node)
+                return false;
+            auto identity = dom_node_ref(branch);
+            const auto* committed = p.source_branches.get({identity, 0});
+            if (!committed)
+                return false;
+            if (!index.initialized() && !index.init(8))
+                return false;
+            if (index.get({identity, 0}))
+                continue;
+            if (!lam::mem_grow_array(&children, &capacity, count + 1, 8, MEM_CAT_RENDER))
+                return false;
+            index.set({identity, count});
+            if (index.oom())
+                return false;
+            children[count++] = {{}, committed->index, 0, 0, false};
+        }
+        aggregate.key = entry->source_key;
+        aggregate.keys = {entry->appearance_key, entry->transform_key};
+        Scene3dSourceAttributeHash values;
+        for (int i = 0; i < count; i++) {
+            auto& candidate = children[i];
+            const auto& branch = p.branches[candidate.previous];
+            const auto& old = branch.fingerprint;
+            auto* current = dom_node_ref_validate(node->doc, old.source);
+            if (!current || !current->is_element() || current->parent != node)
+                return false;
+            if (current->as_element()->layer_generation == old.generation)
+                continue;
+            if (branch.resource_count) {
+                if (!read_resources(entry, current, candidate, &branch, values))
+                    return false;
+            } else {
+                if (!scene3d_read_fingerprint(current, &candidate.fingerprint, values, false))
+                    return false;
+                entry->stats.source_nodes_hashed += candidate.fingerprint.nodes;
+            }
+            candidate.prepared = true;
+            const auto& next = candidate.fingerprint;
+            if (old.key != next.key || old.nodes != next.nodes || branch.resource_count != candidate.resource_count)
+                return false;
+            if (!next.nodes) continue;
+            auto weight = branch.source_weight;
+            aggregate.keys.appearance = replace_key(aggregate.keys.appearance, old.keys.appearance,
+                                                    next.keys.appearance, weight);
+            aggregate.keys.transforms = replace_key(aggregate.keys.transforms, old.keys.transforms,
+                                                    next.keys.transforms, weight);
+        }
+        return epoch == node->doc->mutation_epoch;
+    }
+
+    void publish_attributes(Scene3dProjection* projection) const {
+        for (int i = 0; i < count; i++) {
+            const auto& candidate = children[i];
+            if (!candidate.prepared) continue;
+            auto& branch = projection->branches[candidate.previous];
+            branch.fingerprint = candidate.fingerprint;
+            if (candidate.resource_count)
+                memcpy(branch.resources, resources + candidate.resource_start, candidate.resource_count * sizeof(*resources));
+        }
+        projection->source_epoch = epoch;
+    }
+
+    void publish(Scene3dProjection* projection) const {
+        if (!projection->branches || projection->branch_count != count)
+            return;
+        for (int i = 0; i < count; i++) {
+            if (dom_node_ref_identity_compare(projection->branches[i].fingerprint.source,
+                                              children[i].fingerprint.source))
+                return;
+        }
+        auto& branch_index = projection->source_branches;
+        const bool index_branches = !branch_index.initialized() && branch_index.init(count);
+        const uint64_t zero = 0;
+        const uint64_t stride = hash_djb2_add_extend(1, &zero, sizeof(zero));
+        uint64_t weight = 1;
+        for (int i = count; i-- > 0;) {
+            auto& branch = projection->branches[i];
+            const auto& child = children[i];
+            if (index_branches)
+                branch_index.set({child.fingerprint.source, i});
+            // Each following non-empty branch shifts the additive hash by eight bytes.
+            branch.source_weight = weight;
+            if (child.fingerprint.nodes)
+                weight *= stride;
+            branch.fingerprint = child.fingerprint;
+            if (child.resource_count && child.resource_count == branch.resource_count)
+                memcpy(branch.resources, resources + child.resource_start, child.resource_count * sizeof(*resources));
+        }
+        if (index_branches && branch_index.oom())
+            branch_index.destroy();
+        projection->root_keys = root.keys;
+        projection->source_epoch = epoch;
+    }
+};
+
+static bool scene3d_index_branches(Scene3dBuild* build, const Scene3dSourceScan* scan) {
+    auto& projection = build->entry->projection;
+    if (!scan || scan->epoch != build->root->doc->mutation_epoch || projection.fit_model ||
+        projection.pose_binding == SCENE_POSE_SERVICES)
+        return true;
+    auto* branches = (Scene3dBranch*)pool_calloc(projection.pool, (scan->count + 1) * sizeof(Scene3dBranch));
+    if (!branches)
+        return false;
+    projection.branches = branches;
+    projection.branch_count = scan->count;
+    int i = 0;
+    for (DomNode* child = build->root->first_child; child; child = child->next_sibling, i++) {
+        auto& branch = branches[i];
+        const auto& source_part = scan->children[i];
+        branch.fingerprint = source_part.fingerprint;
+        if (source_part.resource_count) {
+            auto size = source_part.resource_count * sizeof(*branch.resources);
+            branch.resources = (Scene3dSourceFingerprint*)pool_alloc(projection.pool, size);
+            if (!branch.resources)
+                return false;
+            memcpy(branch.resources, scan->resources + source_part.resource_start, size);
+            branch.resource_count = source_part.resource_count;
+        }
+        branch.patchable = projection.pose_binding == SCENE_POSE_NONE &&
+                           child->is_element() && scene3d_patchable_branch(child->as_element());
+        if (!branch.patchable)
+            continue;
+        if (!scene3d_prepare_branch_storage(&branch, build->root))
+            return false;
+        const auto* source = build->by_node.get({nullptr, child->as_element(), nullptr});
+        if (!source)
+            return false;
+        auto* record = source->definition;
+        auto* end = build->definitions + record->subtree_end;
+        for (; record != end; record++)
+            if (scene3d_asset_kind(record->source->local_name()) != SCENE_ASSET_NONE)
+                record->owner = &branch;
+    }
+    projection.root_key = scan->root.key;
+    projection.root_keys = scan->root.keys;
+    projection.source_epoch = DOM_MUTATION_EPOCH_UNSTAMPED;
+    return true;
+}
+
+static bool scene3d_id_map_init(Scene3dIdMap* ids, size_t required, size_t* limit) {
+    *limit = 16;
+    while (*limit < required)
+        *limit *= 2;
+    // at most half the preallocated slots are used. Commit cannot resize the
+    // map while it removes old keys or inserts new ones.
+    if (!ids->init(*limit * 2))
+        return false;
+    hashmap_set_load_factor(ids->raw(), 0.75);
+    return true;
+}
+
+static const char* scene3d_keep_id(Pool* pool, const char* name, Scene3dBranchId** list) {
+    auto* copy = pool_strdup(pool, name);
+    if (!copy || !list)
+        return copy;
+    auto* entry = (Scene3dBranchId*)pool_alloc(pool, sizeof(Scene3dBranchId));
+    if (!entry)
+        return nullptr;
+    *entry = {copy, *list};
+    *list = entry;
+    return copy;
+}
+
+static bool scene3d_keep_asset(Scene3dIdRef* slot, const Scene3dDefinition& def, Pool* pool) {
+    const auto kind = scene3d_asset_kind(def.source->local_name());
+    if (kind == SCENE_ASSET_NONE)
+        return true;
+    auto* asset = (Scene3dSharedDefinition*)pool_calloc(pool, sizeof(Scene3dSharedDefinition));
+    if (!asset)
+        return false;
+    asset->kind = kind;
+    asset->name = slot->name;
+    asset->source = dom_node_ref(def.source);
+    asset->branch_local = def.owner != nullptr;
+    scene3d_copy_asset(asset, def);
+    slot->asset = asset;
+    return true;
+}
+
+static bool scene3d_keep_definition(Scene3dProjection* projection, const Scene3dDefinition& def,
+                                    Scene3dBranch* branch) {
+    if (!def.id[0])
+        return true;
+    const bool private_id = branch && branch->patchable;
+    Pool* pool = private_id ? branch->draws.pool : projection->pool;
+    Scene3dIdRef slot = {scene3d_keep_id(pool, def.id, private_id ? &branch->ids : nullptr), nullptr};
+    if (!slot.name || !scene3d_keep_asset(&slot, def, pool))
+        return false;
+    projection->ids.set(slot);
+    return !projection->ids.oom();
+}
+
+static uint64_t scene3d_definition_key(uint64_t key, DomElement* node, const char* id) {
+    const char* tag = node->local_name();
+    key = hash_djb2_add_extend(key, tag, strlen(tag) + 1);
+    return hash_djb2_add_extend(key, id, strlen(id) + 1);
+}
+
+static Scene3dSharedDefinition* scene3d_indexed_asset(Scene3dBuild* build, DomElement* node) {
+    const auto* source = node ? build->by_node.get({nullptr, node, nullptr}) : nullptr;
+    const auto* id = source && source->definition->id[0]
+        ? build->entry->projection.ids.get({source->definition->id, nullptr}) : nullptr;
+    return id ? id->asset : nullptr;
+}
+
+static bool scene3d_keep_definitions(Scene3dBuild* build, Scene3dSourceScan* scan) {
+    auto& p = build->entry->projection;
+    if (!p.branches)
+        return true;
+    p.definition_count = build->definition_count;
+    if (!scene3d_id_map_init(&p.ids, build->by_id.count(), &p.id_limit) ||
+        !scene3d_keep_definition(&p, build->definitions[0], nullptr))
+        return false;
+    int i = 0;
+    for (DomNode* child = build->root->first_child; child; child = child->next_sibling, i++) {
+        if (!child->is_element())
+            continue;
+        const auto* found = build->by_node.get({nullptr, child->as_element(), nullptr});
+        if (!found)
+            return false;
+        auto& branch = p.branches[i];
+        const auto* record = found->definition;
+        const auto* end = build->definitions + record->subtree_end;
+        branch.definition_count = end - record;
+        branch.definition_generation = branch.fingerprint.generation;
+        branch.definition_key = 5381;
+        for (; record != end; record++) {
+            if (record->hidden) {
+                branch.hidden_definitions = true;
+                branch.hidden_assets |= scene3d_asset_kind(record->source->local_name()) != SCENE_ASSET_NONE;
+            }
+            branch.definition_key = scene3d_definition_key(branch.definition_key, record->source, record->id);
+            if (!scene3d_keep_definition(&p, *record, &branch))
+                return false;
+        }
+        if (branch.resource_count) {
+            auto* fingerprints = scan->resources + scan->children[i].resource_start;
+            int member = 1;
+            for (auto* node = child->as_element()->first_child.get(); node; node = node->next_sibling, member++) {
+                auto& fingerprint = fingerprints[member];
+                fingerprint.asset = scene3d_indexed_asset(build, node->as_element());
+                fingerprint.child_texture = scene3d_indexed_asset(build, scene3d_leaf_material_texture(node));
+                branch.resources[member] = fingerprint;
+            }
+        }
+    }
+    return true;
+}
+
+static unsigned scene3d_commit_asset_batch(Scene3dBuild& build) {
+    auto* batch = build.staged_assets;
+    if (!batch)
+        return 0;
+    const unsigned acquired = batch->storage.resource_count + batch->storage.resource_slot_count;
+    auto& projection = build.entry->projection;
+    if (batch->storage.identity.id)
+        projection.identity = batch->storage.identity;
+    size_t cursor = 0;
+    Scene3dUnitBinding* binding;
+    while (build.staged_units.next(&cursor, &binding)) {
+        auto* geometry = binding->geometry;
+        geometry->unit_vertices = binding->staged->value;
+        if (geometry->unit_owner) {
+            geometry->unit_owner->value = binding->staged->value;
+            binding->staged->value = {};
+        } else {
+            geometry->unit_owner = binding->staged;
+        }
+        build.entry->stats.patch_shared_vertex_arrays_acquired++;
+    }
+    for (auto* definition = build.borrowed; definition; definition = definition->next_borrow) {
+        for (unsigned i = 0; i < 2; i++)
+            if (auto* slot = definition->staged_variants[i]) {
+                definition->texture_state->variants[i] = slot->value;
+                slot->value = {};
+            }
+        scene3d_copy_asset(definition->resident, *definition);
+    }
+    projection.geometry_count += batch->storage.geometry_count;
+    projection.texture_count += batch->storage.texture_count;
+    build.staged_assets = nullptr;
+    // Cold textures and reacquired vertex arrays moved to permanent slots.
+    // Keep only the batch allocations still in use.
+    auto** link = &batch->storage.resource_slots;
+    while (auto* slot = *link) {
+        if (slot->value.id) {
+            link = &slot->next;
+        } else {
+            scene3d_unlink_asset_slot(projection.pool, slot);
+        }
+    }
+    if (scene3d_asset_batch_empty(*batch)) {
+        scene3d_asset_batch_destroy(build.entry->graphics, batch);
+    } else {
+        batch->next = projection.shared_uploads;
+        batch->previous = &projection.shared_uploads;
+        if (batch->next)
+            batch->next->previous = &batch->next;
+        projection.shared_uploads = batch;
+    }
+    return acquired;
+}
+
+// keep the previous membership and asset ownership live through staging. Only
+// appended pose slots and newly owned draw allocations are touched before commit.
+struct Scene3dBranchPatch {
+    struct RetiringMaterial { const Scene3dMaterial* material; };
+    Scene3dEntry* entry;
+    Scene3dBranch* branches = nullptr;
+    bool* kept = nullptr;
+    int count = 0, added = 0, removed = 0;
+    uint64_t acquired = 0, released = 0, shared_acquired = 0;
+    int old_poses, old_meshes;
+    size_t old_programs;
+    Pool* scratch = nullptr;
+    Scene3dIdMap entering = {}, leaving = {}, replacement = {};
+    TypedHashMap<RetiringMaterial, HashMapPointerMemberKeyOps<RetiringMaterial, &RetiringMaterial::material>>
+        retiring_materials = {};
+    Scene3dBuild build = {};
+    unsigned definition_count = 0, checked_definitions = 0;
+    size_t replacement_limit = 0;
+
+    explicit Scene3dBranchPatch(Scene3dEntry* entry)
+        : entry(entry), old_poses(entry->projection.pose_count), old_meshes(entry->projection.mesh_count),
+          old_programs(entry->shader_program_count) {}
+    ~Scene3dBranchPatch() {
+        retiring_materials.destroy();
+        entering.destroy();
+        leaving.destroy();
+        replacement.destroy();
+        if (branches) {
+            for (int i = 0; i < count; i++)
+                if (branches[i].previous < 0)
+                    scene3d_draw_storage_destroy(entry->graphics, &branches[i].draws);
+            auto& p = entry->projection;
+            pool_free(p.pool, branches);
+            p.pose_count = old_poses;
+            p.mesh_count = old_meshes;
+            while (entry->shader_program_count > old_programs)
+                native_gl_release(entry->graphics, entry->shader_programs[--entry->shader_program_count].program);
+        }
+        if (build.staged_assets)
+            scene3d_asset_batch_destroy(entry->graphics, build.staged_assets);
+        if (scratch)
+            mem_pool_destroy(scratch);
+    }
+
+    bool verify_hidden_definitions(Scene3dBranch* branch, DomElement* node) {
+        if (branch->hidden_assets)
+            return false; // these assets had no visual fingerprint to validate
+        struct Context { Scene3dEntry* entry; uint64_t key; unsigned count; } context = {entry, 5381, 0};
+        bool valid = scene3d_visit(node, [](DomElement* element, void* data) {
+            auto* context = (Context*)data;
+            context->count++;
+            char name[128] = {};
+            if (!scene3d_read_definition_id(context->entry, element, name))
+                return SCENE3D_VISIT_ERROR;
+            for (DomNode* child = element->first_child; child; child = child->next_sibling)
+                if (!scene3d_valid_child_text(context->entry, child))
+                    return SCENE3D_VISIT_ERROR;
+            context->key = scene3d_definition_key(context->key, element, name);
+            return SCENE3D_VISIT_CHILDREN;
+        }, &context);
+        checked_definitions += context.count;
+        return valid && context.count == branch->definition_count && context.key == branch->definition_key;
+    }
+
+    bool plan(DomElement* root, const Scene3dSourceScan& scan, bool retain_changed_resources = false) {
+        auto& p = entry->projection;
+        if (!p.branches || scan.root.key != p.root_key)
+            return false;
+        scratch = mem_pool_create((MemContext*)root->doc->services.mem_ctx, MEM_ROLE_RENDER, "scene3d.patch");
+        if (!scratch)
+            return false;
+        kept = (bool*)pool_calloc(scratch, (p.branch_count + 1) * sizeof(bool));
+        branches = (Scene3dBranch*)pool_calloc(p.pool, (scan.count + 1) * sizeof(Scene3dBranch));
+        if (!kept || !branches)
+            return false;
+        int last_fixed = -1;
+        for (DomNode* child = root->first_child; child; child = child->next_sibling) {
+            const auto& part = scan.children[count];
+            auto& branch = branches[count++];
+            const int previous = part.previous;
+            branch.previous = -1;
+            if (previous >= 0 && (p.branches[previous].fingerprint.key == part.fingerprint.key ||
+                (retain_changed_resources && part.resource_count && p.branches[previous].resource_count))) {
+                branch = p.branches[previous];
+                branch.previous = previous;
+                kept[previous] = true;
+                // fixed branches can contain cameras, light slots or service declarations.
+                if (!branch.patchable || branch.exported_assets) {
+                    if (previous <= last_fixed)
+                        return false;
+                    // visual fingerprints omit service subtrees. Confirm their
+                    // indexed names before admitting new visual definitions.
+                    if (branch.hidden_definitions && (!scan.trust_layers ||
+                            part.fingerprint.generation != branch.definition_generation) &&
+                        !verify_hidden_definitions(&branch, child->as_element()))
+                        return false;
+                    branch.definition_generation = part.fingerprint.generation;
+                    last_fixed = previous;
+                }
+            } else {
+                if (!child->is_element() || !scene3d_patchable_branch(child->as_element()))
+                    return false;
+                branch.patchable = true;
+                added++;
+            }
+            branch.fingerprint = part.fingerprint;
+        }
+        for (int i = 0; i < p.branch_count; i++)
+            if (!kept[i]) {
+                if (!p.branches[i].patchable || p.branches[i].exported_assets)
+                    return false;
+                removed++;
+            }
+        return true;
+    }
+
+    bool index_retiring_branches() {
+        if (!removed)
+            return true;
+        if (!retiring_materials.init(removed) || !leaving.init(16))
+            return false;
+        auto& p = entry->projection;
+        for (int i = 0; i < p.branch_count; i++)
+            if (!kept[i]) {
+                for (auto* material = p.branches[i].draws.materials; material; material = material->next_owned)
+                    retiring_materials.set({material});
+                for (auto* id = p.branches[i].ids; id; id = id->next)
+                    leaving.set({id->name, nullptr});
+            }
+        return !retiring_materials.oom() && !leaving.oom();
+    }
+
+    bool index_retiring_resource_materials(Scene3dIdMap& resources) {
+        size_t cursor = 0;
+        Scene3dIdRef* id;
+        while (resources.next(&cursor, &id)) {
+            auto* material = id->asset ? id->asset->material : nullptr;
+            if (!material)
+                continue;
+            if (!retiring_materials.initialized() && !retiring_materials.init(resources.count()))
+                return false;
+            retiring_materials.set({material});
+            if (retiring_materials.oom())
+                return false;
+        }
+        return true;
+    }
+
+    bool retains(const Scene3dMaterial* material) const {
+        return !material || !retiring_materials.get({material});
+    }
+
+    bool retains(const Scene3dMesh* mesh) const {
+        if (!removed)
+            return true;
+        const auto& p = entry->projection;
+        int first = 0, end = p.branch_count;
+        while (first < end) {
+            int middle = first + (end - first) / 2;
+            if (p.branches[middle].mesh_first <= mesh->order)
+                first = middle + 1;
+            else
+                end = middle;
+        }
+        return first == 0 || kept[first - 1];
+    }
+
+    bool validate_branch(Scene3dBranch* branch, DomElement* node) {
+        struct Context { Scene3dBranchPatch* patch; Scene3dBranch* branch; } context = {this, branch};
+        return scene3d_visit(node, [](DomElement* element, void* data) {
+            auto* context = (Context*)data;
+            auto& patch = *context->patch;
+            auto& branch = *context->branch;
+            if (++patch.definition_count > SCENE3D_NODE_LIMIT) {
+                scene3d_fail(patch.entry, "scene hierarchy quota exceeded");
+                return SCENE3D_VISIT_ERROR;
+            }
+            branch.definition_count++;
+            patch.checked_definitions++;
+            char name[128] = {};
+            if (!scene3d_read_definition_id(patch.entry, element, name))
+                return SCENE3D_VISIT_ERROR;
+            if (name[0]) {
+                const Scene3dIdRef key = {name, nullptr};
+                if (patch.entering.get(key) ||
+                    (patch.entry->projection.ids.get(key) && !patch.leaving.get(key))) {
+                    scene3d_fail(patch.entry, "duplicate scene ID");
+                    return SCENE3D_VISIT_ERROR;
+                }
+                const char* copy = scene3d_keep_id(branch.draws.pool, name, &branch.ids);
+                if (!copy)
+                    return SCENE3D_VISIT_ERROR;
+                patch.entering.set({copy, nullptr});
+                if (patch.entering.oom())
+                    return SCENE3D_VISIT_ERROR;
+            }
+            if (scene3d_asset_kind(element->local_name()) != SCENE_ASSET_NONE) {
+                auto* definition = (Scene3dDefinition*)pool_calloc(patch.scratch, sizeof(Scene3dDefinition));
+                if (!definition)
+                    return SCENE3D_VISIT_ERROR;
+                memcpy(definition->id, name, sizeof(name));
+                definition->source = element;
+                definition->owner = &branch;
+                Scene3dDefinitionRef reference = {definition->id, element, definition};
+                patch.build.by_node.set(reference);
+                if (name[0])
+                    patch.build.by_id.set(reference);
+                if (patch.build.by_node.oom() || patch.build.by_id.oom())
+                    return SCENE3D_VISIT_ERROR;
+            }
+            for (DomNode* child = element->first_child; child; child = child->next_sibling)
+                if (!scene3d_valid_child_text(patch.entry, child))
+                    return SCENE3D_VISIT_ERROR;
+            return SCENE3D_VISIT_CHILDREN;
+        }, &context);
+    }
+
+    bool stage_definitions(DomElement* root, Scene3dIdMap* resource_entering = nullptr,
+                           Scene3dIdMap* resource_leaving = nullptr, int resource_delta = 0) {
+        auto& p = entry->projection;
+        definition_count = p.definition_count + resource_delta;
+        if (!removed && !added && !resource_entering)
+            return true;
+        if (!entering.init(16) || (!leaving.initialized() && !leaving.init(16)) ||
+            (added && (!build.by_node.init(16) || !build.by_id.init(16))))
+            return false;
+        size_t cursor = 0;
+        Scene3dIdRef* id;
+        if (resource_entering)
+            while (resource_entering->next(&cursor, &id))
+                entering.set(*id);
+        cursor = 0;
+        if (resource_leaving)
+            while (resource_leaving->next(&cursor, &id))
+                leaving.set(*id);
+        if (entering.oom() || leaving.oom())
+            return false;
+        for (int i = 0; i < p.branch_count; i++) {
+            if (kept[i])
+                continue;
+            definition_count -= p.branches[i].definition_count;
+            for (auto* id = p.branches[i].ids; id; id = id->next) {
+                leaving.set({id->name, nullptr});
+                if (leaving.oom())
+                    return false;
+            }
+        }
+        int i = 0;
+        for (DomNode* child = root->first_child; child; child = child->next_sibling, i++)
+            if (branches[i].previous < 0 &&
+                (!scene3d_prepare_branch_storage(&branches[i], root) ||
+                 !validate_branch(&branches[i], child->as_element())))
+                return false;
+        if (definition_count > SCENE3D_NODE_LIMIT)
+            return scene3d_fail(entry, "scene hierarchy quota exceeded");
+
+        const size_t final_ids = p.ids.count() - leaving.count() + entering.count();
+        if (final_ids <= p.id_limit)
+            return true;
+        if (!scene3d_id_map_init(&replacement, final_ids, &replacement_limit))
+            return false;
+        cursor = 0;
+        while (p.ids.next(&cursor, &id))
+            if (!leaving.get(*id))
+                replacement.set(*id);
+        return true;
+    }
+
+    bool prepare_draw_build(DomElement* root, UiContext* ui) {
+        build.entry = entry;
+        build.root = root;
+        build.ui = ui;
+        build.patching = true;
+        if (!scratch)
+            scratch = mem_pool_create((MemContext*)root->doc->services.mem_ctx, MEM_ROLE_RENDER, "scene3d.patch");
+        build.lookup_pool = scratch;
+        build.entering = &entering;
+        build.leaving = &leaving;
+        return scratch && (build.by_id.initialized() || build.by_id.init(16));
+    }
+
+    bool stage_draws(DomElement* root, UiContext* ui) {
+        if (!added)
+            return true;
+        if (!prepare_draw_build(root, ui))
+            return false;
+        auto& p = entry->projection;
+        DomNodeValidationScope owners(root->doc);
+        int i = 0;
+        for (DomNode* child = root->first_child; child; child = child->next_sibling, i++)
+            if (branches[i].previous < 0) {
+                Scene3dBranchCapture capture(&build, &branches[i]);
+                if (!scene3d_project_node(&build, child->as_element(), p.poses[0]))
+                    return false;
+            }
+        size_t cursor = 0;
+        Scene3dDefinitionRef* reference;
+        while (build.by_node.next(&cursor, &reference)) {
+            auto& definition = *reference->definition;
+            if (scene3d_tag(definition.source, "texture") && !definition.texture.id && !definition.linear_texture.id) {
+                if (!scene3d_texture(&build, &definition).id)
+                    return false;
+            }
+            if (definition.id[0]) {
+                auto* slot = entering.get({definition.id, nullptr});
+                if (!slot || !scene3d_keep_asset(slot, definition, definition.owner->draws.pool))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    void commit_ids(Scene3dProjection* projection) {
+        if (replacement.initialized()) {
+            projection->ids.destroy();
+            projection->ids = replacement;
+            projection->id_limit = replacement_limit;
+            replacement = {};
+        } else {
+            size_t cursor = 0;
+            Scene3dIdRef* id;
+            while (leaving.next(&cursor, &id))
+                projection->ids.erase(*id);
+        }
+        size_t cursor = 0;
+        Scene3dIdRef* id;
+        while (entering.next(&cursor, &id))
+            projection->ids.set(*id);
+        projection->definition_count = definition_count;
+    }
+
+    void commit_shared_assets() {
+        shared_acquired = scene3d_commit_asset_batch(build) + build.index_uploads;
+        scene3d_commit_shaders(entry, build.staged_shaders);
+    }
+
+    bool commit() {
+        auto& p = entry->projection;
+        int poses = 1, meshes = 0;
+        for (int i = 0; i < count; i++) {
+            poses += branches[i].pose_count;
+            meshes += branches[i].mesh_count;
+        }
+        if (meshes > SCENE3D_NODE_LIMIT)
+            return false;
+        auto** pose_list = (Scene3dObjectPose**)pool_alloc(scratch, poses * sizeof(Scene3dObjectPose*));
+        auto** ordered = (Scene3dMesh**)pool_alloc(scratch, (p.mesh_count + 1) * sizeof(Scene3dMesh*));
+        if (!pose_list || !ordered || !scene3d_commit_indices(build))
+            return false;
+        commit_shared_assets();
+        pose_list[0] = p.poses[0];
+        for (int i = 0; i < p.mesh_count; i++)
+            ordered[p.meshes[i]->order] = p.meshes[i];
+
+        int next_pose = 1, next_mesh = 0;
+        for (int i = 0; i < count; i++) {
+            auto& branch = branches[i];
+            int pose_first = next_pose, mesh_first = next_mesh;
+            for (int n = 0; n < branch.pose_count; n++)
+                pose_list[next_pose++] = p.poses[branch.pose_first + n];
+            for (int n = 0; n < branch.mesh_count; n++) {
+                auto* mesh = ordered[branch.mesh_first + n];
+                mesh->order = next_mesh;
+                p.meshes[next_mesh++] = mesh;
+            }
+            branch.pose_first = pose_first;
+            branch.mesh_first = mesh_first;
+            if (branch.previous < 0) {
+                acquired += branch.draws.resource_count + branch.draws.resource_slot_count;
+                for (auto* material = branch.draws.materials; material; material = material->next_owned)
+                    scene3d_link_material_textures(material);
+                for (int j = mesh_first; j < next_mesh; j++) {
+                    auto* mesh = p.meshes[j];
+                    const auto* edit = build.material_edits
+                        ? build.material_edits->get({mesh->material->source.address, nullptr, nullptr}) : nullptr;
+                    if (edit && edit->candidate == mesh->material)
+                        mesh->material = edit->live;
+                    scene3d_link_draw(entry, mesh);
+                }
+            }
+        }
+        memcpy(p.poses, pose_list, poses * sizeof(Scene3dObjectPose*));
+        p.pose_count = poses;
+        p.mesh_count = meshes;
+        commit_ids(&p);
+        for (int i = 0; i < p.branch_count; i++)
+            if (!kept[i]) {
+                const auto& old = p.branches[i];
+                released += old.draws.resource_count + old.draws.resource_slot_count;
+                for (int j = 0; j < old.mesh_count; j++)
+                    scene3d_unlink_draw(entry, ordered[old.mesh_first + j]);
+                for (auto* material = old.draws.materials; material; material = material->next_owned)
+                    scene3d_unlink_material_textures(entry, material);
+                scene3d_draw_storage_destroy(entry->graphics, &p.branches[i].draws, entry);
+            }
+        pool_free(p.pool, p.branches);
+        p.source_branches.destroy();
+        p.branches = branches;
+        p.branch_count = count;
+        branches = nullptr;
+        scene3d_retire_unused_shaders(entry);
+        return true;
+    }
+
+    void record_stats() const {
+        entry->stats.patch_definition_nodes += checked_definitions;
+        entry->stats.patch_added_branches += added;
+        entry->stats.patch_removed_branches += removed;
+        entry->stats.patch_draw_resources_acquired += acquired;
+        entry->stats.patch_draw_resources_released += released;
+        entry->stats.patch_shared_resources_acquired += shared_acquired;
+    }
+};
+
+enum Scene3dPatchResult { SCENE_PATCH_FALLBACK, SCENE_PATCH_APPLIED, SCENE_PATCH_ASSET, SCENE_PATCH_REJECTED };
+
+static bool scene3d_same_source_keys(const Scene3dSourceKeys& left, const Scene3dSourceKeys& right) {
+    return left.appearance == right.appearance && left.transforms == right.transforms;
+}
+
+struct Scene3dSharedAssetEdits {
+    struct Member {
+        Scene3dSourceFingerprint* current;
+        const Scene3dSourceFingerprint* previous;
+        DomElement* source = nullptr;
+        char name[128] = {};
+        const char* staged_name = nullptr;
+        Scene3dSharedDefinition* asset = nullptr;
+        Scene3dSharedDefinition* previous_child = nullptr;
+        Scene3dSharedDefinition** child_output = nullptr;
+        Scene3dInlineTexture inline_texture = {};
+        Scene3dAssetKind kind = SCENE_ASSET_NONE;
+        bool created = false;
+
+        Scene3dSharedDefinition* previous_asset() const {
+            return previous ? previous->asset : previous_child;
+        }
+    };
+    struct Block {
+        int index, current_count, previous_count, definition_delta;
+        Scene3dSourceFingerprint* storage = nullptr;
+    };
+    Member* members = nullptr;
+    Block* blocks = nullptr;
+    int count = 0, capacity = 0, block_count = 0, block_capacity = 0;
+    int definition_delta = 0;
+    Pool* storage_pool = nullptr;
+
+    ~Scene3dSharedAssetEdits() {
+        for (int i = 0; i < block_count; i++)
+            if (blocks[i].storage)
+                pool_free(storage_pool, blocks[i].storage);
+        mem_free(members);
+        mem_free(blocks);
+    }
+
+    bool stage_blocks(Pool* pool) {
+        storage_pool = pool;
+        for (int i = 0; i < block_count; i++) {
+            auto& block = blocks[i];
+            if (block.current_count == block.previous_count)
+                continue;
+            block.storage = (Scene3dSourceFingerprint*)pool_alloc(pool, block.current_count * sizeof(*block.storage));
+            if (!block.storage)
+                return false;
+        }
+        return true;
+    }
+
+    void publish_blocks(Scene3dProjection& projection, bool branch_definition_count_published) {
+        for (int i = 0; i < block_count; i++) {
+            auto& block = blocks[i];
+            auto& branch = projection.branches[block.index];
+            if (block.storage) {
+                pool_free(projection.pool, branch.resources);
+                branch.resources = block.storage;
+                branch.resource_count = block.current_count;
+                block.storage = nullptr;
+            }
+            branch.definition_count += block.definition_delta;
+        }
+        if (!branch_definition_count_published)
+            projection.definition_count += definition_delta;
+    }
+
+    bool append(Scene3dSourceFingerprint* next, const Scene3dSourceFingerprint* old) {
+        if ((next && (next->nodes < 1 || next->nodes > 2)) ||
+            (old && (old->nodes < 1 || old->nodes > 2)) ||
+            !lam::mem_grow_array(&members, &capacity, count + 1, 4, MEM_CAT_RENDER))
+            return false;
+        members[count++] = {next, old};
+        // only admitted shapes contain exactly as many definitions as source nodes.
+        definition_delta += (next ? (int)next->nodes : 0) - (old ? (int)old->nodes : 0);
+        return true;
+    }
+
+    bool append_child(DomElement* source, Scene3dSharedDefinition* previous, Scene3dSharedDefinition** output) {
+        if (!lam::mem_grow_array(&members, &capacity, count + 1, 4, MEM_CAT_RENDER))
+            return false;
+        // the block's definition delta already includes the inline element.
+        auto& child = members[count++];
+        child = {};
+        child.source = source;
+        child.previous_child = previous;
+        child.child_output = output;
+        child.kind = SCENE_ASSET_TEXTURE;
+        return true;
+    }
+
+    bool read_block(Scene3dSourceFingerprint* incoming, int incoming_count, const Scene3dBranch& stored) {
+        const auto* previous = stored.resources;
+        if (dom_node_ref_identity_compare(incoming->source, previous->source) ||
+            incoming->key != previous->key || !scene3d_same_source_keys(incoming->keys, previous->keys))
+            return false;
+
+        Scene3dResourceIndex index;
+        if (!index.init(stored))
+            return false;
+        int last_ordered = 0;
+        for (int j = 1; j < incoming_count; j++) {
+            auto& next = incoming[j];
+            auto* match = index.members.get({next.source, 0});
+            if (match && match->index <= 0)
+                return false;
+            const auto* old = match ? previous + match->index : nullptr;
+            if (match) {
+                const auto* material = old->asset ? old->asset->material : nullptr;
+                const bool owned_texture = material && (material->inline_texture.slot || old->child_texture);
+                if (!old->asset || (old->nodes != 1 && !owned_texture)) {
+                    if (match->index <= last_ordered)
+                        return false;
+                    last_ordered = match->index;
+                }
+                match->index = -1;
+            }
+            if (old && next.key == old->key) {
+                if (!scene3d_same_source_keys(next.keys, old->keys))
+                    return false;
+                continue;
+            }
+            if (!append(&next, old))
+                return false;
+        }
+        for (int j = 1; j < stored.resource_count; j++)
+            if (index.members.get({previous[j].source, 0})->index >= 0 && !append(nullptr, &previous[j]))
+                return false;
+        return true;
+    }
+
+    bool read(const Scene3dProjection& projection, DomElement* root, Scene3dSourceScan& scan,
+              bool with_branches) {
+        if (!scan.trust_layers || scan.epoch != root->doc->mutation_epoch ||
+            scan.root.key != projection.root_key || (!with_branches && scan.count != projection.branch_count) ||
+            !scene3d_same_source_keys(scan.root.keys, projection.root_keys))
+            return false;
+        bool changed = false;
+        bool branch_edits = scan.count != projection.branch_count;
+        for (int i = 0; i < scan.count; i++) {
+            const auto& current = scan.children[i];
+            if (!with_branches && current.previous != i)
+                return false;
+            branch_edits |= current.previous != i;
+            if (current.previous < 0) {
+                if (current.resource_count)
+                    return false;
+                continue;
+            }
+            const auto& stored = projection.branches[current.previous];
+            if (current.fingerprint.generation == stored.fingerprint.generation &&
+                current.fingerprint.key == stored.fingerprint.key &&
+                scene3d_same_source_keys(current.fingerprint.keys, stored.fingerprint.keys))
+                continue;
+            if (with_branches && !current.resource_count && !stored.resource_count) {
+                branch_edits = true;
+                continue;
+            }
+            const int before = definition_delta;
+            if (!current.resource_count || !stored.resource_count || stored.hidden_definitions ||
+                !read_block(scan.resources + current.resource_start, current.resource_count, stored))
+                return false;
+            const int delta = definition_delta - before;
+            if (delta || current.resource_count != stored.resource_count) {
+                if (!lam::mem_grow_array(&blocks, &block_capacity, block_count + 1, 4, MEM_CAT_RENDER))
+                    return false;
+                blocks[block_count++] = {i, current.resource_count, stored.resource_count, delta};
+            }
+            changed |= current.fingerprint.key != stored.fingerprint.key;
+        }
+        return changed && (!with_branches || branch_edits);
+    }
+};
+
+static bool scene3d_same_geometry_layout(const Scene3dGeometry& live, const Scene3dGeometry& next) {
+    return next.vertex_count == live.vertex_count && next.lanes == live.lanes &&
+           next.vertex_stride == live.vertex_stride && next.rgba == live.rgba;
+}
+
+static bool scene3d_same_indices(const Scene3dGeometry& live, const Scene3dGeometry& next,
+                                 const Scene3dGeometrySource& source, const uint32_t* indices) {
+    return next.index_count == live.index_count &&
+           (!next.index_count || !memcmp(source.indices, indices, next.index_count * sizeof(*indices)));
+}
+
+static void scene3d_exchange_resource(NativeGlResource& live, NativeGlResource& staged) {
+    const auto previous = live;
+    live = staged;
+    staged = previous;
+}
+
+struct Scene3dGeometryBindingPatch {
+    struct Binding {
+        Scene3dMesh* mesh;
+        NativeGlResource vertices, program;
+        Binding* next;
+    };
+    Scene3dBuild& build;
+    const size_t old_program_count;
+    NativeGlResource vertex_buffer = {}, shared_unit = {};
+    Scene3dIndexBinding* retired_index = nullptr;
+    Binding* bindings = nullptr;
+    bool published = false;
+
+    explicit Scene3dGeometryBindingPatch(Scene3dBuild& build)
+        : build(build), old_program_count(build.entry->shader_program_count) {}
+
+    ~Scene3dGeometryBindingPatch() {
+        auto* entry = build.entry;
+        for (auto* binding = bindings; binding; binding = binding->next)
+            native_gl_release(entry->graphics, binding->vertices);
+        native_gl_release(entry->graphics, shared_unit);
+        native_gl_release(entry->graphics, vertex_buffer);
+        entry->stats.patch_geometry_resources_retired += scene3d_release_index(entry, retired_index);
+        if (!published)
+            while (entry->shader_program_count > old_program_count)
+                native_gl_release(entry->graphics, entry->shader_programs[--entry->shader_program_count].program);
+    }
+
+    bool prepare(const Scene3dGeometry& live, Scene3dGeometry& next, const Scene3dVertex* vertices,
+                 const uint32_t* indices, bool reuse_vertices, bool reuse_indices) {
+        auto* entry = build.entry;
+        auto* graphics = entry->graphics;
+        if (reuse_vertices) {
+            next.vertices = live.vertices;
+        } else {
+            vertex_buffer = native_gl_buffer(graphics, vertices, next.vertex_count * next.vertex_stride, false);
+            if (!vertex_buffer.id)
+                return scene3d_fail(entry, native_gl_diagnostic(graphics));
+            next.vertices = vertex_buffer;
+        }
+        if (reuse_indices) {
+            next.indices = live.indices;
+            next.index_binding = live.index_binding;
+        } else if (next.index_count && !scene3d_bind_index(build, next, indices)) {
+            return false;
+        }
+        if (live.unit_vertices.id) {
+            Scene3dMesh unit = {};
+            unit.instances = entry->projection.identity;
+            unit.instance_divisor = 1;
+            shared_unit = scene3d_mesh_vertices(graphics, next, unit);
+            if (!shared_unit.id)
+                return scene3d_fail(entry, native_gl_diagnostic(graphics));
+            next.unit_vertices = shared_unit;
+        }
+        for (auto* mesh = live.consumers; mesh; mesh = mesh->geometry_next) {
+            auto* binding = (Binding*)pool_alloc(build.lookup_pool, sizeof(Binding));
+            if (!binding)
+                return scene3d_fail(entry, "geometry binding staging allocation failed");
+            *binding = {mesh, {}, mesh->program, bindings};
+            bindings = binding;
+            if (mesh->vertex_owner != live.unit_owner) {
+                binding->vertices = scene3d_mesh_vertices(graphics, next, *mesh);
+                if (!binding->vertices.id)
+                    return scene3d_fail(entry, native_gl_diagnostic(graphics));
+            }
+            if (mesh->material->shader && live.rgba != next.rgba) {
+                binding->program = scene3d_shader_program(&build, mesh->material->shader, mesh->retained_data,
+                    mesh->retained_data_count, next.rgba, mesh->material->branch_local, true);
+                if (!binding->program.id)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    // swap owners and publish all the new bindings before the destructor releases the old ones.
+    void publish(const Scene3dGeometry& live, bool reuse_indices) {
+        if (vertex_buffer.id)
+            scene3d_exchange_resource(live.vertex_owner->value, vertex_buffer);
+        if (!reuse_indices)
+            retired_index = live.index_binding;
+        if (shared_unit.id)
+            scene3d_exchange_resource(live.unit_owner->value, shared_unit);
+
+        auto& stats = build.entry->stats;
+        stats.patch_geometry_resources_retired += !!vertex_buffer.id + !!shared_unit.id;
+        for (auto* binding = bindings; binding; binding = binding->next) {
+            auto* mesh = binding->mesh;
+            if (binding->vertices.id)
+                scene3d_exchange_resource(mesh->vertex_owner->value, binding->vertices);
+            mesh->vertices = mesh->vertex_owner->value;
+            if (mesh->program.id != binding->program.id) {
+                scene3d_use_shader(build.entry, binding->program);
+                scene3d_drop_shader(build.entry, mesh->program);
+                mesh->program = binding->program;
+            }
+            stats.patch_geometry_rebindings++;
+            stats.patch_geometry_resources_retired += !!binding->vertices.id;
+        }
+        scene3d_commit_shaders(build.entry, build.staged_shaders);
+        scene3d_retire_unused_shaders(build.entry);
+        published = true;
+    }
+};
+
+static void scene3d_link_revision(Scene3dProjection& projection, Scene3dSharedDefinition* asset) {
+    asset->next_revision = projection.revisions;
+    asset->previous_revision = &projection.revisions;
+    if (projection.revisions)
+        projection.revisions->previous_revision = &asset->next_revision;
+    projection.revisions = asset;
+}
+
+static void scene3d_publish_revision(Scene3dProjection& projection, Scene3dSharedDefinition* asset, Pool*& revision) {
+    if (asset->revision)
+        mem_pool_destroy(asset->revision);
+    else
+        scene3d_link_revision(projection, asset);
+    asset->revision = revision;
+    revision = nullptr;
+}
+
+static Scene3dPatchResult scene3d_patch_shared_geometry(Scene3dEntry* entry, DomElement* root, DomElement* element,
+                                                       Scene3dSharedDefinition* asset, uint32_t epoch) {
+    auto& projection = entry->projection;
+    if (!asset->geometry_source)
+        return SCENE_PATCH_FALLBACK;
+    for (int i = 0; i < SCENE_TOPOLOGY_COUNT; i++)
+        if (i != SCENE_TRIANGLES && asset->geometries[i])
+            return SCENE_PATCH_FALLBACK;
+
+    auto* live = asset->geometries[SCENE_TRIANGLES];
+    unsigned consumers = 0;
+    if (live) {
+        if (live->bone_index_count || live->morph_count)
+            return SCENE_PATCH_FALLBACK;
+        for (auto* mesh = live->consumers; mesh; mesh = mesh->geometry_next) {
+            if (mesh->lod || mesh->gpu_particles || mesh->cpu_particles || mesh->bone_count)
+                return SCENE_PATCH_FALLBACK;
+            consumers++;
+        }
+    }
+
+    auto* context = (MemContext*)root->doc->services.mem_ctx;
+    struct StagingPools {
+        Pool* revision;
+        Pool* upload;
+        ~StagingPools() {
+            mem_pool_destroy(upload);
+            mem_pool_destroy(revision);
+        }
+    } staged = {mem_pool_create(context, MEM_ROLE_RENDER, "scene3d.revision"),
+                live ? mem_pool_create(context, MEM_ROLE_RENDER, "scene3d.geometry_upload") : nullptr};
+    if (!staged.revision || (live && !staged.upload)) {
+        scene3d_fail(entry, "geometry edit allocation failed");
+        return SCENE_PATCH_REJECTED;
+    }
+    Scene3dDrawStorage storage = {};
+    storage.pool = staged.revision;
+    Scene3dBuild build = {};
+    build.entry = entry;
+    build.asset_storage = &storage;
+    Scene3dDefinition definition = {};
+    definition.source = element;
+    auto* source = scene3d_geometry_source(&build, &definition);
+    if (!source)
+        return SCENE_PATCH_REJECTED;
+
+    build.patching = true;
+    build.lookup_pool = staged.upload;
+    Scene3dGeometryBindingPatch binding_patch(build);
+    Scene3dGeometry next = {};
+    Scene3dVertex* vertices = nullptr;
+    bool reuse_vertices = false, reuse_indices = false, rebind = false;
+    if (live) {
+        uint32_t* indices;
+        storage.pool = staged.upload;
+        if (!scene3d_pack_geometry(&build, source, SCENE_TRIANGLES, &next, vertices, indices)) {
+            if (!entry->diagnostic[0])
+                scene3d_fail(entry, "geometry upload staging allocation failed");
+            return SCENE_PATCH_REJECTED;
+        }
+        if (next.bone_index_count || next.morph_count)
+            return SCENE_PATCH_FALLBACK;
+        const bool same_layout = scene3d_same_geometry_layout(*live, next);
+        reuse_vertices = same_layout && next.vertex_hash == live->vertex_hash;
+        reuse_indices = scene3d_same_indices(*live, next, *asset->geometry_source, indices);
+        rebind = !same_layout || !reuse_indices;
+        for (auto* mesh = live->consumers; mesh; mesh = mesh->geometry_next) {
+            const auto* material = mesh->material;
+            if (!scene3d_material_matches_geometry(entry, *material, next))
+                return SCENE_PATCH_REJECTED;
+            if (scene3d_transparent(material, live) != scene3d_transparent(material, &next) ||
+                (rebind && !mesh->vertex_owner))
+                return SCENE_PATCH_FALLBACK;
+        }
+        next.consumers = live->consumers;
+        next.vertex_owner = live->vertex_owner;
+        next.unit_owner = live->unit_owner;
+        next.unit_users = live->unit_users;
+        if (rebind) {
+            if (!live->vertex_owner)
+                return SCENE_PATCH_FALLBACK;
+            if (!binding_patch.prepare(*live, next, vertices, indices, reuse_vertices, reuse_indices))
+                return build.needs_compile ? SCENE_PATCH_FALLBACK : SCENE_PATCH_REJECTED;
+        } else {
+            next.vertices = live->vertices;
+            next.indices = live->indices;
+            next.index_binding = live->index_binding;
+            next.unit_vertices = live->unit_vertices;
+        }
+    }
+
+    if (epoch != root->doc->mutation_epoch)
+        return SCENE_PATCH_FALLBACK;
+    // this scope preserves the runtime declarations, bindings and authored poses.
+    const bool upload = live && !reuse_vertices;
+    // the scene owner issues one write to a compatible buffer after validation. Earlier draws
+    // are ordered on the same context, and the presenter only borrows the rendered target.
+    if (upload && !rebind && !native_gl_buffer_update(entry->graphics, live->vertices, vertices,
+                                          next.vertex_stride * next.vertex_count)) {
+        scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+        return SCENE_PATCH_REJECTED;
+    }
+    if (rebind) {
+        if (!scene3d_commit_indices(build))
+            return SCENE_PATCH_REJECTED;
+        binding_patch.publish(*live, reuse_indices);
+    }
+    if (live)
+        *live = next;
+
+    scene3d_publish_revision(projection, asset, staged.revision);
+    asset->geometry_source = source;
+    entry->stats.projection_patches++;
+    entry->stats.patch_geometry_edits++;
+    entry->stats.patch_geometry_consumers += consumers;
+    entry->stats.patch_geometry_uploads += upload;
+    return SCENE_PATCH_ASSET;
+}
+
+struct Scene3dMaterialPatch {
+    struct Binding {
+        Scene3dMesh* mesh;
+        NativeGlResource program;
+        Binding* next;
+    };
+    Scene3dBuild build = {};
+    Scene3dDrawStorage revision = {};
+    Scene3dInlineTexture inline_texture = {};
+    Scene3dResourceSlot* borrowed_inline = nullptr;
+    Scene3dLights lights = {};
+    Binding* bindings = nullptr;
+    unsigned consumers = 0;
+    const size_t old_program_count;
+    bool published = false;
+
+    Scene3dMaterialPatch(Scene3dEntry* entry, DomElement* root, UiContext* ui)
+        : old_program_count(entry->shader_program_count) {
+        auto* context = (MemContext*)root->doc->services.mem_ctx;
+        build.entry = entry;
+        build.root = root;
+        build.ui = ui;
+        build.patching = true;
+        build.lookup_pool = mem_pool_create(context, MEM_ROLE_RENDER, "scene3d.material_staging");
+        revision.pool = mem_pool_create(context, MEM_ROLE_RENDER, "scene3d.material_revision");
+        build.asset_storage = &revision;
+    }
+
+    ~Scene3dMaterialPatch() {
+        auto* entry = build.entry;
+        if (!published)
+            while (entry->shader_program_count > old_program_count)
+                native_gl_release(entry->graphics, entry->shader_programs[--entry->shader_program_count].program);
+        if (build.staged_assets)
+            scene3d_asset_batch_destroy(entry->graphics, build.staged_assets);
+        if (inline_texture.slot != borrowed_inline)
+            scene3d_release_inline_texture(entry, inline_texture.slot, false);
+        native_gl_release(entry->graphics, lights.texture);
+        if (lights.upload)
+            pool_free(entry->projection.pool, lights.upload);
+        mem_pool_destroy(revision.pool);
+        mem_pool_destroy(build.lookup_pool);
+    }
+
+    bool prepare(DomElement* source, const Scene3dMaterial& live, Scene3dMaterial** result) {
+        auto* entry = build.entry;
+        if (!revision.pool || !build.lookup_pool || !build.by_id.init(8))
+            return scene3d_fail(entry, "material staging allocation failed");
+        Scene3dDefinition definition = {};
+        definition.source = source;
+        definition.inline_texture = &inline_texture;
+        definition.reuse_inline_texture = &live.inline_texture;
+        borrowed_inline = live.inline_texture.slot;
+        auto* next = scene3d_build_material(&build, &definition);
+        if (!next)
+            return false;
+        if (next->shader && (!scene3d_refresh_uniforms(entry, source, next->shader->uniforms,
+                                   next->shader->uniform_count) || !scene3d_material_values(entry, source, next)))
+            return false;
+        if (next->transmission && next->depth_only)
+            return scene3d_fail(entry, "transmission requires color output");
+        if (next->transmission != live.transmission && live.consumers) {
+            build.needs_compile = true;
+            return false;
+        }
+        bool needs_lights = false;
+        for (auto* mesh = live.consumers; mesh; mesh = mesh->material_next) {
+            auto* geometry = mesh->geometry;
+            if (mesh->gpu_particles || mesh->cpu_particles || mesh->lod) {
+                build.needs_compile = true;
+                return false;
+            }
+            if (geometry->topology != SCENE_TRIANGLES &&
+                (next->lambert || next->standard || next->shader || next->depth_only))
+                return scene3d_fail(entry, "drawables require basic color without deformation");
+            if (next->shader && (geometry->morph_count || geometry->bone_index_count))
+                return scene3d_fail(entry, "shader materials cannot draw skinned or morphed geometry");
+            if (!scene3d_material_matches_geometry(entry, *next, *geometry))
+                return false;
+
+            // host and shader draws partition authored instance matrices differently.
+            const bool changes_instance_partition = (!!next->shader != !!live.shader) ||
+                (!next->shader && scene3d_transparent(&live, geometry) != scene3d_transparent(next, geometry));
+            if (changes_instance_partition) {
+                auto* node = dom_node_ref_validate(build.root->doc, mesh->pose->source);
+                auto* authored = node && node->is_element() ? node->as_element() : nullptr;
+                if (!authored || scene3d_present(authored, "instances") ||
+                    scene3d_present(authored, "instance-count") || scene3d_present(authored, "instance-data")) {
+                    build.needs_compile = true;
+                    return false;
+                }
+            }
+
+            auto* binding = (Binding*)pool_alloc(build.lookup_pool, sizeof(Binding));
+            if (!binding)
+                return scene3d_fail(entry, "material binding staging allocation failed");
+            *binding = {mesh, {}, bindings};
+            bindings = binding;
+            if (next->shader) {
+                binding->program = scene3d_shader_program(&build, next->shader, mesh->retained_data,
+                    mesh->retained_data_count, geometry->rgba, false);
+                if (!binding->program.id)
+                    return false;
+            }
+            needs_lights |= next->standard && mesh->layer == SCENE_LAYER_SCENE;
+            consumers++;
+        }
+        auto& resident_lights = entry->projection.lights;
+        if (needs_lights && !resident_lights.texture.id) {
+            lights = resident_lights;
+            lights.texture_rows = 0;
+            lights.upload = nullptr;
+            lights.upload_capacity = 0;
+            if (!scene3d_upload_lights(entry, &lights))
+                return false;
+        }
+        *result = next;
+        return true;
+    }
+
+    void publish(Scene3dSharedDefinition* asset, const Scene3dMaterial& next) {
+        auto* entry = build.entry;
+        auto& projection = entry->projection;
+        entry->stats.patch_shared_resources_acquired += scene3d_commit_asset_batch(build);
+        scene3d_commit_shaders(entry, build.staged_shaders);
+        for (size_t i = old_program_count; i < entry->shader_program_count; i++)
+            entry->shader_programs[i].retire_when_unused = true;
+        for (auto* binding = bindings; binding; binding = binding->next) {
+            auto* mesh = binding->mesh;
+            if (mesh->program.id != binding->program.id) {
+                scene3d_use_shader(entry, binding->program);
+                scene3d_drop_shader(entry, mesh->program, true);
+                mesh->program = binding->program;
+            }
+        }
+
+        auto* live = asset->material;
+        auto* draws = live->consumers;
+        auto* old_inline = live->inline_texture.slot;
+        scene3d_unlink_material_textures(entry, live);
+        *live = next;
+        live->consumers = draws;
+        scene3d_link_material_textures(live);
+        if (old_inline != inline_texture.slot) {
+            if (inline_texture.slot) {
+                projection.texture_count++;
+                entry->stats.patch_material_inline_texture_uploads++;
+            }
+            scene3d_release_inline_texture(entry, old_inline, true);
+        }
+        inline_texture = {};
+        scene3d_publish_revision(projection, asset, revision.pool);
+        if (lights.texture.id) {
+            if (projection.lights.upload)
+                pool_free(projection.pool, projection.lights.upload);
+            projection.lights = lights;
+            lights = {};
+        }
+        scene3d_retire_unused_shaders(entry);
+        entry->stats.patch_material_consumers += consumers;
+        entry->stats.patch_material_edits++;
+        entry->stats.projection_patches++;
+        published = true;
+    }
+};
+
+static Scene3dPatchResult scene3d_patch_shared_material(Scene3dEntry* entry, DomElement* root, UiContext* ui,
+                                                       DomElement* element, Scene3dSharedDefinition* asset, uint32_t epoch) {
+    if (!asset->material || scene3d_animation_targets(entry->animation, asset->source))
+        return SCENE_PATCH_FALLBACK;
+    DomNodeValidationScope owners(root->doc);
+    Scene3dMaterialPatch patch(entry, root, ui);
+    Scene3dMaterial* next = nullptr;
+    if (!patch.prepare(element, *asset->material, &next)) {
+        if (patch.build.needs_compile)
+            return SCENE_PATCH_FALLBACK;
+        if (!entry->diagnostic[0])
+            scene3d_fail(entry, "material replacement validation failed");
+        return SCENE_PATCH_REJECTED;
+    }
+    if (epoch != root->doc->mutation_epoch)
+        return SCENE_PATCH_FALLBACK;
+    patch.publish(asset, *next);
+    return SCENE_PATCH_ASSET;
+}
+
+struct Scene3dTexturePatch {
+    struct Texture {
+        Scene3dSharedDefinition* asset;
+        const char* name;
+        Scene3dDefinition replacement;
+        NativeGlResource bindings[2];
+        Scene3dTextureCoordinates uv;
+        uint64_t upload_key;
+        bool coordinates_read;
+        Texture* next;
+    };
+    struct TextureRef {
+        Scene3dTextureState* state;
+        Texture* edit;
+    };
+    struct Material {
+        Scene3dMaterial* live;
+        Scene3dMaterial next;
+        Material* previous;
+    };
+    TypedHashMap<TextureRef, HashMapPointerMemberKeyOps<TextureRef, &TextureRef::state>> by_texture = {};
+    Scene3dMaterialEdits prepared = {};
+    const Scene3dBranchPatch& transaction;
+    Scene3dBuild build = {};
+    Scene3dDrawStorage staging = {};
+    Texture* textures = nullptr;
+    Texture** texture_tail = &textures;
+    Material* materials = nullptr;
+    bool capture = false;
+
+    Scene3dTexturePatch(Scene3dEntry* entry, DomElement* root, UiContext* ui, const Scene3dBranchPatch& transaction)
+        : transaction(transaction) {
+        build.entry = entry;
+        build.root = root;
+        build.ui = ui;
+        build.patching = true;
+    }
+
+    ~Scene3dTexturePatch() {
+        prepared.destroy();
+        by_texture.destroy();
+        scene3d_draw_storage_destroy(build.entry->graphics, &staging);
+    }
+
+    bool init(unsigned count) {
+        if (!count)
+            return true;
+        auto* context = (MemContext*)build.root->doc->services.mem_ctx;
+        staging.pool = mem_pool_create(context, MEM_ROLE_RENDER, "scene3d.texture_staging");
+        return (staging.pool && by_texture.init(count) && prepared.init(count)) ||
+               scene3d_fail(build.entry, "texture staging allocation failed");
+    }
+
+    bool prepare_material(Scene3dMaterial* live) {
+        auto* entry = build.entry;
+        const Scene3dMaterialEditRef key = {live->source.address, nullptr, nullptr};
+        if (prepared.get(key))
+            return true;
+        auto* edit = (Material*)pool_alloc(staging.pool, sizeof(Material));
+        if (!edit)
+            return scene3d_fail(entry, "texture material staging allocation failed");
+        *edit = {live, *live, materials};
+        materials = edit;
+        auto& next = edit->next;
+        prepared.set({key.source, live, &next});
+        if (prepared.oom())
+            return scene3d_fail(entry, "texture material index allocation failed");
+        next.texture_hash = HASH_FNV1A_64_OFFSET_BASIS;
+        next.required_uvs = 0;
+        for (auto* input = next.textures; input; input = input->next_input) {
+            const auto* changed = input->texture ? by_texture.get({input->texture, nullptr}) : nullptr;
+            auto* texture = changed ? changed->edit : nullptr;
+            const uint64_t hash = texture ? texture->replacement.texture_hash : input->hash;
+            next.texture_hash = hash_fnv1a_64_extend(next.texture_hash, &hash, sizeof(hash));
+            if (input->uniform)
+                continue;
+            if (!texture) {
+                next.required_uvs |= input->uv_requirement;
+                continue;
+            }
+            if (!texture->coordinates_read) {
+                if (!scene3d_map_coordinates(entry, texture->replacement.source, &texture->uv))
+                    return false;
+                texture->coordinates_read = true;
+            }
+            const unsigned slot = input->slot;
+            next.maps[slot] = texture->bindings[input->srgb];
+            scene3d_set_map_coordinates(&next, slot, texture->uv);
+            if (slot == SCENE_MAP_BASE) {
+                next.source_transparent = next.authored_transparent || texture->replacement.texture_alpha;
+                next.transparent = !next.force_opaque && (next.source_transparent || next.color[3] < 1);
+                if (next.depth_only && next.transparent)
+                    return scene3d_fail(entry, "depth-only material must be opaque");
+            }
+        }
+        for (auto* mesh = live->consumers; mesh; mesh = mesh->material_next) {
+            if (!transaction.retains(mesh))
+                continue;
+            if (!scene3d_material_matches_geometry(entry, next, *mesh->geometry))
+                return false;
+            capture |= mesh->layer == SCENE_LAYER_ENVIRONMENT;
+            if (scene3d_transparent(live, mesh->geometry) == scene3d_transparent(&next, mesh->geometry))
+                continue;
+            // A change in pass classification can split or merge authored instance batches.
+            auto* node = dom_node_ref_validate(build.root->doc, mesh->pose->source);
+            if (!node || !node->is_element() || scene3d_present(node->as_element(), "instances") ||
+                mesh->gpu_particles || mesh->cpu_particles || mesh->lod)
+                build.needs_compile = true;
+        }
+        return true;
+    }
+
+    bool stage_texture(Scene3dSharedDefinition* asset, DomElement* source, const char* name) {
+        auto* state = asset->texture_state;
+        auto* texture = (Texture*)pool_alloc(staging.pool, sizeof(Texture));
+        if (!texture)
+            return scene3d_fail(build.entry, "texture replacement allocation failed");
+        *texture = {};
+        texture->asset = asset;
+        texture->name = name;
+        *texture_tail = texture;
+        texture_tail = &texture->next;
+        by_texture.set({state, texture});
+        if (by_texture.oom())
+            return scene3d_fail(build.entry, "texture replacement index allocation failed");
+        auto& replacement = texture->replacement;
+        replacement.source = source;
+        replacement.texture_state = state;
+        replacement.texture_staging = &staging;
+        const auto& live = *asset;
+        unsigned spaces = 0;
+        for (auto* use = state->users; use; use = use->next_user) {
+            if (!transaction.retains(use->material))
+                continue;
+            if (!use->material) {
+                spaces |= 1u << use->srgb;
+                continue;
+            }
+            for (auto* input = use->material->textures; input; input = input->next_input)
+                if (input->texture == state)
+                    spaces |= 1u << input->srgb;
+        }
+        texture->upload_key = scene3d_texture_upload_key(replacement.source);
+        replacement.reuse_texture_variants = texture->upload_key == state->upload_key;
+        if (replacement.reuse_texture_variants) {
+            replacement.texture_hash = live.texture_hash;
+            replacement.texture_alpha = live.texture_alpha;
+        }
+        for (unsigned i = 0; i < 2; i++) {
+            if (!(spaces & (1u << i)))
+                continue;
+            texture->bindings[i] = scene3d_texture(&build, &replacement, i != 0);
+            if (!texture->bindings[i].id)
+                return false;
+        }
+        return true;
+    }
+
+    bool prepare_materials() {
+        for (auto* texture = textures; texture; texture = texture->next)
+            for (auto* use = texture->asset->texture_state->users; use; use = use->next_user)
+                if (use->material && transaction.retains(use->material) && !prepare_material(use->material))
+                    return false;
+        return true;
+    }
+
+    bool stage_bindings(Scene3dBuild& prospective) {
+        if (!textures)
+            return true;
+        prospective.material_edits = &prepared;
+        for (auto* texture = textures; texture; texture = texture->next) {
+            auto& definition = texture->replacement;
+            prospective.by_id.set({texture->name, definition.source, &definition});
+        }
+        return !prospective.by_id.oom() || scene3d_fail(build.entry, "texture binding index allocation failed");
+    }
+
+    bool validate_unused() {
+        // Entering materials choose the first color space before empty declarations use the default.
+        for (auto* texture = textures; texture; texture = texture->next) {
+            auto& definition = texture->replacement;
+            if (definition.texture.id || definition.linear_texture.id)
+                continue;
+            if (definition.reuse_texture_variants) {
+                bool srgb = true;
+                if (!scene3d_texture_space(build.entry, definition.source, &srgb))
+                    return false;
+                continue;
+            }
+            if (!scene3d_texture(&build, &definition).id)
+                return false;
+            // A validated declaration keeps its source metadata until a binding requests an upload.
+            for (auto* slot : definition.staged_variants)
+                if (slot) {
+                    native_gl_release(build.entry->graphics, slot->value);
+                    slot->value = {};
+                }
+            definition.texture = definition.linear_texture = {};
+        }
+        return true;
+    }
+
+    void publish_bindings(const Texture& texture) {
+        auto* entry = build.entry;
+        auto* state = texture.asset->texture_state;
+        for (auto* use = state->users; use; use = use->next_user) {
+            if (use->material) {
+                const auto* edit = prepared.get({use->material->source.address, nullptr, nullptr});
+                if (!edit || edit->live != use->material)
+                    continue; // entering materials already hold their staged inputs
+            }
+            auto* input = use->material ? use->material->textures : use;
+            for (; input; input = input->next_input) {
+                if (input->texture != state)
+                    continue;
+                input->hash = texture.replacement.texture_hash;
+                const auto bound = texture.bindings[input->srgb];
+                const bool effective_srgb = bound.id == texture.replacement.texture.id;
+                if (effective_srgb != input->variant_srgb) {
+                    state->variant_leases[effective_srgb]++;
+                    scene3d_drop_texture_lease(entry, input);
+                    input->variant_srgb = effective_srgb;
+                }
+                if (input->uniform)
+                    input->uniform->texture = bound;
+                else
+                    input->uv_requirement = texture.uv.requirement;
+                entry->stats.patch_texture_bindings++;
+            }
+        }
+    }
+
+    void publish_asset(Texture& texture) {
+        auto* entry = build.entry;
+        auto& projection = entry->projection;
+        auto* state = texture.asset->texture_state;
+        auto& replacement = texture.replacement;
+        const NativeGlResource variants[] = {replacement.linear_texture, replacement.texture};
+        for (unsigned i = 0; i < 2; i++) {
+            auto& live = state->variants[i];
+            if (live.id == variants[i].id)
+                continue;
+            if (scene3d_release_texture_variant(entry, state, i))
+                entry->stats.patch_texture_resources_retired++;
+            live = variants[i];
+            if (auto* next = replacement.staged_variants[i]) {
+                next->value = {};
+                projection.texture_count++;
+            }
+        }
+        state->upload_key = texture.upload_key;
+        scene3d_copy_asset(texture.asset, replacement);
+        texture.asset->source = dom_node_ref(replacement.source);
+        entry->stats.patch_texture_edits++;
+    }
+
+    void publish() {
+        auto* entry = build.entry;
+        for (auto* edit = materials; edit; edit = edit->previous) {
+            auto* consumers = edit->live->consumers;
+            *edit->live = edit->next;
+            edit->live->consumers = consumers;
+            entry->stats.patch_texture_materials++;
+        }
+        for (auto* texture = textures; texture; texture = texture->next)
+            publish_bindings(*texture);
+        // The batch's bindings all switch before any of the displaced variants retire.
+        for (auto* texture = textures; texture; texture = texture->next)
+            publish_asset(*texture);
+        if (capture && !entry->projection.environment_imaged)
+            entry->environment_key = 0;
+    }
+};
+
+struct Scene3dAssetNamespace {
+    Scene3dEntry* entry;
+    Scene3dSharedAssetEdits& edits;
+    Scene3dBranchPatch& transaction;
+    Scene3dBranchPatch* branches;
+    Scene3dIdMap entering = {}, leaving = {}, replacement = {};
+    size_t id_limit = 0;
+    bool committed = false;
+    bool retired_material_shader = false;
+
+    Scene3dAssetNamespace(Scene3dEntry* entry, Scene3dSharedAssetEdits& edits,
+                          Scene3dBranchPatch& transaction, bool with_branches)
+        : entry(entry), edits(edits), transaction(transaction), branches(with_branches ? &transaction : nullptr) {}
+
+    ~Scene3dAssetNamespace() {
+        entering.destroy();
+        leaving.destroy();
+        replacement.destroy();
+        if (committed)
+            return;
+        auto* pool = entry->projection.pool;
+        for (int i = 0; i < edits.count; i++) {
+            auto& member = edits.members[i];
+            if (member.staged_name)
+                pool_free(pool, (void*)member.staged_name);
+            scene3d_release_inline_texture(entry, member.inline_texture.slot, false);
+            if (member.created) {
+                if (member.asset->texture_state)
+                    pool_free(pool, member.asset->texture_state);
+                if (member.asset->material)
+                    pool_free(pool, member.asset->material);
+                mem_pool_destroy(member.asset->revision);
+                pool_free(pool, member.asset);
+            }
+        }
+    }
+
+    Scene3dPatchResult read_names() {
+        for (int i = 0; i < edits.count; i++) {
+            auto& member = edits.members[i];
+            if (!member.source)
+                continue;
+            if (!scene3d_read_definition_id(entry, member.source, member.name))
+                return SCENE_PATCH_REJECTED;
+            if (!member.name[0])
+                return SCENE_PATCH_FALLBACK;
+        }
+        return SCENE_PATCH_ASSET;
+    }
+
+    bool collect() {
+        if (!entering.init(edits.count) || !leaving.init(edits.count))
+            return scene3d_fail(entry, "resource namespace allocation failed");
+        for (int i = 0; i < edits.count; i++)
+            if (auto* asset = edits.members[i].previous_asset()) {
+                leaving.set({asset->name, asset});
+                if (leaving.oom())
+                    return scene3d_fail(entry, "resource namespace allocation failed");
+            }
+
+        auto& projection = entry->projection;
+        for (int i = 0; i < edits.count; i++) {
+            auto& member = edits.members[i];
+            if (!member.source)
+                continue;
+            const Scene3dIdRef key = {member.name, nullptr};
+            const auto* existing = branches && branches->leaving.get(key) ? nullptr : projection.ids.get(key);
+            if (entering.get(key) || (existing && !leaving.get(key)))
+                return scene3d_fail(entry, "duplicate scene ID");
+            entering.set(key);
+            if (entering.oom())
+                return scene3d_fail(entry, "resource namespace allocation failed");
+            if (existing && member.kind == SCENE_ASSET_TEXTURE && existing->asset->kind == SCENE_ASSET_TEXTURE) {
+                member.asset = existing->asset;
+                leaving.erase(key);
+            }
+        }
+        return true;
+    }
+
+    bool has_surviving_users(const Scene3dSharedDefinition* asset) const {
+        if (asset->kind == SCENE_ASSET_TEXTURE) {
+            for (auto* user = asset->texture_state->users; user; user = user->next_user)
+                if (transaction.retains(user->material))
+                    return true;
+        } else if (asset->kind == SCENE_ASSET_MATERIAL) {
+            for (auto* mesh = asset->material->consumers; mesh; mesh = mesh->material_next)
+                if (transaction.retains(mesh))
+                    return true;
+        } else {
+            for (auto* geometry : asset->geometries)
+                for (auto* mesh = geometry ? geometry->consumers : nullptr; mesh; mesh = mesh->geometry_next)
+                    if (transaction.retains(mesh))
+                        return true;
+        }
+        return false;
+    }
+
+    Scene3dPatchResult validate_removals() {
+        size_t cursor = 0;
+        Scene3dIdRef* id;
+        while (leaving.next(&cursor, &id)) {
+            if (!id->asset || !has_surviving_users(id->asset))
+                continue;
+            const auto kind = id->asset->kind;
+            const auto* successor = entering.get(*id);
+            if ((successor && successor->asset->kind == kind) ||
+                (!successor && branches && branches->entering.get(*id)))
+                return SCENE_PATCH_FALLBACK; // a surviving draw would need to rebind to the successor
+            scene3d_fail(entry, kind == SCENE_ASSET_TEXTURE ? "missing texture reference"
+                             : kind == SCENE_ASSET_MATERIAL ? "missing material reference"
+                             : "missing geometry reference");
+            return SCENE_PATCH_REJECTED;
+        }
+        return SCENE_PATCH_ASSET;
+    }
+
+    bool prepare() {
+        auto& projection = entry->projection;
+        auto* pool = projection.pool;
+        // A node renamed into a new name can keep its owner if its old name has no successor.
+        for (int i = 0; i < edits.count; i++) {
+            auto& member = edits.members[i];
+            if (member.kind != SCENE_ASSET_TEXTURE || !member.source || member.asset)
+                continue;
+            if (auto* previous = member.previous_asset()) {
+                auto* retiring = leaving.get({previous->name, nullptr});
+                if (retiring && !has_surviving_users(previous)) {
+                    member.asset = previous;
+                    retiring->asset = nullptr; // the name leaves while the owner stays
+                }
+            }
+        }
+        hashmap_clear(entering.raw(), false);
+        for (int i = 0; i < edits.count; i++) {
+            auto& member = edits.members[i];
+            if (!member.source)
+                continue;
+            if (member.asset && !strcmp(member.asset->name, member.name))
+                continue;
+            member.staged_name = pool_strdup(pool, member.name);
+            if (!member.staged_name)
+                return scene3d_fail(entry, "resource ID allocation failed");
+            if (!member.asset) {
+                member.asset = (Scene3dSharedDefinition*)pool_calloc(pool, sizeof(Scene3dSharedDefinition));
+                if (!member.asset)
+                    return scene3d_fail(entry, "resource definition allocation failed");
+                member.created = true;
+                member.asset->kind = member.kind;
+                if (member.kind == SCENE_ASSET_TEXTURE) {
+                    member.asset->texture_state = (Scene3dTextureState*)pool_calloc(pool, sizeof(Scene3dTextureState));
+                    if (!member.asset->texture_state)
+                        return scene3d_fail(entry, "texture ownership allocation failed");
+                }
+            }
+            entering.set({member.staged_name, member.asset});
+            if (entering.oom())
+                return scene3d_fail(entry, "resource namespace allocation failed");
+        }
+
+        if (!branches && (int64_t)projection.definition_count + edits.definition_delta > SCENE3D_NODE_LIMIT)
+            return scene3d_fail(entry, "scene hierarchy quota exceeded");
+        if (!edits.stage_blocks(pool))
+            return scene3d_fail(entry, "resource fingerprint staging allocation failed");
+
+        if (branches)
+            return true; // the branch transaction prepares the combined namespace
+        const size_t final_ids = projection.ids.count() - leaving.count() + entering.count();
+        if (final_ids <= projection.id_limit)
+            return true;
+        if (!scene3d_id_map_init(&replacement, final_ids, &id_limit))
+            return scene3d_fail(entry, "resource namespace allocation failed");
+        size_t cursor = 0;
+        Scene3dIdRef* old;
+        while (projection.ids.next(&cursor, &old))
+            if (!leaving.get(*old))
+                replacement.set(*old);
+        cursor = 0;
+        while (entering.next(&cursor, &old))
+            replacement.set(*old);
+        return !replacement.oom() || scene3d_fail(entry, "resource namespace allocation failed");
+    }
+
+    Scene3dPatchResult stage(DomElement* root) {
+        const auto ids = read_names();
+        if (ids != SCENE_PATCH_ASSET)
+            return ids;
+        if (!collect())
+            return SCENE_PATCH_REJECTED;
+        if (!transaction.index_retiring_resource_materials(leaving)) {
+            scene3d_fail(entry, "resource dependency staging allocation failed");
+            return SCENE_PATCH_REJECTED;
+        }
+        if (!prepare())
+            return SCENE_PATCH_REJECTED;
+        if (branches && !branches->stage_definitions(root, &entering, &leaving, edits.definition_delta))
+            return entry->diagnostic[0] ? SCENE_PATCH_REJECTED : SCENE_PATCH_FALLBACK;
+        return validate_removals();
+    }
+
+    void retire(Scene3dSharedDefinition* asset) {
+        auto& projection = entry->projection;
+        if (auto* state = asset->texture_state) {
+            scene3d_unqueue_texture_retirement(state);
+            *state->previous = state->next;
+            if (state->next)
+                state->next->previous = state->previous;
+            for (unsigned variant = 0; variant < 2; variant++)
+                if (scene3d_release_texture_variant(entry, state, variant))
+                    entry->stats.patch_texture_resources_retired++;
+            pool_free(projection.pool, state);
+            entry->stats.patch_texture_removed++;
+        } else if (auto* material = asset->material) {
+            scene3d_unlink_material_textures(entry, material);
+            scene3d_release_inline_texture(entry, material->inline_texture.slot, true);
+            if (auto* shader = material->shader) {
+                for (unsigned i = 0; i < shader->validated_program_count; i++)
+                    if (auto* program = scene3d_find_shader(entry, shader->validated_programs[i]))
+                        program->retire_when_unused = true;
+                retired_material_shader = true;
+            }
+            pool_free(projection.pool, material);
+            entry->stats.patch_material_removed++;
+        } else {
+            for (auto* geometry : asset->geometries) {
+                if (!geometry)
+                    continue;
+                auto* slot = geometry->vertex_owner;
+                auto* vertex_batch = slot->batch;
+                Scene3dAssetBatch* unit_batch = nullptr;
+                if (auto* unit = geometry->unit_owner) {
+                    unit_batch = unit->batch;
+                    scene3d_unlink_asset_slot(projection.pool, unit);
+                }
+                native_gl_release(entry->graphics, slot->value);
+                entry->stats.patch_geometry_resources_retired +=
+                    !!slot->value.id + scene3d_release_index(entry, geometry->index_binding);
+                scene3d_unlink_asset_slot(projection.pool, slot);
+                pool_free(vertex_batch ? vertex_batch->storage.pool : projection.pool, geometry);
+                projection.geometry_count--;
+                if (vertex_batch)
+                    vertex_batch->storage.geometry_count--;
+                scene3d_retire_empty_asset_batch(entry->graphics, vertex_batch);
+                if (unit_batch != vertex_batch)
+                    scene3d_retire_empty_asset_batch(entry->graphics, unit_batch);
+            }
+            entry->stats.patch_geometry_removed++;
+        }
+        if (asset->revision) {
+            *asset->previous_revision = asset->next_revision;
+            if (asset->next_revision)
+                asset->next_revision->previous_revision = asset->previous_revision;
+            mem_pool_destroy(asset->revision);
+        }
+        pool_free(projection.pool, (void*)asset->name);
+        pool_free(projection.pool, asset);
+    }
+
+    void publish(Scene3dSourceScan& scan) {
+        auto& projection = entry->projection;
+        size_t cursor = 0;
+        Scene3dIdRef* id;
+        if (!branches && replacement.initialized()) {
+            projection.ids.destroy();
+            projection.ids = replacement;
+            projection.id_limit = id_limit;
+            replacement = {};
+        } else if (!branches) {
+            while (leaving.next(&cursor, &id))
+                projection.ids.erase(*id);
+            cursor = 0;
+            while (entering.next(&cursor, &id))
+                projection.ids.set(*id);
+        }
+        for (int i = 0; i < edits.count; i++) {
+            auto& member = edits.members[i];
+            if (!member.source)
+                continue;
+            auto* asset = member.asset;
+            if (member.current)
+                member.current->asset = asset;
+            if (member.child_output)
+                *member.child_output = asset;
+            if (!member.staged_name)
+                continue;
+            if (asset->kind == SCENE_ASSET_GEOMETRY) {
+                scene3d_link_revision(projection, asset);
+                entry->stats.patch_geometry_added++;
+            } else if (asset->kind == SCENE_ASSET_MATERIAL) {
+                scene3d_link_revision(projection, asset);
+                scene3d_link_material_textures(asset->material);
+                if (member.inline_texture.slot) {
+                    projection.texture_count++;
+                    entry->stats.patch_material_inline_texture_uploads++;
+                }
+                entry->stats.patch_material_added++;
+            } else if (member.created) {
+                scene3d_link_named_texture(projection, asset->texture_state);
+                entry->stats.patch_texture_added++;
+            } else {
+                pool_free(projection.pool, (void*)asset->name);
+                entry->stats.patch_texture_renamed++;
+            }
+            asset->name = member.staged_name;
+        }
+        edits.publish_blocks(projection, branches != nullptr);
+        scan.publish(&projection);
+
+        // departing draws may have queued an array owned by a leaving declaration.
+        scene3d_drain_unit_bindings(entry);
+        cursor = 0;
+        // departing materials unlink their inputs before texture states are destroyed.
+        while (leaving.next(&cursor, &id)) {
+            if (!id->asset || id->asset->kind == SCENE_ASSET_TEXTURE)
+                continue;
+            retire(id->asset);
+            id->asset = nullptr;
+        }
+        cursor = 0;
+        while (leaving.next(&cursor, &id))
+            if (id->asset && id->asset->kind == SCENE_ASSET_TEXTURE)
+                retire(id->asset);
+        if (retired_material_shader)
+            scene3d_retire_unused_shaders(entry);
+        committed = true;
+    }
+};
+
+static Scene3dPatchResult scene3d_patch_resource_namespace(Scene3dEntry* entry, DomElement* root, UiContext* ui,
+                                                           Scene3dSharedAssetEdits& edits, Scene3dSourceScan& scan,
+                                                           Scene3dBranchPatch& transaction, bool with_branches,
+                                                           unsigned texture_updates) {
+    if (!edits.count && !with_branches) {
+        scan.publish(&entry->projection);
+        entry->stats.projection_patches++;
+        return SCENE_PATCH_ASSET;
+    }
+    auto* context = (MemContext*)root->doc->services.mem_ctx;
+    Scene3dAssetNamespace names(entry, edits, transaction, with_branches);
+    const auto namespace_result = names.stage(root);
+    if (namespace_result != SCENE_PATCH_ASSET)
+        return namespace_result;
+    if (!transaction.prepare_draw_build(root, ui)) {
+        scene3d_fail(entry, "resource binding staging allocation failed");
+        return SCENE_PATCH_REJECTED;
+    }
+
+    auto& build = transaction.build;
+    if (!with_branches) {
+        build.entering = &names.entering;
+        build.leaving = &names.leaving;
+    }
+    Scene3dTexturePatch textures(entry, root, ui, transaction);
+    if (!textures.init(texture_updates))
+        return SCENE_PATCH_REJECTED;
+    for (int i = 0; i < edits.count; i++) {
+        auto& member = edits.members[i];
+        if (member.source && member.kind == SCENE_ASSET_TEXTURE &&
+            !textures.stage_texture(member.asset, member.source, member.name)) {
+            if (!entry->diagnostic[0])
+                scene3d_fail(entry, "texture replacement validation failed");
+            return SCENE_PATCH_REJECTED;
+        }
+    }
+    if (!textures.prepare_materials() || !textures.stage_bindings(build))
+        return SCENE_PATCH_REJECTED;
+    if (textures.build.needs_compile)
+        return SCENE_PATCH_FALLBACK;
+
+    Scene3dDrawStorage storage = {};
+    for (int i = 0; i < edits.count; i++) {
+        auto& member = edits.members[i];
+        if (!member.source || member.kind == SCENE_ASSET_TEXTURE)
+            continue;
+        auto* asset = member.asset;
+        asset->source = dom_node_ref(member.source);
+        asset->revision = mem_pool_create(context, MEM_ROLE_RENDER, "scene3d.resource_revision");
+        if (!asset->revision) {
+            scene3d_fail(entry, "resource revision allocation failed");
+            return SCENE_PATCH_REJECTED;
+        }
+        auto* definition = (Scene3dDefinition*)pool_calloc(build.lookup_pool, sizeof(Scene3dDefinition));
+        if (!definition) {
+            scene3d_fail(entry, "resource binding staging allocation failed");
+            return SCENE_PATCH_REJECTED;
+        }
+        definition->source = member.source;
+        storage.pool = asset->revision;
+        build.asset_storage = &storage;
+        if (asset->kind == SCENE_ASSET_GEOMETRY) {
+            asset->geometry_source = scene3d_geometry_source(&build, definition);
+            if (!asset->geometry_source)
+                return SCENE_PATCH_REJECTED;
+        } else {
+            definition->inline_texture = &member.inline_texture;
+            auto* parsed = scene3d_build_material(&build, definition);
+            if (!parsed) {
+                if (build.needs_compile)
+                    return SCENE_PATCH_FALLBACK;
+                if (!entry->diagnostic[0])
+                    scene3d_fail(entry, "material admission failed");
+                return SCENE_PATCH_REJECTED;
+            }
+            // the binding record survives later revisions of its material values.
+            asset->material = (Scene3dMaterial*)pool_alloc(entry->projection.pool, sizeof(Scene3dMaterial));
+            if (!asset->material) {
+                scene3d_fail(entry, "material binding allocation failed");
+                return SCENE_PATCH_REJECTED;
+            }
+            *asset->material = *parsed;
+            pool_free(storage.pool, parsed);
+            definition->material = asset->material;
+        }
+        build.asset_storage = nullptr;
+        if (!transaction.added)
+            continue;
+        definition->resident = asset;
+        definition->next_borrow = build.borrowed;
+        build.borrowed = definition;
+        build.by_id.set({member.staged_name, member.source, definition});
+        if (build.by_id.oom()) {
+            scene3d_fail(entry, "resource binding index allocation failed");
+            return SCENE_PATCH_REJECTED;
+        }
+    }
+
+    if (with_branches) {
+        if (!scene3d_prepare_services(entry, root, !ui->export_native_graphics))
+            return SCENE_PATCH_REJECTED;
+        if (!transaction.stage_draws(root, ui))
+            return entry->diagnostic[0] && !build.needs_compile ? SCENE_PATCH_REJECTED : SCENE_PATCH_FALLBACK;
+    }
+    if (!textures.validate_unused()) {
+        if (!entry->diagnostic[0])
+            scene3d_fail(entry, "texture replacement validation failed");
+        return SCENE_PATCH_REJECTED;
+    }
+    if (scan.epoch != root->doc->mutation_epoch)
+        return SCENE_PATCH_FALLBACK;
+    if (with_branches) {
+        if (!transaction.commit())
+            return entry->diagnostic[0] ? SCENE_PATCH_REJECTED : SCENE_PATCH_FALLBACK;
+        transaction.record_stats();
+    } else {
+        transaction.commit_shared_assets();
+        entry->stats.patch_shared_resources_acquired += transaction.shared_acquired;
+    }
+    textures.publish();
+    names.publish(scan);
+    entry->stats.projection_patches++;
+    return with_branches ? SCENE_PATCH_APPLIED : SCENE_PATCH_ASSET;
+}
+
+static void scene3d_match_isolated_replacement(DomDocument* document, Scene3dSharedAssetEdits& edits) {
+    auto* first = &edits.members[0];
+    auto* second = &edits.members[1];
+    auto* incoming = first->current ? first : second;
+    auto* outgoing = first->current ? second : first;
+    if (!incoming->current || incoming->previous || outgoing->current || !outgoing->previous)
+        return;
+    const auto* asset = outgoing->previous_asset();
+    if (!asset || (asset->kind != SCENE_ASSET_GEOMETRY && asset->kind != SCENE_ASSET_MATERIAL))
+        return;
+    auto* node = dom_node_ref_validate(document, incoming->current->source);
+    auto* element = node ? node->as_element() : nullptr;
+    const char* id = element ? scene3d_text(element, "id") : nullptr;
+    if (!id || strcmp(id, asset->name) || scene3d_asset_kind(element->local_name()) != asset->kind)
+        return;
+    // pair the old and new definitions by name after membership validation.
+    incoming->previous = outgoing->previous;
+    edits.members[0] = *incoming;
+    edits.count = 1;
+}
+
+static Scene3dPatchResult scene3d_patch_shared_asset(Scene3dEntry* entry, DomElement* root, UiContext* ui,
+                                                    Scene3dSourceScan& scan, bool with_branches = false) {
+    auto& projection = entry->projection;
+    if (with_branches && projection.pose_binding != SCENE_POSE_NONE)
+        return SCENE_PATCH_FALLBACK;
+    Scene3dSharedAssetEdits edits;
+    if (!edits.read(projection, root, scan, with_branches))
+        return SCENE_PATCH_FALLBACK;
+    entry->diagnostic[0] = 0;
+    DomNodeValidationScope owners(root->doc);
+    if (!with_branches && edits.count == 2)
+        scene3d_match_isolated_replacement(root->doc, edits);
+    unsigned texture_updates = 0;
+    bool draw_asset_edits = false;
+    const int direct_count = edits.count;
+    for (int i = 0; i < direct_count; i++) {
+        auto& member = edits.members[i];
+        const auto* old = member.previous_asset();
+        auto* old_child = member.previous ? member.previous->child_texture : nullptr;
+        if (member.previous && (!old || old->branch_local ||
+            scene3d_animation_targets(entry->animation, member.previous->source) ||
+            (member.previous->nodes == 2 && (!old->material || (!old_child && !old->material->inline_texture.slot)))))
+            return SCENE_PATCH_FALLBACK;
+        auto member_kind = old ? old->kind : SCENE_ASSET_NONE;
+        DomElement* named_child = nullptr;
+        char child_name[128] = {};
+        if (member.current) {
+            auto* node = dom_node_ref_validate(root->doc, member.current->source);
+            if (!node || !node->is_element() ||
+                scene3d_animation_targets(entry->animation, member.current->source))
+                return SCENE_PATCH_FALLBACK;
+            member.source = node->as_element();
+            const auto next_kind = scene3d_asset_kind(member.source->local_name());
+            if (old && member_kind != next_kind)
+                return SCENE_PATCH_FALLBACK;
+            if (member.source->first_child) {
+                auto* child = scene3d_leaf_material_texture(node);
+                if (!child || member.current->nodes != 2 ||
+                    scene3d_animation_targets(entry->animation, dom_node_ref(child)))
+                    return SCENE_PATCH_FALLBACK;
+                if (!scene3d_read_definition_id(entry, child, child_name))
+                    return SCENE_PATCH_REJECTED;
+                if (child_name[0])
+                    named_child = child;
+            }
+            member_kind = next_kind;
+        }
+        if (member_kind == SCENE_ASSET_NONE)
+            return SCENE_PATCH_FALLBACK;
+        member.kind = member_kind;
+        bool push_child = old_child || named_child;
+        auto** child_output = member.current ? &member.current->child_texture : nullptr;
+        if (old_child && named_child && member.current->child_key == member.previous->child_key &&
+            !dom_node_ref_identity_compare(old_child->source, dom_node_ref(named_child)) &&
+            !strcmp(old_child->name, child_name)) {
+            *child_output = old_child;
+            push_child = false;
+        }
+        if (push_child) {
+            if (old_child && scene3d_animation_targets(entry->animation, old_child->source))
+                return SCENE_PATCH_FALLBACK;
+            if (child_output)
+                *child_output = nullptr;
+        }
+        const bool texture_only = push_child && old_child && named_child &&
+            member.current->local_key == member.previous->local_key && !strcmp(old_child->name, child_name);
+        if (texture_only) {
+            // the parent and its draw bindings remain live while the texture is revalidated.
+            member = {};
+        } else {
+            texture_updates += member.source && member_kind == SCENE_ASSET_TEXTURE;
+            draw_asset_edits |= member_kind != SCENE_ASSET_TEXTURE;
+        }
+        if (push_child) {
+            if (!edits.append_child(named_child, old_child, child_output)) {
+                scene3d_fail(entry, "resource dependency staging allocation failed");
+                return SCENE_PATCH_REJECTED;
+            }
+            texture_updates += named_child != nullptr;
+        }
+    }
+    if (draw_asset_edits) {
+        if (projection.pose_binding != SCENE_POSE_NONE)
+            return SCENE_PATCH_FALLBACK;
+        if (!with_branches && edits.count == 1) {
+            auto& member = edits.members[0];
+            if (member.source && member.previous) {
+                char id[128] = {};
+                if (!scene3d_read_definition_id(entry, member.source, id))
+                    return SCENE_PATCH_REJECTED;
+                auto* asset = member.previous->asset;
+                if (!strcmp(id, asset->name)) {
+                    if ((int64_t)projection.definition_count + edits.definition_delta > SCENE3D_NODE_LIMIT) {
+                        scene3d_fail(entry, "scene hierarchy quota exceeded");
+                        return SCENE_PATCH_REJECTED;
+                    }
+                    if (!edits.stage_blocks(projection.pool)) {
+                        scene3d_fail(entry, "resource fingerprint staging allocation failed");
+                        return SCENE_PATCH_REJECTED;
+                    }
+                    const auto result = member.kind == SCENE_ASSET_GEOMETRY
+                        ? scene3d_patch_shared_geometry(entry, root, member.source, asset, scan.epoch)
+                        : scene3d_patch_shared_material(entry, root, ui, member.source, asset, scan.epoch);
+                    if (result == SCENE_PATCH_ASSET) {
+                        // later branches must borrow the committed source, including after a node replacement.
+                        asset->source = member.current->source;
+                        member.current->asset = asset;
+                        edits.publish_blocks(projection, false);
+                        scan.publish(&projection);
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+    Scene3dBranchPatch branches(entry);
+    auto* combined = with_branches ? &branches : nullptr;
+    if (combined && (!branches.plan(root, scan, true) || !branches.index_retiring_branches()))
+        return SCENE_PATCH_FALLBACK;
+    return scene3d_patch_resource_namespace(entry, root, ui, edits, scan, branches, with_branches, texture_updates);
+}
+
+static Scene3dPatchResult scene3d_patch_branches(Scene3dEntry* entry, DomElement* root, UiContext* ui,
+                                                const Scene3dSourceScan& scan) {
+    if (entry->projection.pose_binding != SCENE_POSE_NONE)
+        return SCENE_PATCH_FALLBACK;
+    Scene3dBranchPatch patch(entry);
+    if (!patch.plan(root, scan))
+        return SCENE_PATCH_FALLBACK;
+    entry->diagnostic[0] = 0;
+    if (!patch.stage_definitions(root))
+        return entry->diagnostic[0] ? SCENE_PATCH_REJECTED : SCENE_PATCH_FALLBACK;
+    // retained service bindings must accept the proposed source before old draws retire.
+    if (!scene3d_prepare_services(entry, root, !ui->export_native_graphics))
+        return SCENE_PATCH_REJECTED;
+    if (!patch.stage_draws(root, ui) || scan.epoch != root->doc->mutation_epoch || !patch.commit())
+        return entry->diagnostic[0] && !patch.build.needs_compile ? SCENE_PATCH_REJECTED : SCENE_PATCH_FALLBACK;
+    entry->stats.projection_patches++;
+    patch.record_stats();
+    return SCENE_PATCH_APPLIED;
+}
+
 static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui,
-                            float aspect, float pixel_width, float pixel_height) {
+                            float aspect, float pixel_width, float pixel_height, Scene3dSourceScan* scan) {
+    if (scan && !scan->retain_cached_resources(entry->projection))
+        return scene3d_fail(entry, "resource fingerprint staging allocation failed");
     scene3d_projection_destroy(entry);
     entry->diagnostic[0] = 0;
     // failed attempts must not mark unused programs as members of the next committed projection.
@@ -5655,9 +9480,8 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
     build.ui = ui;
     build.root = root;
     build.camera = scene3d_text(root, "camera");
-    build.definitions = (Scene3dDefinition *)mem_calloc(SCENE3D_NODE_LIMIT, sizeof(Scene3dDefinition), MEM_CAT_RENDER);
-    if (!build.definitions || !build.by_id.init(64) || !build.by_node.init(64) || !build.index_buffers.init(64))
-        return scene3d_fail(entry, "definition allocation failed");
+    if (!p->indices.init(64))
+        return scene3d_fail(entry, "index buffer cache allocation failed");
     const char* tone = scene3d_text(root, "tone-mapping");
     if (!scene3d_flag(root, "frustum-culling", true, &p->frustum_culling))
         return scene3d_fail(entry, "invalid frustum-culling flag");
@@ -5672,17 +9496,23 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
         return scene3d_fail(entry, "unknown tone mapping");
     build.environment = scene3d_text(root, "environment");
     bool valid = scene3d_read_appearance(entry, root) &&
-                 scene3d_collect_definitions(&build, root, 0) && scene3d_build_simulations(&build) &&
-                 scene3d_build_effects(&build);
+                 scene3d_index_definitions(&build) && scene3d_index_branches(&build, scan) &&
+                 scene3d_build_simulations(&build) && scene3d_build_effects(&build);
     if (valid && build.model_thumbnail) scene3d_plan_thumbnail(&build, aspect, pixel_width, pixel_height);
     if (valid) valid = scene3d_project_node(&build, root);
-    // consumers choose the color space first; validate unused declarations without uploading an unused sRGB copy of
-    // data maps.
+    // Consumers choose the color space first. Validate unbound declarations without retaining their uploads.
     for (unsigned i = 0; valid && !build.model_thumbnail && i < build.definition_count; i++) {
         Scene3dDefinition* definition = &build.definitions[i];
-        if (scene3d_tag(definition->source, "texture") && !definition->texture.id && !definition->linear_texture.id)
+        if (scene3d_tag(definition->source, "texture") && !definition->texture.id && !definition->linear_texture.id) {
             valid = scene3d_texture(&build, definition).id != 0;
+            if (valid && definition->texture_state) {
+                for (unsigned variant = 0; variant < 2; variant++)
+                    scene3d_release_texture_variant(entry, definition->texture_state, variant);
+                definition->texture = definition->linear_texture = {};
+            }
+        }
     }
+    if (valid) valid = scene3d_keep_definitions(&build, scan);
     scene3d_lod_prune(entry);
     if (valid && !p->camera_found)
         valid = scene3d_fail(entry, "active camera is missing");
@@ -5930,7 +9760,7 @@ static NativeGlResource scene3d_mesh_program(Scene3dEntry* entry, const Scene3dP
     unsigned variant =
         scene3d_variant(material->standard, pass.tone, material->alpha_cutoff > 0, lit, layout, material->physical);
     unsigned mapped = 0;
-    if (material->physical)
+    if (material->physical || material->mtoon)
         for (unsigned slot = SCENE_MAP_CLEARCOAT; slot < SCENE_MAP_COUNT; slot++)
             if (material->maps[slot].id)
                 mapped |= 1u << (slot - SCENE_MAP_CLEARCOAT);
@@ -5947,6 +9777,7 @@ static NativeGlResource scene3d_mesh_program(Scene3dEntry* entry, const Scene3dP
 static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program, const Scene3dMaterial* material,
                                   bool normal_tangent, bool coat_tangent, bool display_blend) {
     float blend = display_blend ? 1.f : 0.f;
+    float toon = material->mtoon ? 1.f : 0.f;
     float lambert = material->lambert ? 1 : 0, textured = material->maps[SCENE_MAP_BASE].id ? 1 : 0,
           opaque = material->force_opaque ? 1 : 0, back_side = material->side == 1 ? 1 : 0;
     float maps[] = {material->maps[SCENE_MAP_NORMAL].id ? 1.f : 0.f, material->normal_scale,
@@ -5960,6 +9791,9 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
         !scene3d_uniform(entry, program, "opaque", &opaque, 1) ||
         !scene3d_uniform(entry, program, "emissive", material->emissive, 3) ||
         !scene3d_uniform(entry, program, "pbr", material->pbr, 2) ||
+        !scene3d_uniform(entry, program, "mtoon", &toon, 1) ||
+        !scene3d_uniform(entry, program, "mtoon_shade", material->mtoon_shade, 3) ||
+        !scene3d_uniform(entry, program, "mtoon_shading", material->mtoon_shading, 3) ||
         !scene3d_uniform(entry, program, "alpha_cutoff", &material->alpha_cutoff, 1) ||
         !scene3d_uniform(entry, program, "maps", maps, 4))
         return false;
@@ -5980,6 +9814,28 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
     float transmission[] = {values[SCENE_TRANSMISSION], values[SCENE_IOR], values[SCENE_THICKNESS],
                             values[SCENE_ATTENUATION_DISTANCE]};
     return scene3d_uniform(entry, program, "transmission_params", transmission, 4);
+}
+static bool scene3d_prepare_wide_morph(Scene3dEntry* entry, Scene3dMesh* mesh) {
+    auto* geometry = mesh->geometry;
+    if (!mesh->wide_morph_weights) return true;
+    size_t bytes = geometry->morph_count * sizeof(float);
+    if (geometry->wide_morph_uploaded &&
+        !memcmp(geometry->wide_morph_last_weights, mesh->wide_morph_weights, bytes)) return true;
+    // The shared buffer is refreshed per consumer, so meshes may pose one geometry independently.
+    if (!scene3d_blend_morph(geometry->wide_morph_source, mesh->wide_morph_weights, geometry->morph_count,
+                             geometry->wide_morph_vertices, geometry->vertex_stride,
+                             geometry->offsets[8], geometry->offsets[10]))
+        return scene3d_fail(entry, "invalid wide morph blend");
+    if (!native_gl_buffer_update(entry->graphics, geometry->vertices, geometry->wide_morph_vertices,
+                                 (size_t)geometry->vertex_stride * geometry->vertex_count))
+        return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+    memcpy(geometry->wide_morph_last_weights, mesh->wide_morph_weights, bytes);
+    geometry->wide_morph_uploaded = true;
+    return true;
+}
+static const float* scene3d_morph_uniform(const Scene3dMesh* mesh) {
+    static const float blended[2] = {1, 0};
+    return mesh->wide_morph_weights ? blended : mesh->morph_weights;
 }
 static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scene3dMesh* mesh) {
     Scene3dMaterial* material = mesh->material;
@@ -6067,12 +9923,13 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
     }
     float skinned = mesh->bone_count ? 1 : 0, colored = mesh->geometry->has_colors ? 1 : 0,
           instance_colored = mesh->instance_color ? 1 : 0, receive = mesh->receive_shadow ? 1 : 0;
-    if (!scene3d_uniform(entry, program, "model", mesh->world.v, 16) ||
+    if (!scene3d_prepare_wide_morph(entry, mesh) ||
+        !scene3d_uniform(entry, program, "model", mesh->world.v, 16) ||
         !scene3d_uniform(entry, program, "receive", &receive, 1) ||
         !scene3d_uniform(entry, program, "skinned", &skinned, 1) ||
         !scene3d_uniform(entry, program, "colored", &colored, 1) ||
         !scene3d_uniform(entry, program, "instance_colored", &instance_colored, 1) ||
-        !scene3d_uniform(entry, program, "morph_weights", mesh->morph_weights, 2))
+        !scene3d_uniform(entry, program, "morph_weights", scene3d_morph_uniform(mesh), 2))
         return false;
     if (mesh->geometry->topology != SCENE_TRIANGLES || mesh->particle_trail) {
         float screen = mesh->screen_size ? 1.f : 0.f, source_uvs = mesh->geometry->source_uvs ? 1.f : 0.f;
@@ -6110,11 +9967,13 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
     draw.bindings[draw.binding_count++] = {"palette", mesh->bone_count ? mesh->palette : entry->white,
                                            NATIVE_GL_BIND_TEXTURE};
     if (material->standard) {
-        unsigned count = material->physical ? SCENE_MAP_COUNT : SCENE_MAP_CLEARCOAT;
-        for (unsigned slot = 1; slot < count; slot++)
+        for (unsigned slot = 1; slot < SCENE_MAP_COUNT; slot++) {
+            if (slot >= SCENE_MAP_CLEARCOAT && (slot >= SCENE_MAP_MTOON_SHADE ? !material->mtoon : !material->physical))
+                continue;
             draw.bindings[draw.binding_count++] = {scene3d_map_specs[slot].sampler,
                                                    material->maps[slot].id ? material->maps[slot] : entry->white,
                                                    NATIVE_GL_BIND_TEXTURE};
+        }
     }
     if (lit)
         draw.bindings[draw.binding_count++] = {"environment", entry->environment_atlas, NATIVE_GL_BIND_FLOAT};
@@ -6155,12 +10014,17 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     }
     add(mesh->world.v, sizeof(mesh->world.v));
     add(&mesh->visible, sizeof(bool));
-    add(mesh->morph_weights, sizeof(mesh->morph_weights));
+    if (mesh->wide_morph_weights)
+        add(mesh->wide_morph_weights, mesh->geometry->morph_count * sizeof(float));
+    else add(mesh->morph_weights, sizeof(mesh->morph_weights));
     if (mesh->bone_count)
         add(mesh->bone_matrices, mesh->bone_count * sizeof(Scene3dMatrix));
     add(m->color, sizeof(m->color));
     add(m->emissive, sizeof(m->emissive));
     add(m->pbr, sizeof(m->pbr));
+    add(m->mtoon_shade, sizeof(m->mtoon_shade));
+    add(m->mtoon_shading, sizeof(m->mtoon_shading));
+    add(&m->mtoon, sizeof(m->mtoon));
     add(&m->normal_scale, sizeof(float));
     add(&m->occlusion_strength, sizeof(float));
     add(&m->alpha_cutoff, sizeof(float));
@@ -6980,10 +10844,11 @@ static bool scene3d_shadow_passes(Scene3dEntry* entry, const Scene3dMatrix& view
                     bound = material;
                 }
                 float skinned = mesh->bone_count ? 1 : 0, colored = mesh->geometry->has_colors ? 1 : 0;
-                if (!scene3d_uniform(entry, program, "model", mesh->world.v, 16) ||
+                if (!scene3d_prepare_wide_morph(entry, mesh) ||
+                    !scene3d_uniform(entry, program, "model", mesh->world.v, 16) ||
                     !scene3d_uniform(entry, program, "skinned", &skinned, 1) ||
                     !scene3d_uniform(entry, program, "colored", &colored, 1) ||
-                    !scene3d_uniform(entry, program, "morph_weights", mesh->morph_weights, 2) ||
+                    !scene3d_uniform(entry, program, "morph_weights", scene3d_morph_uniform(mesh), 2) ||
                     (mesh->bone_count && !native_gl_data_texture_update(graphics, mesh->palette,
                                                                         mesh->bone_matrices[0].v, mesh->bone_count)))
                     return scene3d_fail(entry, native_gl_diagnostic(graphics));
@@ -7318,6 +11183,7 @@ static bool scene3d_draw_skeleton(Scene3dEntry* entry, DomElement* root, const S
         if (scene3d_tag(node, "environment") || scene3d_tag(node, "resources"))
             return SCENE3D_VISIT_SKIP;
         DomElement* parent = dom_parent_element(node);
+        while (parent && scene3d_tag(parent, "bone-group")) parent = dom_parent_element(parent);
         if (!scene3d_tag(node, "bone") || !parent || !scene3d_tag(parent, "bone"))
             return SCENE3D_VISIT_CHILDREN;
         auto* overlay = (Scene3dSkeletonOverlay*)owner;
@@ -7458,38 +11324,75 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     }
     uint64_t source_key = entry->source_key;
     Scene3dSourceKeys keys = {entry->appearance_key, entry->transform_key};
-    bool reproject = false;
-    if (entry->mutation_epoch != root->doc->mutation_epoch) {
-        entry->stats.source_hashes++;
-        source_key = 5381;
-        keys = {};
-        unsigned count = 0;
-        reproject = !scene3d_hash_source(root, &source_key, &count, 0, true, &keys) || !entry->projection.pool ||
-                    entry->mutation_epoch == DOM_MUTATION_EPOCH_UNSTAMPED || source_key != entry->source_key ||
-                    (entry->projection.requires_pose_projection && keys.transforms != entry->transform_key);
+    Scene3dSourceScan scan, scoped;
+    bool reproject = false, source_valid = false, camera_only = false, attribute_scope = false;
+    const uint32_t observed_epoch = root->doc->mutation_epoch;
+    if (entry->mutation_epoch != observed_epoch) {
+        auto* registry = scene3d_registry(root->doc, false);
+        const uint32_t projected_epoch = entry->projection.source_epoch;
+        camera_only = entry->mutation_epoch != DOM_MUTATION_EPOCH_UNSTAMPED &&
+                      entry->snapshot && entry->projection.branches && registry &&
+                      registry->source_epoch_end == observed_epoch &&
+                      projected_epoch >= registry->camera_epoch_start && projected_epoch < observed_epoch;
+        if (!camera_only)
+            attribute_scope = scoped.read_attributes(entry, root, registry);
+        if (attribute_scope) {
+            keys = scoped.aggregate.keys;
+            entry->stats.source_attribute_scans++;
+        } else if (!camera_only) {
+            source_valid = scan.read(entry, root, scoped);
+            source_key = scan.aggregate.key;
+            keys = scan.aggregate.keys;
+            reproject = !source_valid || !entry->projection.pool ||
+                        entry->mutation_epoch == DOM_MUTATION_EPOCH_UNSTAMPED || source_key != entry->source_key ||
+                        (entry->projection.pose_binding != SCENE_POSE_NONE && keys.transforms != entry->transform_key);
+        }
     }
-    if (reproject && !scene3d_compile(entry, root, ui, width / height, pixel_width, pixel_height)) {
+    auto patch = SCENE_PATCH_FALLBACK;
+    if (reproject && source_valid && entry->mutation_epoch != DOM_MUTATION_EPOCH_UNSTAMPED) {
+        patch = scene3d_patch_shared_asset(entry, root, ui, scan);
+        if (patch == SCENE_PATCH_FALLBACK)
+            patch = scene3d_patch_shared_asset(entry, root, ui, scan, true);
+        if (patch == SCENE_PATCH_FALLBACK)
+            patch = scene3d_patch_branches(entry, root, ui, scan);
+    }
+    if (patch == SCENE_PATCH_REJECTED) {
+        scene3d_retire_snapshot(entry);
+        return nullptr;
+    }
+    bool patched = patch == SCENE_PATCH_APPLIED || patch == SCENE_PATCH_ASSET;
+    if (patched) {
+        scene3d_drain_texture_retirements(entry);
+        scene3d_drain_unit_bindings(entry);
+        reproject = false;
+    }
+    if (reproject && !scene3d_compile(entry, root, ui, width / height, pixel_width, pixel_height, source_valid ? &scan : nullptr)) {
         scene3d_projection_destroy(entry);
         scene3d_retire_snapshot(entry);
         return nullptr;
     }
     Scene3dProjection* p = &entry->projection;
     // a rejected frame may have updated only some draw records before the validation failed.
-    bool appearance_changed = !reproject && (keys.appearance != entry->appearance_key ||
-                                              keys.transforms != entry->transform_key || !entry->snapshot);
+    bool appearance_changed = !reproject && (patch == SCENE_PATCH_APPLIED || !entry->snapshot ||
+        (patch != SCENE_PATCH_ASSET && (keys.appearance != entry->appearance_key || keys.transforms != entry->transform_key)));
     entry->diagnostic[0] = 0;
-    if (appearance_changed && (!scene3d_prepare_services(entry, root, !ui->export_native_graphics) ||
-                               !scene3d_read_appearance(entry, root))) {
+    if (appearance_changed &&
+        ((!patched && !scene3d_prepare_services(entry, root, !ui->export_native_graphics)) ||
+         !scene3d_read_appearance(entry, root))) {
         scene3d_retire_snapshot(entry);
         return nullptr;
     }
-    bool pose_changed = reproject || appearance_changed ||
-                        entry->animated_generation != scene3d_animation_generation(entry->animation) ||
+    const bool animation_changed = entry->animated_generation != scene3d_animation_generation(entry->animation);
+    bool pose_changed = reproject || appearance_changed || animation_changed ||
                         entry->physical_generation != scene3d_physics_generation(entry->physics) ||
                         entry->particle_generation != scene3d_particles_generation(entry->particles);
+    const bool trusted_pose = !reproject && entry->snapshot &&
+        (entry->mutation_epoch == root->doc->mutation_epoch || camera_only || attribute_scope ||
+         (source_valid && scan.trust_layers));
     // a rejected frame can leave derived binds partially updated, even if transforms are restored.
     bool refresh_bind = !reproject && (keys.transforms != entry->transform_key || !entry->snapshot);
-    bool valid_pose = pose_changed ? scene3d_refresh_pose(entry, root, reproject, refresh_bind)
+    bool valid_pose = pose_changed ? scene3d_refresh_pose(entry, root, reproject, trusted_pose,
+                                                          animation_changed, refresh_bind)
                                    : scene3d_refresh_dynamic(entry, root, true);
     if (!valid_pose) {
         // camera-only refresh must preserve the same validation diagnostic as full projection.
@@ -7592,8 +11495,11 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     for (int i = 0; i < p->mesh_count && p->shadows.count; i++)
         camera_shadows |= (p->meshes[i]->particle_billboard || p->meshes[i]->material->shader ||
                            p->meshes[i]->shadow_cull_distance > 0) && scene3d_casts(p->meshes[i]);
-    if ((pose_changed && !scene3d_environment_capture(entry, root)) ||
-        ((pose_changed || camera_shadows) && !scene3d_shadow_passes(entry, view, lens, reproject || appearance_changed))) {
+    if (((pose_changed || (!entry->environment_key && p->environment.address)) &&
+         !scene3d_environment_capture(entry, root)) ||
+        ((pose_changed || patch == SCENE_PATCH_ASSET || camera_shadows) &&
+         !scene3d_shadow_passes(entry, view, lens, reproject || appearance_changed ||
+                                patch == SCENE_PATCH_ASSET))) {
         scene3d_retire_snapshot(entry);
         return nullptr;
     }
@@ -7726,6 +11632,12 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     entry->width = width;
     entry->height = height;
     entry->scale = raster_scale;
+    if (attribute_scope && scoped.epoch == root->doc->mutation_epoch)
+        scoped.publish_attributes(p);
+    else if (source_valid && scan.epoch == root->doc->mutation_epoch)
+        scan.publish(p);
+    else if (camera_only && observed_epoch == root->doc->mutation_epoch)
+        p->source_epoch = observed_epoch;
     entry->mutation_epoch = root->doc->mutation_epoch;
     entry->source_generation = root->layer_generation;
     entry->source_key = source_key;

@@ -1,4 +1,5 @@
 #include "animation_value.hpp"
+#include "lib/scene3d_animation.h"
 #include "lambda/input/css/css_style.hpp"
 #include "lib/math_utils.h"
 #include <math.h>
@@ -23,13 +24,6 @@ bool animation_value_combine(double* left, const double* right, unsigned count,
         left[i] = left[i] * left_weight + right[i] * right_weight;
         if (!isfinite(left[i])) return false;
     }
-    return true;
-}
-
-bool animation_quaternion_normalize(double value[4]) {
-    double length = hypot(hypot(value[0], value[1]), hypot(value[2], value[3]));
-    if (!isfinite(length) || length == 0) return false;
-    for (unsigned i = 0; i < 4; i++) value[i] /= length;
     return true;
 }
 
@@ -73,18 +67,6 @@ bool animation_quaternion_slerp(const double left[4], const double right[4],
     for (unsigned i = 0; i < 4; i++) result[i] = aw * a[i] + bw * orientation * b[i];
     return animation_quaternion_normalize(result);
 }
-bool animation_quaternion_matrix(const double value[4], double matrix[16]) {
-    double q[4];memcpy(q,value,sizeof(q));if(!animation_quaternion_normalize(q)) return false;
-    memset(matrix,0,16*sizeof(double));matrix[15]=1;
-    for(unsigned axis=0;axis<3;axis++) {
-        unsigned next=(axis+1)%3,last=(axis+2)%3;
-        matrix[axis*4+axis]=1-2*(q[next]*q[next]+q[last]*q[last]);
-        matrix[axis*4+next]=2*(q[axis]*q[next]-q[last]*q[3]);
-        matrix[axis*4+last]=2*(q[axis]*q[last]+q[next]*q[3]);
-    }
-    return true;
-}
-
 bool animation_value_mix(AnimationValueType type, double* result, const double* value,
         unsigned count, double weight, bool additive) {
     if (!result || !value || !isfinite(weight)) return false;
@@ -130,7 +112,7 @@ bool animation_value_reference_delta(AnimationValueType type, double* value, con
 }
 
 bool animation_track_validate(const AnimationTrackView& track) {
-    if (!track.times || !track.keys || track.keys > 1048576 || !track.components || track.components > 2048 ||
+    if (!track.times || !track.keys || track.keys > 1048576 || !track.components || track.components > SCENE3D_ANIMATION_COMPONENT_LIMIT ||
         (unsigned)track.type > ANIMATION_STRING || (unsigned)track.interpolation > ANIMATION_HERMITE) return false;
     if (track.type == ANIMATION_STRING ? !track.strings : !track.values) return false;
     if (track.type == ANIMATION_QUATERNION && (track.components != 4 || (track.interpolation > ANIMATION_LINEAR && track.interpolation != ANIMATION_HERMITE))) return false;

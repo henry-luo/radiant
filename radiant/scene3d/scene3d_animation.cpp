@@ -81,7 +81,8 @@ static void scene3d_animation_index_target(Scene3dAnimationState* state, Scene3d
     binding->next_target = head;
     head = (unsigned)binding->identity;
 }
-static bool scene3d_animation_initial(DomElement* node, const char* property, AnimationValue* value, Pool* pool);
+static bool scene3d_animation_initial(DomElement* node, const char* property, AnimationValue* value, Pool* pool,
+                                      bool allocate_wide = false);
 static bool scene3d_animation_read(void* owner, uint64_t identity, AnimationValue* value) {
     auto* state = (Scene3dAnimationState*)owner;
     auto* binding = scene3d_animation_binding(state, identity);
@@ -95,7 +96,13 @@ static bool scene3d_animation_write(void* owner, uint64_t identity, const Animat
     auto* binding = scene3d_animation_binding(state, identity);
     if (!binding || !scene3d_animation_connected(state, binding->node))
         return false;
+    double* storage = binding->value.extended;
+    if (value->count > ANIMATION_VALUE_COMPONENTS && (!storage || !value->extended ||
+        binding->value.count != value->count)) return false;
     binding->value = *value;
+    binding->value.extended = storage;
+    if (value->count > ANIMATION_VALUE_COMPONENTS)
+        memcpy(storage, value->extended, value->count * sizeof(double));
     state->generation++;
     if (!state->quiet && state->document->state)
         doc_state_request_repaint(state->document->state);
@@ -145,19 +152,29 @@ static DomElement* scene3d_animation_find(DomElement* node, const char* name, un
         }
     return nullptr;
 }
-static bool scene3d_animation_initial(DomElement* node, const char* property, AnimationValue* value, Pool* pool) {
+static bool scene3d_animation_initial(DomElement* node, const char* property, AnimationValue* value, Pool* pool,
+                                      bool allocate_wide) {
     const char* tag = node->local_name();
+    unsigned capacity = value->count;
     value->count = 1;
     value->type = ANIMATION_NUMBER;
     if (!strcmp(property, "morph-weights") && !strcmp(tag, "mesh")) {
         float* values;
         unsigned count;
-        if (!scene3d_numbers(node, property, pool, &values, &count, 2) || !count)
+        if (!scene3d_numbers(node, property, pool, &values, &count, ANIMATION_VALUE_COMPONENT_LIMIT) || !count)
             return false;
+        if (count > ANIMATION_VALUE_COMPONENTS && allocate_wide && !value->extended) {
+            value->extended = (double*)pool_alloc(pool, count * sizeof(double));
+            capacity = count;
+        }
+        if (count > ANIMATION_VALUE_COMPONENTS && (!value->extended || count > capacity)) {
+            pool_free(pool, values);
+            return false;
+        }
         value->type = ANIMATION_VECTOR;
         value->count = count;
         for (unsigned i = 0; i < count; i++)
-            value->numbers[i] = values[i];
+            animation_value_data(value)[i] = values[i];
         pool_free(pool, values);
         return true;
     }
@@ -386,7 +403,7 @@ static Scene3dAnimationBinding* scene3d_animation_resolve(Scene3dAnimationState*
     auto* binding = (Scene3dAnimationBinding*)pool_calloc(state->pool, sizeof(Scene3dAnimationBinding));
     if (!binding)
         return nullptr;
-    if (!scene3d_animation_initial(node, property, &binding->value, state->pool))
+    if (!scene3d_animation_initial(node, property, &binding->value, state->pool, true))
         return nullptr;
     binding->node = target;
     binding->identity = state->binding_count + 1;
@@ -1404,12 +1421,26 @@ static const char* scene3d_animation_commands_apply(void* owner, const void* pay
     }
     DomNodeValidationScope owners(state->document);
     lam::ArrayList<Scene3dAnimationBinding> bindings(MEM_CAT_RENDER, 0);
+    lam::ArrayList<double> wide_values(MEM_CAT_RENDER, 0);
+    size_t wide_count = 0;
+    for (unsigned i = 0; i < state->binding_count; i++) {
+        unsigned count = state->bindings_by_identity[i]->value.count;
+        if (count > ANIMATION_VALUE_COMPONENTS) wide_count += count;
+    }
     if (!bindings.reserve(state->binding_count)) {
         return "animation commands: binding scratch allocation failed";
     }
+    if (!wide_values.reserve(wide_count)) return "animation commands: wide binding allocation failed";
     for (unsigned i = 0; i < state->binding_count; i++) {
         if (!bindings.append(*state->bindings_by_identity[i])) {
             return "animation commands: binding scratch allocation failed";
+        }
+        auto& value = bindings[bindings.size() - 1].value;
+        if (value.count > ANIMATION_VALUE_COMPONENTS) {
+            size_t offset = wide_values.size();
+            for (unsigned n = 0; n < value.count; n++)
+                if (!wide_values.append(value.extended[n])) return "animation commands: wide binding allocation failed";
+            value.extended = wide_values.data() + offset;
         }
     }
     lam::ArrayList<Scene3dAnimationBinding*> by_identity(MEM_CAT_RENDER, 0);
@@ -1474,8 +1505,14 @@ static const char* scene3d_animation_commands_apply(void* owner, const void* pay
     for (auto* clip = state->clips; clip; clip = clip->next) {
         clip->action = replacements[count++];
     }
-    for (unsigned i = 0; i < state->binding_count; i++)
-        state->bindings_by_identity[i]->value = bindings[i].value;
+    for (unsigned i = 0; i < state->binding_count; i++) {
+        auto* target = &state->bindings_by_identity[i]->value;
+        double* storage = target->extended;
+        *target = bindings[i].value;
+        target->extended = storage;
+        if (target->count > ANIMATION_VALUE_COMPONENTS)
+            memcpy(storage, bindings[i].value.extended, target->count * sizeof(double));
+    }
     state->command_revision++;
     state->generation++;
     if (!state->quiet && state->document->state) {
