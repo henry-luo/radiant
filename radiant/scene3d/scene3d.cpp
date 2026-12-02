@@ -169,7 +169,7 @@ struct Scene3dShader {
     unsigned uniform_count;
     NativeGlResource* validated_programs;
     size_t validated_program_count, validated_program_capacity;
-    bool alpha_to_coverage, shadow_input, shadow_caster, additive;
+    bool alpha_to_coverage, shadow_input, shadow_caster, skin_input, additive;
 };
 enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHADER };
 struct Scene3dEffect {
@@ -1765,7 +1765,8 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         !scene3d_flag(node, "transparent", false, &material->source_transparent) ||
         !scene3d_flag(node, "alpha-to-coverage", false, &shader->alpha_to_coverage) ||
         !scene3d_flag(node, "shadow-input", false, &shader->shadow_input) ||
-        !scene3d_flag(node, "shadow-caster", false, &shader->shadow_caster) || node->first_child) {
+        !scene3d_flag(node, "shadow-caster", false, &shader->shadow_caster) ||
+        !scene3d_flag(node, "skin-input", false, &shader->skin_input) || node->first_child) {
         scene3d_fail(build->entry, "invalid shader material side, transparency or children");
         return nullptr;
     }
@@ -1788,6 +1789,13 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
     if (!scene3d_shader_uniforms(build, node, true, &shader->uniforms, &shader->uniform_count, &material->texture_hash))
         return nullptr;
     for (unsigned i = 0; i < shader->uniform_count; i++) {
+        const char* name = shader->uniforms[i].name;
+        if (shader->skin_input && (!strcmp(name, "scene_skin_palette") || !strcmp(name, "scene_skin_active") ||
+            !strcmp(name, "scene_skin_indices") || !strcmp(name, "scene_skin_weights") ||
+            !strcmp(name, "scene_skin_matrix") || !strcmp(name, "scene_skin_bone"))) {
+            scene3d_fail(build->entry, "shader skin input names are host-owned");
+            return nullptr;
+        }
         if (shader->shadow_input && scene3d_shader_shadow_name(shader->uniforms[i].name)) {
             scene3d_fail(build->entry, "shader shadow input uniforms are host-owned");
             return nullptr;
@@ -2101,6 +2109,25 @@ layout(location=4) in mat4 instance_matrix;
 layout(location=14) in vec4 tangent;
 layout(location=15) in vec2 uv1;
 )GLSL";
+// skinning shares the built-in bone palette. The shader selects where the posed
+// position and normal enter its own deformation, lighting and shadow math.
+static const char* scene3d_shader_skin = R"GLSL(layout(location=8) in vec4 scene_skin_indices;
+layout(location=9) in vec4 scene_skin_weights;
+uniform sampler2D scene_skin_palette;
+uniform float scene_skin_active;
+mat4 scene_skin_bone(float index) {
+    int row = int(index);
+    return mat4(texelFetch(scene_skin_palette, ivec2(0, row), 0), texelFetch(scene_skin_palette, ivec2(1, row), 0),
+                texelFetch(scene_skin_palette, ivec2(2, row), 0), texelFetch(scene_skin_palette, ivec2(3, row), 0));
+}
+mat4 scene_skin_matrix() {
+    if (scene_skin_active < 0.5) return mat4(1.0);
+    return scene_skin_bone(scene_skin_indices.x) * scene_skin_weights.x +
+           scene_skin_bone(scene_skin_indices.y) * scene_skin_weights.y +
+           scene_skin_bone(scene_skin_indices.z) * scene_skin_weights.z +
+           scene_skin_bone(scene_skin_indices.w) * scene_skin_weights.w;
+}
+)GLSL";
 // GL uniform types a shader material may declare (glGetActiveUniform)
 static constexpr unsigned SCENE_GL_FLOAT = 0x1406, SCENE_GL_VEC2 = 0x8B50, SCENE_GL_VEC3 = 0x8B51,
                           SCENE_GL_VEC4 = 0x8B52, SCENE_GL_MAT4 = 0x8B5C, SCENE_GL_SAMPLER_2D = 0x8B5E;
@@ -2220,6 +2247,7 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
     StrBuf* vertex = strbuf_new();
     strbuf_append_str(vertex, scene3d_shader_common);
     strbuf_append_str(vertex, scene3d_shader_inputs);
+    if (shader->skin_input) strbuf_append_str(vertex, scene3d_shader_skin);
     strbuf_append_format(vertex, "layout(location=3) in %s color;\n", rgba ? "vec4" : "vec3");
     for (unsigned i = 0; i < data_count; i++)
         strbuf_append_format(vertex, "layout(location=%u) in %s %s;\n", 8 + i, types[data[i].components - 1],
@@ -2234,11 +2262,15 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
                                                        shadow_depth ? "shader shadow caster" : "shader material");
     strbuf_free(vertex);
     strbuf_free(fragment);
-    const char* host[] = {"model_matrix", "view_matrix", "projection_matrix", "camera_position",
-                          "scene_shadow_map", "scene_shadow_matrix", "scene_shadow_params",
-                          "scene_shadow_size", "scene_shadow_active", "scene_shadow_pass"};
+    const char* host[12] = {"model_matrix", "view_matrix", "projection_matrix", "camera_position",
+                            "scene_shadow_map", "scene_shadow_matrix", "scene_shadow_params",
+                            "scene_shadow_size", "scene_shadow_active"};
     unsigned host_count = shader->shadow_input ? 9 : 4;
     if (shader->shadow_caster) host[host_count++] = "scene_shadow_pass";
+    if (shader->skin_input) {
+        host[host_count++] = "scene_skin_palette";
+        host[host_count++] = "scene_skin_active";
+    }
     // a material's bindings are shared by its draws; validate each linked variant once per projection.
     bool validated = false;
     for (size_t i = 0; i < shader->validated_program_count; i++)
@@ -2758,9 +2790,14 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
     if (!scene3d_drawable_values(build->entry, build->mesh_source, mesh))
         return false;
     bool shaded = material->shader != nullptr;
-    // the host prefix declares no deformation lanes; the vertex shader owns every displacement
-    if (shaded && (geometry->bone_index_count || geometry->morph_count || scene3d_text(build->mesh_source, "skeleton")))
+    // skin lanes share locations with instance data; morph lanes remain unavailable to custom shaders.
+    if (shaded && geometry->morph_count)
         return scene3d_fail(build->entry, "shader materials cannot draw skinned or morphed geometry");
+    if (shaded && (geometry->bone_index_count || scene3d_text(build->mesh_source, "skeleton")) &&
+        !material->shader->skin_input)
+        return scene3d_fail(build->entry, "shader materials cannot draw skinned or morphed geometry without skin input");
+    if (shaded && material->shader->skin_input && data_count)
+        return scene3d_fail(build->entry, "shader skin input cannot share instance data locations");
     // SP3: meshes cast and receive unless they opt out; it matters only once a light casts
     if (!scene3d_flag(build->mesh_source, "cast-shadow", geometry->topology == SCENE_TRIANGLES, &mesh->cast_shadow) ||
         !scene3d_flag(build->mesh_source, "receive-shadow", geometry->topology == SCENE_TRIANGLES,
@@ -5828,6 +5865,17 @@ static bool scene3d_draw_shader(Scene3dEntry* entry, const Scene3dPass& pass, Sc
     draw.additive = !shadow_depth && shader->additive;
     if (!scene3d_bind_uniforms(entry, program, shader->uniforms, shader->uniform_count, &draw))
         return false;
+    if (shader->skin_input) {
+        float active = mesh->bone_count ? 1.f : 0.f;
+        if (!scene3d_uniform(entry, program, "scene_skin_active", &active, 1) ||
+            (mesh->bone_count && !native_gl_data_texture_update(entry->graphics, mesh->palette,
+                                                                 mesh->bone_matrices[0].v, mesh->bone_count)))
+            return false;
+        if (draw.binding_count >= NATIVE_GL_BINDING_LIMIT)
+            return scene3d_fail(entry, "shader sampler quota exceeded");
+        draw.bindings[draw.binding_count++] = {"scene_skin_palette", mesh->bone_count ? mesh->palette : entry->white,
+                                               NATIVE_GL_BIND_TEXTURE};
+    }
     if (shader->shadow_input) {
         const Scene3dShadow* shadow = nullptr;
         unsigned index = 0;

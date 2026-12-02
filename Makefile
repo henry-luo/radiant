@@ -274,6 +274,14 @@ clean:
 
 -include $(addsuffix .d,$(NATIVE_OBJECTS))
 
+.PHONY: test-scene3d-shader-skin
+test-scene3d-shader-skin:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-skin.ls --headless --event-file test/fixtures/scene3d/shader-skin.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-skin-shadow.ls --headless --event-file test/fixtures/scene3d/shader-skin-shadow.json
+	@for scenario in missing data collision invalid morph; do \
+	  LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_SKIN_TEST="$$scenario" "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-skin-invalid.ls --headless --event-file "test/fixtures/scene3d/shader-skin-$$scenario.json" || exit 1; \
+	done
+
 .PHONY: test-scene3d-shader-shadow
 test-scene3d-shader-shadow:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-shadow.ls --headless --event-file test/fixtures/scene3d/shader-shadow.json

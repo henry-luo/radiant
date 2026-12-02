@@ -1,0 +1,13 @@
+{"name":"Shader skinning matches the native palette at rest and in motion","viewport":{"width":960,"height":240},"events":[
+ {"type":"scene","op":"seek","target":"#native","seconds":0},
+ {"type":"scene","op":"seek","target":"#custom","seconds":0},
+ {"type":"snapshot_surface","source":"scene","target":"#native","width":320,"height":240,"name":"rest"},
+ {"type":"assert_surface","source":"scene","target":"#custom","width":320,"height":240,"reference":"rest","count":{"max":0}},
+ {"type":"assert_surface","source":"scene","target":"#identity","width":320,"height":240,"reference":"rest","count":{"max":0}},
+ {"type":"scene","op":"seek","target":"#native","seconds":1},
+ {"type":"scene","op":"seek","target":"#custom","seconds":1},
+ {"type":"snapshot_surface","source":"scene","target":"#native","width":320,"height":240,"name":"posed"},
+ {"type":"assert_surface","source":"scene","target":"#native","width":320,"height":240,"reference":"rest","count":{"min":1000}},
+ {"type":"assert_surface","source":"scene","target":"#custom","width":320,"height":240,"reference":"posed","count":{"max":0}},
+ {"type":"release_surface","name":"rest"},{"type":"release_surface","name":"posed"}
+]}
