@@ -5,6 +5,7 @@
 #include "lib/hex.h"
 #include "lib/mempool.h"
 #include "lib/mesh_primitive.h"
+#include "lib/scene3d_animation.h"
 #include "lib/str.h"
 #include "lib/strbuf.h"
 #include "scene3d_source.hpp"
@@ -138,7 +139,7 @@ bool scene3d_read_geometry(DomElement *node, Pool *pool, Scene3dGeometrySource *
         }
     const char* deformation_keys[] = {"skin-indices", "skin-weights", "morph-positions", "morph-normals"};
     // A separate total-component budget bounds wide targets without limiting each mesh to two.
-    unsigned per_target = vertex_limit * 3, maximum = SCENE3D_GEOMETRY_VERTEX_LIMIT * 6u;
+    unsigned per_target = vertex_limit * 3, maximum = SCENE3D_MORPH_COMPONENT_LIMIT;
     unsigned morph_budget = morph_target_limit > maximum / per_target ? maximum : per_target * morph_target_limit;
     for (unsigned i = 0; i < 4; i++)
         if (!scene3d_numbers(node, deformation_keys[i], pool, &source->deformation[i], &dc[i],
