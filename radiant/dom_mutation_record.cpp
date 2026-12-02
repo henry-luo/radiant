@@ -10,9 +10,9 @@
 #include "lib/log.h"
 #include <string.h>
 
-static const RadiantSceneAudioMutationOps* scene_audio_mutation_ops = nullptr;
-bool radiant_dom_scene_audio_mutation_register(const RadiantSceneAudioMutationOps* operations) {
-    return lambda_provider_register(&scene_audio_mutation_ops, operations, &RadiantSceneAudioMutationOps::parameter_changed);
+static const RadiantSceneMutationOps* scene_mutation_ops = nullptr;
+bool radiant_dom_scene_mutation_register(const RadiantSceneMutationOps* operations) {
+    return lambda_provider_register(&scene_mutation_ops, operations, &RadiantSceneMutationOps::parameter_changed);
 }
 
 static inline uint32_t dom_mutation_bit(DomJsMutationKind kind) {
@@ -144,8 +144,40 @@ static void dom_record_mutation_detail(DomDocument* doc, DomJsMutationKind kind,
 void radiant_dom_record_mutation_detail(DomDocument* doc, DomJsMutationKind kind,
                                         DomNode* target, DomNode* parent, uint32_t sequence,
                                         const char* attribute_name, CssPropertyCode presentation_property) {
+    // moves can publish a detail for the old parent and a final notification
+    // for the new parent. Both source paths must invalidate their layer stamps.
+    if (doc && doc->services.scene3d_registry && parent &&
+        (kind == DOM_JS_MUTATION_CHILD_INSERT || kind == DOM_JS_MUTATION_CHILD_REMOVE))
+        dom_layer_note_mutation(dom_source_inclusive_ancestor(parent));
     dom_record_mutation_detail(doc, kind, target, parent, sequence,
         attribute_name, presentation_property, {});
+}
+
+void radiant_dom_note_inner_paint_write(DomElement* element, const char* attribute, bool changed) {
+    auto* doc = element->doc.get();
+    const uint32_t previous_epoch = doc->mutation_epoch;
+    doc->advance_mutation_epoch();
+    // equal text can replace typed markup, so stamp tracked scene sources even on an equal write.
+    const auto* operations = doc->services.scene3d_registry ? lambda_provider_load(&scene_mutation_ops) : nullptr;
+    if (changed || operations)
+        dom_layer_note_mutation(element);
+    if (operations && operations->source_epoch)
+        operations->source_epoch(doc, previous_epoch, DOM_JS_MUTATION_ATTRIBUTE, element, attribute, true);
+}
+
+void radiant_dom_note_metadata_write(DomElement* element, const char* attribute) {
+    auto* doc = element->doc.get();
+    const uint32_t previous_epoch = doc->mutation_epoch;
+    doc->advance_mutation_epoch();
+    if (!doc->services.scene3d_registry)
+        return;
+    // Metadata outside a scene cannot change its source fingerprints.
+    for (DomNode* node = element; node; node = dom_shadow_including_parent(node))
+        if (node->is_element() && !strcmp(node->as_element()->local_name(), "scene"))
+            return;
+    const auto* operations = lambda_provider_load(&scene_mutation_ops);
+    if (operations && operations->source_epoch)
+        operations->source_epoch(doc, previous_epoch, DOM_JS_MUTATION_ATTRIBUTE, element, attribute, true);
 }
 
 void radiant_dom_mutation_begin(DomDocument* doc, DomJsMutationKind kind,
@@ -156,16 +188,24 @@ void radiant_dom_mutation_begin(DomDocument* doc, DomJsMutationKind kind,
     parent = dom_source_inclusive_ancestor(parent);
     doc->js.mutation_count++;
     doc->js.mutation_sequence++;
+    const uint32_t previous_epoch = doc->mutation_epoch;
     doc->advance_mutation_epoch();
     bool inherited_change = presentation_property == CSS_PROPERTY_UNKNOWN ||
         css_property_runtime_inherited(presentation_property);
     if (inherited_change) doc->style_content_epoch++;
     dom_layer_note_mutation(target, !inherited_change);
     if (parent && (!target || parent != target->parent)) dom_layer_note_mutation(parent);
-    if (kind == DOM_JS_MUTATION_ATTRIBUTE && attribute_name &&
-        (!strcmp(attribute_name, "pitch") || !strcmp(attribute_name, "gain"))) {
-        const auto* operations = lambda_provider_load(&scene_audio_mutation_ops);
-        if (operations) operations->parameter_changed(target);
+    if (doc->services.scene3d_registry) {
+        const auto* operations = lambda_provider_load(&scene_mutation_ops);
+        if (operations && operations->source_epoch) {
+            const bool stamped = target && inherited_change &&
+                ((parent && (kind == DOM_JS_MUTATION_CHILD_INSERT || kind == DOM_JS_MUTATION_CHILD_REMOVE ||
+                             kind == DOM_JS_MUTATION_TEXT)) || kind == DOM_JS_MUTATION_ATTRIBUTE);
+            operations->source_epoch(doc, previous_epoch, kind, target, attribute_name, stamped);
+        }
+        if (operations && kind == DOM_JS_MUTATION_ATTRIBUTE && attribute_name &&
+            (!strcmp(attribute_name, "pitch") || !strcmp(attribute_name, "gain")))
+            operations->parameter_changed(target);
     }
     bool has_pending_structural_record = false;
     if (doc->js.mutation_record_count > 0) {

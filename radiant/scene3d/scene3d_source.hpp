@@ -207,7 +207,11 @@ struct Scene3dGeometrySource {
 };
 bool scene3d_read_geometry(DomElement *node, Pool *pool, Scene3dGeometrySource *source, char *diagnostic,
                            size_t capacity, unsigned vertex_limit = SCENE3D_GEOMETRY_VERTEX_LIMIT,
-                           unsigned index_limit = SCENE3D_GEOMETRY_VERTEX_LIMIT * 6);
+                           unsigned index_limit = SCENE3D_GEOMETRY_VERTEX_LIMIT * 6,
+                           unsigned morph_target_limit = 2);
+// Blend target deltas into two vec3 lanes of an interleaved vertex buffer.
+bool scene3d_blend_morph(const Scene3dGeometrySource* source, const float* weights, unsigned count,
+                         void* vertices, unsigned stride, unsigned position_offset, unsigned normal_offset);
 DomElement *scene3d_find_source(DomElement *root, const char *id, bool *valid);
 float scene3d_linear(float value);
 

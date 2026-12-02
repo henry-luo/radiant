@@ -15,6 +15,7 @@
 #include "lambda/input/input.hpp"
 #include "lambda/format/format.h"
 #include "lib/file.h"
+#include "lib/arraylist.hpp"
 #include "lib/image.h"
 #include "lib/log.h"
 #include "lib/mem.h"
@@ -22,6 +23,7 @@
 #include "lib/time_util.h"
 #include <cmath>
 #include <cstring>
+#include <new>
 
 void parse_json(Input* input, const char* source);
 
@@ -31,11 +33,21 @@ struct EventSimRenderCommand {
 };
 struct RenderMetric { const char* name; double value; };
 struct RenderMetrics {
-    RenderMetric values[48];
-    unsigned count;
-    void put(const char* name, double value) { if (count < 48) values[count++] = {name, value}; }
+    lam::ArrayList<RenderMetric> values{MEM_CAT_LAYOUT, 0};
+    bool valid = true;
+    void put(const char* name, double value) {
+        // Metrics grow with renderer capabilities; silently dropping late entries hides failures.
+        if (valid && !values.append({name, value})) valid = false;
+    }
+    void reset() { values.clear(); valid = true; }
+    bool assign(const RenderMetrics& other) {
+        reset();
+        if (!other.valid || !values.reserve(other.values.size())) { valid = false; return false; }
+        for (const auto& value : other.values) if (!values.append(value)) { valid = false; return false; }
+        return true;
+    }
     bool get(const char* name, double* value) const {
-        for (unsigned i = 0; i < count; i++) if (!strcmp(name, values[i].name)) {
+        for (size_t i = 0; i < values.size(); i++) if (!strcmp(name, values[i].name)) {
             *value = values[i].value; return true;
         }
         return false;
@@ -102,7 +114,9 @@ static RenderCheckpoint* checkpoint(EventSimContext* context, const char* name, 
     if (!create) return nullptr;
     auto* entry = (RenderCheckpoint*)mem_calloc(1, sizeof(RenderCheckpoint), MEM_CAT_LAYOUT);
     if (!entry) return nullptr;
+    new (entry) RenderCheckpoint{};
     entry->name = mem_strdup(name, MEM_CAT_LAYOUT);
+    if (!entry->name) { entry->~RenderCheckpoint(); mem_free(entry); return nullptr; }
     entry->next = context->render_state->checkpoints;
     context->render_state->checkpoints = entry;
     return entry;
@@ -125,7 +139,7 @@ void event_sim_render_free(EventSimContext* context) {
         auto* next = entry->next;
         // leases are released while document resources and the surface table still exist.
         release_checkpoint_surface(entry);
-        mem_free(entry->name); mem_free(entry); entry = next;
+        mem_free(entry->name); entry->~RenderCheckpoint(); mem_free(entry); entry = next;
     }
     mem_free(context->render_state); context->render_state = nullptr;
 }
@@ -211,8 +225,25 @@ static bool read_metrics(EventSimContext* context, UiContext* ui, MapReader& arg
         if (!exists) return true;
         graphics_metrics(metrics, stats.graphics);
 #define METRIC(field) metrics->put(#field, stats.field)
-        METRIC(projection_generation); METRIC(snapshot_generation); METRIC(physics_compiles); METRIC(source_hashes);
+        METRIC(projection_patches); METRIC(patch_added_branches); METRIC(patch_removed_branches); METRIC(patch_definition_nodes);
+        METRIC(patch_draw_resources_acquired); METRIC(patch_draw_resources_released);
+        METRIC(patch_shared_resources_acquired);
+        METRIC(patch_shared_vertex_arrays_acquired); METRIC(patch_shared_vertex_arrays_retired);
+        METRIC(patch_geometry_edits); METRIC(patch_geometry_consumers); METRIC(patch_geometry_uploads);
+        METRIC(patch_geometry_rebindings); METRIC(patch_geometry_resources_retired);
+        METRIC(patch_geometry_added); METRIC(patch_geometry_removed);
+        METRIC(patch_shared_index_buffers_uploaded); METRIC(patch_shared_index_buffers_retired);
+        METRIC(patch_material_edits); METRIC(patch_material_consumers); METRIC(patch_material_programs_retired);
+        METRIC(patch_material_added); METRIC(patch_material_removed);
+        METRIC(patch_material_inline_texture_uploads); METRIC(patch_material_inline_textures_retired);
+        METRIC(patch_texture_edits); METRIC(patch_texture_materials); METRIC(patch_texture_bindings);
+        METRIC(patch_texture_resources_retired); METRIC(patch_texture_unused_variants_released);
+        METRIC(patch_texture_added); METRIC(patch_texture_removed); METRIC(patch_texture_renamed);
+        METRIC(projection_generation); METRIC(snapshot_generation); METRIC(physics_compiles); METRIC(source_hashes); METRIC(source_nodes_hashed);
+        METRIC(source_attribute_scans);
         METRIC(projection_bytes); METRIC(projection_reserved_bytes); METRIC(snapshot_bytes);
+        METRIC(pose_world_compositions); METRIC(pose_draw_transforms);
+        METRIC(pose_material_samples); METRIC(pose_instance_uploads);
         METRIC(meshes); METRIC(geometries); METRIC(textures); METRIC(environment_builds); METRIC(shadow_passes);
         METRIC(shader_links); METRIC(material_links); METRIC(shader_programs); METRIC(simulation_steps); METRIC(transmission_captures); METRIC(postprocess_passes);
         METRIC(visibility_tests); METRIC(culled_draws); METRIC(lod_skips);
@@ -273,7 +304,7 @@ static bool read_metrics(EventSimContext* context, UiContext* ui, MapReader& arg
     } else if (!strcmp(source, "measurement")) {
         auto* entry = checkpoint(context, text(args, "name"));
         if (!entry) return false;
-        *metrics = entry->metrics;
+        return metrics->assign(entry->metrics);
     } else if (!strcmp(source, "surface")) {
         auto* entry = checkpoint(context, args.get("surface").cstring());
         if (!entry) return false;
@@ -282,7 +313,7 @@ static bool read_metrics(EventSimContext* context, UiContext* ui, MapReader& arg
         metrics->put("immutable", image && entry->pixels && entry->bytes == (size_t)image->pitch * image->height &&
             !memcmp(entry->pixels, image->pixels, entry->bytes));
     } else return false;
-    return true;
+    return metrics->valid;
 }
 
 static bool compare_metrics(EventSimContext* context, MapReader& args, const RenderMetrics& metrics) {
@@ -359,8 +390,8 @@ static bool save_surface(EventSimContext* context, UiContext* ui, MapReader& arg
     entry->pixels = (uint8_t*)mem_alloc(entry->bytes, MEM_CAT_RENDER);
     if (!entry->pixels) return false;
     memcpy(entry->pixels, image->pixels, entry->bytes);
-    entry->metrics = {}; surface_metrics(&entry->metrics, image);
-    return true;
+    entry->metrics.reset(); surface_metrics(&entry->metrics, image);
+    return entry->metrics.valid;
 }
 
 static bool assert_surface(EventSimContext* context, UiContext* ui, MapReader& args) {
@@ -564,7 +595,7 @@ static bool measure_frames(EventSimContext* context, UiContext* ui, MapReader& a
             passed = scene3d_stats(element, &scene_after);
             after = scene_after.graphics;
         } else passed = radiant_webgl_stats(element, &after);
-        auto& metrics = entry->metrics; metrics = {};
+        auto& metrics = entry->metrics; metrics.reset();
         metrics.put("frames", frames);
         metrics.put("frame_p50_ms", durations[frames / 2]);
         metrics.put("frame_p95_ms", durations[frames * 95 / 100]);
@@ -604,10 +635,10 @@ static bool measure_frames(EventSimContext* context, UiContext* ui, MapReader& a
         }
         if (args.has("fields")) passed &= compare_metrics(context, args, metrics);
         StrBuf* json = strbuf_new(); strbuf_append_char(json, '{');
-        for (unsigned i = 0; i < metrics.count; i++)
+        for (size_t i = 0; i < metrics.values.size(); i++)
             strbuf_append_format(json, "%s\"%s\":%.9g", i ? "," : "", metrics.values[i].name, metrics.values[i].value);
         strbuf_append_str(json, "}\n");
-        passed &= write_text_file_atomic(path->str, json->str) == 0;
+        passed &= metrics.valid && write_text_file_atomic(path->str, json->str) == 0;
         strbuf_free(json);
     }
     mem_free(durations); strbuf_free(path);
@@ -647,7 +678,7 @@ bool event_sim_render_execute(EventSimContext* context, UiContext* ui, SimEvent*
             read_metrics(context, ui, args, &metrics);
         if (passed && !strcmp(name, "snapshot_render_stats")) {
             auto* entry = checkpoint(context, text(args, "name"), true);
-            passed = entry != nullptr; if (passed) entry->metrics = metrics;
+            passed = entry != nullptr; if (passed) passed = entry->metrics.assign(metrics);
         } else if (passed) passed = compare_metrics(context, args, metrics);
     } else if (!strcmp(name, "animation_tick")) {
         auto* scheduler = ui->document->state ? ui->document->state->animation_scheduler : nullptr;

@@ -11,6 +11,7 @@ struct AnimationPropertyState {
     double weight, additive_weight;
     unsigned references, active;
     double root_delta[4], root_total[4];
+    double* extended; // four independent wide-value buffers, owned by this property
     bool root_motion;
 };
 struct AnimationPendingEvent {
@@ -28,9 +29,23 @@ struct AnimationMarkerState {
 };
 struct AnimationChannelState {
     double weight;
-    double reference[ANIMATION_VALUE_COMPONENTS];
+    double* reference; // points into the channel allocation
     bool has_reference;
 };
+static void animation_property_free(AnimationPropertyState* property) {
+    if (!property) return;
+    mem_free(property->extended);
+    mem_free(property);
+}
+static bool animation_value_copy(AnimationValue* target, const AnimationValue* source) {
+    double* extended = target->extended;
+    if (source->count > ANIMATION_VALUE_COMPONENTS && (!extended || !source->extended)) return false;
+    *target = *source;
+    target->extended = extended;
+    if (source->count > ANIMATION_VALUE_COMPONENTS)
+        memcpy(extended, source->extended, source->count * sizeof(double));
+    return true;
+}
 static constexpr unsigned ANIMATION_PROPERTY_CAPACITY = 1024;
 struct AnimationMixerState {
     void* owner;
@@ -76,7 +91,7 @@ static void animation_properties_prune(AnimationMixerState* mixer) {
         }
         animation_property_forget(mixer, property);
         *link = property->next;
-        mem_free(property);
+        animation_property_free(property);
         mixer->property_count--;
     }
 }
@@ -113,7 +128,7 @@ void animation_mixer_destroy(AnimationMixerState* mixer) {
         mixer->properties = property->next;
         animation_property_forget(mixer, property);
         if (property->active) mixer->ops.write(mixer->owner, property->identity, &property->base);
-        mem_free(property);
+        animation_property_free(property);
     }
     mem_free(mixer);
 }
@@ -125,6 +140,7 @@ static bool animation_channels_copy(const AnimationClipView& clip, const Animati
                                     AnimationChannelState** result) {
     *result = nullptr;
     bool custom = false;
+    size_t reference_components = 0;
     for (unsigned i = 0; i < clip.count; i++) {
         const auto blend = animation_channel_blend(clip, inputs, i);
         const auto& track = clip.channels[i].track;
@@ -133,6 +149,9 @@ static bool animation_channels_copy(const AnimationClipView& clip, const Animati
             return false;
         }
         if (blend.reference) {
+            if (track.components > ANIMATION_VALUE_COMPONENT_LIMIT ||
+                reference_components > SIZE_MAX - track.components) return false;
+            reference_components += track.components;
             for (unsigned c = 0; c < track.components; c++) {
                 if (!isfinite(blend.reference[c])) {
                     return false;
@@ -151,15 +170,20 @@ static bool animation_channels_copy(const AnimationClipView& clip, const Animati
     if (!custom) {
         return true;
     }
-    auto* channels = (AnimationChannelState*)mem_calloc(clip.count, sizeof(AnimationChannelState), MEM_CAT_RENDER);
+    size_t bytes = clip.count * sizeof(AnimationChannelState);
+    if (reference_components > (SIZE_MAX - bytes) / sizeof(double)) return false;
+    auto* channels = (AnimationChannelState*)mem_calloc(1, bytes + reference_components * sizeof(double), MEM_CAT_RENDER);
     if (!channels) {
         return false;
     }
+    double* references = (double*)((char*)channels + bytes);
     for (unsigned i = 0; i < clip.count; i++) {
         const auto blend = animation_channel_blend(clip, inputs, i);
         channels[i].weight = blend.weight;
         channels[i].has_reference = blend.reference != nullptr;
         if (blend.reference) {
+            channels[i].reference = references;
+            references += clip.channels[i].track.components;
             memcpy(channels[i].reference, blend.reference, clip.channels[i].track.components * sizeof(double));
             if (clip.channels[i].track.type == ANIMATION_QUATERNION) {
                 animation_quaternion_normalize(channels[i].reference);
@@ -217,7 +241,7 @@ AnimationActionState* animation_mixer_action(AnimationMixerState* mixer, const A
     unsigned root_channels[ANIMATION_ROOT_CHANNEL_LIMIT] = {};
     for (unsigned i = 0; i < clip.count; i++) {
         const auto& channel = clip.channels[i];
-        if (!animation_track_validate(channel.track) || channel.track.components > ANIMATION_VALUE_COMPONENTS) {
+        if (!animation_track_validate(channel.track) || channel.track.components > ANIMATION_VALUE_COMPONENT_LIMIT) {
             return nullptr;
         }
         if (channel.root_motion) {
@@ -241,11 +265,23 @@ AnimationActionState* animation_mixer_action(AnimationMixerState* mixer, const A
             if (mixer->property_count >= ANIMATION_PROPERTY_CAPACITY) { animation_properties_prune(mixer); return nullptr; }
             property = (AnimationPropertyState*)mem_calloc(1, sizeof(AnimationPropertyState), MEM_CAT_RENDER);
             if (!property) { animation_properties_prune(mixer); return nullptr; }
-            if (!mixer->ops.read(mixer->owner, channel.property, &property->base) ||
-                property->base.type != channel.track.type || property->base.count != channel.track.components) {
-                mem_free(property); animation_properties_prune(mixer); return nullptr;
+            unsigned components = channel.track.components;
+            if (components > ANIMATION_VALUE_COMPONENTS) {
+                property->extended = (double*)mem_calloc(4 * components, sizeof(double), MEM_CAT_RENDER);
+                if (!property->extended) { animation_property_free(property); animation_properties_prune(mixer); return nullptr; }
+                property->base.extended = property->extended;
+                property->sampled.extended = property->extended + components;
+                property->additive.extended = property->extended + components * 2;
+                property->applied.extended = property->extended + components * 3;
             }
-            property->identity = channel.property; property->applied = property->base;
+            property->base.count = components;
+            if (!mixer->ops.read(mixer->owner, channel.property, &property->base) ||
+                property->base.type != channel.track.type || property->base.count != components ||
+                (components > ANIMATION_VALUE_COMPONENTS && property->base.extended != property->extended)) {
+                animation_property_free(property); animation_properties_prune(mixer); return nullptr;
+            }
+            property->identity = channel.property;
+            animation_value_copy(&property->applied, &property->base);
             property->root_motion = channel.root_motion;
             if (channel.root_motion && channel.track.type == ANIMATION_QUATERNION) {
                 property->root_delta[3] = property->root_total[3] = 1;
@@ -304,9 +340,14 @@ static bool animation_property_activate(AnimationActionState* action, bool activ
         auto* property = action->bindings[i];
         if (!property->active) {
             AnimationValue base = {};
+            double wide[ANIMATION_VALUE_COMPONENT_LIMIT];
+            base.count = property->base.count;
+            base.extended = wide;
             if (!action->mixer->ops.read(action->mixer->owner, property->identity, &base) ||
-                base.type != property->base.type || base.count != property->base.count) return false;
-            property->base = property->applied = base;
+                base.type != property->base.type || base.count != property->base.count ||
+                (base.count > ANIMATION_VALUE_COMPONENTS && base.extended != wide)) return false;
+            animation_value_copy(&property->base, &base);
+            animation_value_copy(&property->applied, &base);
         }
     }
     bool valid = true;
@@ -315,7 +356,7 @@ static bool animation_property_activate(AnimationActionState* action, bool activ
         if (active) property->active++;
         else if (--property->active == 0) {
             valid = action->mixer->ops.write(action->mixer->owner, property->identity, &property->base) && valid;
-            property->applied = property->base;
+            animation_value_copy(&property->applied, &property->base);
         }
     }
     auto* mixer = action->mixer;
@@ -799,7 +840,7 @@ static bool animation_terminal_event(AnimationEventBatch* batch, const Animation
 
 static bool animation_value_equal(const AnimationValue& a, const AnimationValue& b) {
     return a.type == b.type && a.count == b.count && (a.type == ANIMATION_STRING ?
-        strcmp(a.text, b.text) == 0 : memcmp(a.numbers, b.numbers, a.count * sizeof(double)) == 0);
+        strcmp(a.text, b.text) == 0 : memcmp(animation_value_data(&a), animation_value_data(&b), a.count * sizeof(double)) == 0);
 }
 static bool animation_mixer_sample(AnimationMixerState* mixer, double delta, bool emit_timeline, bool absolute,
                                    bool extract_root_motion, bool admission_only = false) {
@@ -860,11 +901,17 @@ static bool animation_mixer_sample(AnimationMixerState* mixer, double delta, boo
     }
     bool valid = true;
     for (auto* property = mixer->properties; property; property = property->next) {
-        property->weight = property->additive_weight = 0; property->sampled = property->base;
-        property->additive = {}; property->additive.type = property->base.type; property->additive.count = property->base.count;
+        property->weight = property->additive_weight = 0;
+        animation_value_copy(&property->sampled, &property->base);
+        double* extended = property->additive.extended;
+        property->additive = {}; property->additive.extended = extended;
+        property->additive.type = property->base.type; property->additive.count = property->base.count;
+        if (extended) memset(extended, 0, property->base.count * sizeof(double));
         if (property->base.type == ANIMATION_QUATERNION) property->additive.numbers[3] = 1;
-        else if(property->base.type==ANIMATION_BOOLEAN||property->base.type==ANIMATION_STRING) property->additive=property->base;
+        else if(property->base.type==ANIMATION_BOOLEAN||property->base.type==ANIMATION_STRING)
+            animation_value_copy(&property->additive, &property->base);
     }
+    double wide[ANIMATION_VALUE_COMPONENT_LIMIT];
     for (unsigned index = 0; index < mixer->active_count && valid; index++) {
         auto* action = mixer->active[index];
         *(AnimationActionPlayback*)action = playback[index];
@@ -885,12 +932,15 @@ static bool animation_mixer_sample(AnimationMixerState* mixer, double delta, boo
             }
             track.ending_start = action->ending_start; track.ending_end = action->ending_end;
             auto* property = action->bindings[i];
-            AnimationValue value = property->base;
+            AnimationValue value = {};
+            value.extended = wide;
+            valid = animation_value_copy(&value, &property->base);
+            if (!valid) break;
             const char* text = nullptr;
-            valid = animation_track_sample(track, time, value.numbers, &text);
+            valid = animation_track_sample(track, time, animation_value_data(&value), &text);
             if (!valid) break;
             if (action->channels && action->channels[i].has_reference) {
-                valid = animation_value_reference_delta(track.type, value.numbers, action->channels[i].reference,
+                valid = animation_value_reference_delta(track.type, animation_value_data(&value), action->channels[i].reference,
                                                         track.components);
                 if (!valid) {
                     break;
@@ -899,12 +949,12 @@ static bool animation_mixer_sample(AnimationMixerState* mixer, double delta, boo
             if (track.type == ANIMATION_STRING) str_copy(value.text, sizeof(value.text), text, strlen(text));
             AnimationValue* accumulator = action->clip.additive ? &property->additive : &property->sampled;
             double* accumulated = action->clip.additive ? &property->additive_weight : &property->weight;
-            if (!*accumulated && !action->clip.additive) *accumulator = value;
+            if (!*accumulated && !action->clip.additive) valid = animation_value_copy(accumulator, &value);
             else if (value.type == ANIMATION_STRING) {
                 if ((action->clip.additive ? channel_weight : channel_weight / (*accumulated + channel_weight)) >= .5)
-                    *accumulator = value;
+                    valid = animation_value_copy(accumulator, &value);
             } else
-                valid = animation_value_mix(value.type, accumulator->numbers, value.numbers, value.count,
+                valid = animation_value_mix(value.type, animation_value_data(accumulator), animation_value_data(&value), value.count,
                                             action->clip.additive ? channel_weight
                                                                   : channel_weight / (*accumulated + channel_weight),
                                             action->clip.additive);
@@ -912,18 +962,21 @@ static bool animation_mixer_sample(AnimationMixerState* mixer, double delta, boo
         }
     }
     for (auto* property = mixer->properties; property && valid; property = property->next) if (property->active) {
-        AnimationValue value = property->sampled;
+        AnimationValue value = {};
+        value.extended = wide;
+        valid = animation_value_copy(&value, &property->sampled);
+        if (!valid) break;
         if (property->weight < 1) {
-            if (value.type == ANIMATION_STRING) { if (property->weight <= .5) value = property->base; }
-            else valid = animation_value_mix(value.type, value.numbers, property->base.numbers, value.count, 1 - property->weight);
+            if (value.type == ANIMATION_STRING) { if (property->weight <= .5) valid = animation_value_copy(&value, &property->base); }
+            else valid = animation_value_mix(value.type, animation_value_data(&value), animation_value_data(&property->base), value.count, 1 - property->weight);
         }
         if (property->additive_weight > 0) {
-            if (value.type == ANIMATION_STRING) value = property->additive;
-            else valid = valid && animation_value_mix(value.type, value.numbers, property->additive.numbers, value.count, 1, true);
+            if (value.type == ANIMATION_STRING) valid = animation_value_copy(&value, &property->additive);
+            else valid = valid && animation_value_mix(value.type, animation_value_data(&value), animation_value_data(&property->additive), value.count, 1, true);
         }
         if (valid && !animation_value_equal(value, property->applied)) {
             valid = mixer->ops.write(mixer->owner, property->identity, &value);
-            if (valid) property->applied = value;
+            if (valid) valid = animation_value_copy(&property->applied, &value);
         }
     }
     if (valid) {
@@ -1298,7 +1351,10 @@ AnimationMixerState* animation_mixer_clone(const AnimationMixerState* source, vo
     }
     // a binding may currently expose its animated value; retain the captured authored baseline when forking playback.
     for (auto* property = target->properties; property; property = property->next) {
-        property->base = animation_property(source, property->identity)->base;
+        if (!animation_value_copy(&property->base, &animation_property(source, property->identity)->base)) {
+            animation_mixer_destroy(target);
+            return nullptr;
+        }
     }
     if (!animation_mixer_update(target, 0, false, false)) {
         animation_mixer_destroy(target);

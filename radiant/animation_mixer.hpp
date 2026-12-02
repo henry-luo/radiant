@@ -1,15 +1,25 @@
 #pragma once
 #include "animation_value.hpp"
+#include "lib/scene3d_animation.h"
 #include <stdint.h>
 
 static constexpr unsigned ANIMATION_VALUE_COMPONENTS = 16;
+static constexpr unsigned ANIMATION_VALUE_COMPONENT_LIMIT = SCENE3D_ANIMATION_COMPONENT_LIMIT;
 static constexpr unsigned ANIMATION_CHANNEL_LIMIT = 1024;
 struct AnimationValue {
     double numbers[ANIMATION_VALUE_COMPONENTS];
     char text[256];
     unsigned count;
     AnimationValueType type;
+    // Wide vectors borrow storage from their owner; ordinary values remain inline.
+    double* extended;
 };
+inline double* animation_value_data(AnimationValue* value) {
+    return value->count > ANIMATION_VALUE_COMPONENTS ? value->extended : value->numbers;
+}
+inline const double* animation_value_data(const AnimationValue* value) {
+    return value->count > ANIMATION_VALUE_COMPONENTS ? value->extended : value->numbers;
+}
 static constexpr unsigned ANIMATION_MARKER_LIMIT = 64;
 static constexpr unsigned ANIMATION_EVENT_LIMIT = 256;
 static constexpr unsigned ANIMATION_MARKER_WORK_LIMIT = 65536;
@@ -26,6 +36,7 @@ struct AnimationTimelineEvent {
     double time, clip_time, iteration, direction, weight, detail;
 };
 struct AnimationBindingOps {
+    // For a wide read, count is the available capacity and extended is caller-owned.
     bool (*read)(void*, uint64_t, AnimationValue*);
     bool (*write)(void*, uint64_t, const AnimationValue*);
     void (*event)(void*, uint64_t action, const char* type, double detail);

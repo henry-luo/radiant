@@ -9,16 +9,50 @@
 #include "lib/strbuf.h"
 #include "scene3d_source.hpp"
 #include <float.h>
+#include <math.h>
+
+bool scene3d_blend_morph(const Scene3dGeometrySource* source, const float* weights, unsigned count,
+                         void* vertices, unsigned stride, unsigned position_offset, unsigned normal_offset) {
+    if (!source || !weights || !vertices || !source->deformation[2] || count != source->morph_count ||
+        stride < 3 * sizeof(float) || position_offset > stride - 3 * sizeof(float) ||
+        normal_offset > stride - 3 * sizeof(float) || position_offset % sizeof(float) ||
+        normal_offset % sizeof(float) || stride % sizeof(float) || (uintptr_t)vertices % alignof(float) ||
+        (position_offset < normal_offset + 3 * sizeof(float) &&
+         normal_offset < position_offset + 3 * sizeof(float))) return false;
+    auto* data = (char*)vertices;
+    for (unsigned v = 0; v < source->vertex_count; v++) {
+        memset(data + (size_t)v * stride + position_offset, 0, 3 * sizeof(float));
+        memset(data + (size_t)v * stride + normal_offset, 0, 3 * sizeof(float));
+    }
+    size_t components = (size_t)source->vertex_count * 3;
+    for (unsigned t = 0; t < count; t++) {
+        float weight = weights[t];
+        if (!isfinite(weight)) return false;
+        if (weight == 0) continue;
+        const float* positions = source->deformation[2] + t * components;
+        const float* normals = source->deformation[3] ? source->deformation[3] + t * components : nullptr;
+        for (unsigned v = 0; v < source->vertex_count; v++) {
+            auto* position = (float*)(data + (size_t)v * stride + position_offset);
+            auto* normal = (float*)(data + (size_t)v * stride + normal_offset);
+            for (unsigned c = 0; c < 3; c++) {
+                position[c] += weight * positions[v * 3 + c];
+                if (normals) normal[c] += weight * normals[v * 3 + c];
+                if (!isfinite(position[c]) || !isfinite(normal[c])) return false;
+            }
+        }
+    }
+    return true;
+}
 
 bool scene3d_read_geometry(DomElement *node, Pool *pool, Scene3dGeometrySource *source, char *diagnostic,
-                           size_t capacity, unsigned vertex_limit, unsigned index_limit) {
+                           size_t capacity, unsigned vertex_limit, unsigned index_limit, unsigned morph_target_limit) {
     auto fail = [&](const char* message) {
         str_copy(diagnostic, capacity, message, strlen(message));
         return false;
     };
     if (!node || !pool || !source)
         return fail("geometry source requires a node, pool and output");
-    if (!vertex_limit || vertex_limit > SCENE3D_GEOMETRY_VERTEX_LIMIT || !index_limit ||
+    if (!vertex_limit || vertex_limit > SCENE3D_GEOMETRY_VERTEX_LIMIT || !index_limit || !morph_target_limit ||
         index_limit > SCENE3D_GEOMETRY_VERTEX_LIMIT * 6)
         return fail("invalid geometry vertex budget");
     *source = {};
@@ -103,12 +137,17 @@ bool scene3d_read_geometry(DomElement *node, Pool *pool, Scene3dGeometrySource *
             return fail("point-sizes needs one positive number per vertex");
         }
     const char* deformation_keys[] = {"skin-indices", "skin-weights", "morph-positions", "morph-normals"};
+    // A separate total-component budget bounds wide targets without limiting each mesh to two.
+    unsigned per_target = vertex_limit * 3, maximum = SCENE3D_GEOMETRY_VERTEX_LIMIT * 6u;
+    unsigned morph_budget = morph_target_limit > maximum / per_target ? maximum : per_target * morph_target_limit;
     for (unsigned i = 0; i < 4; i++)
-        if (!scene3d_numbers(node, deformation_keys[i], pool, &source->deformation[i], &dc[i], vertex_limit * 6)) {
+        if (!scene3d_numbers(node, deformation_keys[i], pool, &source->deformation[i], &dc[i],
+                             i < 2 ? vertex_limit * 6 : morph_budget)) {
             return fail("invalid geometry deformation data");
         }
     unsigned nv = source->vertex_count, morph_size = nv * 3;
-    if ((dc[0] && dc[0] != nv * 4) || dc[0] != dc[1] || dc[2] % morph_size || dc[2] > morph_size * 2 ||
+    if ((dc[0] && dc[0] != nv * 4) || dc[0] != dc[1] || dc[2] % morph_size ||
+        dc[2] / morph_size > morph_target_limit ||
         (dc[3] && dc[3] != dc[2])) {
         return fail("invalid skin or morph component counts");
     }

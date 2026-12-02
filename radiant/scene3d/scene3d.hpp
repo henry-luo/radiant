@@ -88,9 +88,25 @@ struct Scene3dStats {
     NativeGlStats graphics;
     Scene3dRuntimeStats runtime;
     uint64_t projection_generation, snapshot_generation;
+    uint64_t projection_patches, patch_added_branches, patch_removed_branches, patch_definition_nodes;
+    uint64_t patch_draw_resources_acquired, patch_draw_resources_released;
+    uint64_t patch_shared_resources_acquired;
+    uint64_t patch_shared_vertex_arrays_acquired, patch_shared_vertex_arrays_retired;
+    uint64_t patch_geometry_edits, patch_geometry_consumers, patch_geometry_uploads;
+    uint64_t patch_geometry_rebindings, patch_geometry_resources_retired;
+    uint64_t patch_geometry_added, patch_geometry_removed;
+    uint64_t patch_shared_index_buffers_uploaded, patch_shared_index_buffers_retired;
+    uint64_t patch_material_edits, patch_material_consumers, patch_material_programs_retired;
+    uint64_t patch_material_added, patch_material_removed;
+    uint64_t patch_material_inline_texture_uploads, patch_material_inline_textures_retired;
+    uint64_t patch_texture_edits, patch_texture_materials, patch_texture_bindings, patch_texture_resources_retired;
+    uint64_t patch_texture_unused_variants_released;
+    uint64_t patch_texture_added, patch_texture_removed, patch_texture_renamed;
     uint64_t physics_compiles; // source compilations for the currently retained physics owner
-    uint64_t source_hashes; // visual source scans since the viewport was created
+    uint64_t source_attribute_scans;
+    uint64_t source_hashes, source_nodes_hashed; // uncached scans, and nodes hashed across both scan paths
     uint64_t projection_bytes, projection_reserved_bytes, snapshot_bytes;
+    uint64_t pose_world_compositions, pose_draw_transforms, pose_material_samples, pose_instance_uploads;
     uint32_t meshes, geometries, textures;
     uint32_t environment_builds;    // environment captures and prefilters since the viewport was created
     uint32_t shadow_passes;         // shadow maps rendered since the viewport was created
