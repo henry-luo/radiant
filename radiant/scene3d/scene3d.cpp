@@ -164,7 +164,7 @@ struct Scene3dMaterial {
     uint64_t pose_version;
     uint32_t sampled_generation;
     bool branch_local, sampled, animated;
-    float color[4], emissive[3]; // emissive is linear color times its intensity
+    float color[4], emissive[3], fresnel_rim[3]; // colors are linear
     float mtoon_shade[3], mtoon_shading[3]; // shade color, shift, boundary width and shift-map scale
     float pbr[2];                // standard materials: metalness, roughness
     // standard materials' maps (metalness in B and roughness in G; occlusion in R) and their strengths
@@ -2471,6 +2471,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         scene3d_fail(build->entry, "outdoor factors require a built-in material");
         return nullptr;
     }
+    if (scene3d_present(node, "fresnel-rim")) {
+        scene3d_fail(build->entry, "fresnel rim requires a physical material");
+        return nullptr;
+    }
     Scene3dShader* shader = (Scene3dShader*)pool_calloc(pool, sizeof(Scene3dShader));
     if (!shader)
         return nullptr;
@@ -2553,6 +2557,19 @@ static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene
             !(material->mtoon_shading[1] >= 0 && material->mtoon_shading[1] <= 1))
             return scene3d_fail(entry, "invalid MToon shading factors");
         memcpy(material->mtoon_shade, shade, 3 * sizeof(float));
+    }
+    if (scene3d_present(node, "fresnel-rim") && !material->physical)
+        return scene3d_fail(entry, "fresnel rim requires a physical material");
+    if (material->physical) {
+        bool present;
+        memset(material->fresnel_rim, 0, sizeof(material->fresnel_rim));
+        if (!scene3d_components(node, "fresnel-rim", material->fresnel_rim, 3, &present))
+            return scene3d_fail(entry, "invalid physical fresnel rim");
+        AnimationValue animated = {};
+        if (scene3d_animation_value(entry->animation, node, "fresnel-rim", &animated))
+            for (unsigned c = 0; c < 3; c++) material->fresnel_rim[c] = (float)animated.numbers[c];
+        for (float value : material->fresnel_rim)
+            if (!isfinite(value) || value < 0) return scene3d_fail(entry, "invalid physical fresnel rim");
     }
     if (!material->shader) {
         for (unsigned i = 0; i < SCENE_OUTDOOR_COUNT; i++) {
@@ -6203,6 +6220,9 @@ uniform float lambert, textured, opaque, light_count, display_blend;
 uniform float alpha_cutoff; // fragments of a masked material below it are cut out
 #endif
 uniform vec3 ambient, emissive;
+#ifdef PHYSICAL
+uniform vec3 fresnel_rim;
+#endif
 uniform sampler2D light_data;
 vec4 light_texel(int i, int field) { return texelFetch(light_data, ivec2((i % 4)*4+field, 16+i/4), 0); }
 vec2 light_dfg(vec2 uv) {
@@ -6558,6 +6578,8 @@ vec3 standard_light(vec3 base,vec3 emission) {
 #ifdef PHYSICAL
     color+=sheen_direct+sheen_indirect;
     color=color*(1.0-coat*F_Schlick(vec3(0.04),coat_dotNV))+(coat_direct+coat_indirect)*coat;
+    // add the view-facing rim in linear light before fog and HDR effects.
+    color+=fresnel_rim*pow(max(1.0-abs(dot(n,v)),0.0),3.0);
 #endif
     return color;
 }
@@ -9811,6 +9833,8 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
         return false;
     if (!material->physical)
         return true;
+    if (!scene3d_uniform(entry, program, "fresnel_rim", material->fresnel_rim, 3))
+        return false;
     const float* values = material->physical_values;
     float layers[] = {values[SCENE_COAT_FACTOR], values[SCENE_COAT_ROUGHNESS], values[SCENE_SHEEN_FACTOR],
                       values[SCENE_SHEEN_ROUGHNESS]};
@@ -10035,6 +10059,7 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
         add(mesh->bone_matrices, mesh->bone_count * sizeof(Scene3dMatrix));
     add(m->color, sizeof(m->color));
     add(m->emissive, sizeof(m->emissive));
+    add(m->fresnel_rim, sizeof(m->fresnel_rim));
     add(m->pbr, sizeof(m->pbr));
     add(m->mtoon_shade, sizeof(m->mtoon_shade));
     add(m->mtoon_shading, sizeof(m->mtoon_shading));

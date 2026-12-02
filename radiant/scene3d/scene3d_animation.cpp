@@ -272,6 +272,16 @@ static bool scene3d_animation_initial(DomElement* node, const char* property, An
                     value->numbers[i] = color[i];
                 return true;
             }
+    if (!strcmp(tag, "material") && !strcmp(property, "fresnel-rim")) {
+        float components[3] = {};
+        bool present;
+        if (!material_type || strcmp(material_type, "physical") ||
+            !scene3d_components(node, property, components, 3, &present)) return false;
+        value->type = ANIMATION_VECTOR;
+        value->count = 3;
+        for (unsigned i = 0; i < 3; i++) value->numbers[i] = components[i];
+        return true;
+    }
     bool emissive = !strcmp(tag, "material") && !strcmp(property, "emissive");
     bool background = !strcmp(tag, "scene") && !strcmp(property, "background");
     bool fog_color = !strcmp(tag, "fog") && !strcmp(property, "color");
