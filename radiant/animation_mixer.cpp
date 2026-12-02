@@ -1,11 +1,12 @@
 #include "animation_mixer.hpp"
 #include "lib/mem.h"
+#include "lib/mem_grow.hpp"
 #include "lib/str.h"
 #include <math.h>
 #include <string.h>
 
 struct AnimationPropertyState {
-    AnimationPropertyState* next;
+    AnimationPropertyState *next, *hash_next;
     uint64_t identity;
     AnimationValue base, sampled, additive, applied;
     double weight, additive_weight;
@@ -31,13 +32,13 @@ struct AnimationChannelState {
     double reference[ANIMATION_VALUE_COMPONENTS];
     bool has_reference;
 };
-static constexpr unsigned ANIMATION_PROPERTY_CAPACITY = 1024;
 struct AnimationMixerState {
     void* owner;
     AnimationBindingOps ops;
     AnimationActionState* actions;
     AnimationPropertyState* properties;
-    mutable AnimationPropertyState* property_cache[ANIMATION_PROPERTY_CAPACITY];
+    AnimationPropertyState** property_cache;
+    size_t property_cache_capacity;
     double time, time_scale;
     uint64_t next_identity, event_sequence, motion_epoch, sample_sequence;
     unsigned action_count, property_count;
@@ -46,25 +47,37 @@ struct AnimationMixerState {
     bool updating, dispatching, destroy_pending;
 };
 
-static AnimationPropertyState* animation_property(const AnimationMixerState* mixer, uint64_t identity) {
-    // dense bindings stay in the cache; sparse or colliding identities use the list.
-    auto& cached = mixer->property_cache[identity % ANIMATION_PROPERTY_CAPACITY];
-    if (cached && cached->identity == identity) {
-        return cached;
-    }
+// hash buckets grow with the live properties; bindings are not limited by the
+// size of a direct-mapped lookup cache, and colliding identities remain distinct.
+static bool animation_property_cache_grow(AnimationMixerState* mixer, size_t minimum) {
+    if (mixer->property_cache_capacity >= minimum) return true;
+    size_t capacity = 0;
+    if (!lam::grow_capacity(mixer->property_cache_capacity, minimum, (size_t)64, &capacity) ||
+        capacity > SIZE_MAX / sizeof(*mixer->property_cache)) return false;
+    auto** buckets = (AnimationPropertyState**)mem_calloc(capacity, sizeof(AnimationPropertyState*), MEM_CAT_RENDER);
+    if (!buckets) return false;
     for (auto* property = mixer->properties; property; property = property->next) {
-        if (property->identity == identity) {
-            cached = property;
-            return property;
-        }
+        size_t slot = property->identity % capacity;
+        property->hash_next = buckets[slot];
+        buckets[slot] = property;
     }
+    mem_free(mixer->property_cache);
+    mixer->property_cache = buckets;
+    mixer->property_cache_capacity = capacity;
+    return true;
+}
+static AnimationPropertyState* animation_property(const AnimationMixerState* mixer, uint64_t identity) {
+    if (!mixer->property_cache_capacity) return nullptr;
+    for (auto* property = mixer->property_cache[identity % mixer->property_cache_capacity];
+         property; property = property->hash_next)
+        if (property->identity == identity) return property;
     return nullptr;
 }
 static void animation_property_forget(AnimationMixerState* mixer, const AnimationPropertyState* property) {
-    auto& cached = mixer->property_cache[property->identity % ANIMATION_PROPERTY_CAPACITY];
-    if (cached == property) {
-        cached = nullptr;
-    }
+    if (!mixer->property_cache_capacity) return;
+    auto** slot = &mixer->property_cache[property->identity % mixer->property_cache_capacity];
+    while (*slot && *slot != property) slot = &(*slot)->hash_next;
+    if (*slot) *slot = property->hash_next;
 }
 static void animation_properties_prune(AnimationMixerState* mixer) {
     auto** link = &mixer->properties;
@@ -115,6 +128,7 @@ void animation_mixer_destroy(AnimationMixerState* mixer) {
         if (property->active) mixer->ops.write(mixer->owner, property->identity, &property->base);
         mem_free(property);
     }
+    mem_free(mixer->property_cache);
     mem_free(mixer);
 }
 static AnimationChannelBlend animation_channel_blend(const AnimationClipView& clip, const AnimationChannelBlend* inputs,
@@ -238,7 +252,10 @@ AnimationActionState* animation_mixer_action(AnimationMixerState* mixer, const A
     for (unsigned i = 0; i < clip.count; i++) {
         const auto& channel = clip.channels[i]; auto* property = animation_property(mixer, channel.property);
         if (!property) {
-            if (mixer->property_count >= ANIMATION_PROPERTY_CAPACITY) { animation_properties_prune(mixer); return nullptr; }
+            if (mixer->property_count == UINT_MAX ||
+                !animation_property_cache_grow(mixer, (size_t)mixer->property_count + 1)) {
+                animation_properties_prune(mixer); return nullptr;
+            }
             property = (AnimationPropertyState*)mem_calloc(1, sizeof(AnimationPropertyState), MEM_CAT_RENDER);
             if (!property) { animation_properties_prune(mixer); return nullptr; }
             if (!mixer->ops.read(mixer->owner, channel.property, &property->base) ||
@@ -251,6 +268,8 @@ AnimationActionState* animation_mixer_action(AnimationMixerState* mixer, const A
                 property->root_delta[3] = property->root_total[3] = 1;
             }
             property->next = mixer->properties; mixer->properties = property; mixer->property_count++;
+            size_t slot = property->identity % mixer->property_cache_capacity;
+            property->hash_next = mixer->property_cache[slot]; mixer->property_cache[slot] = property;
         } else if (property->base.type != channel.track.type || property->base.count != channel.track.components ||
                    property->root_motion != channel.root_motion) {
             animation_properties_prune(mixer); return nullptr;

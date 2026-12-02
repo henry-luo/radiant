@@ -1,0 +1,16 @@
+{"name":"Animation bindings grow beyond 1024","viewport":{"width":320,"height":240},"events":[
+ {"type":"scene","op":"seek","target":"#many-bindings","seconds":0},
+ {"type":"snapshot_surface","source":"scene","target":"#many-bindings","width":320,"height":240,"name":"rest"},
+ {"type":"scene","op":"seek","target":"#many-bindings","seconds":1},
+ {"type":"assert_surface","source":"scene","target":"#many-bindings","width":320,"height":240,"reference":"rest","count":{"min":200}},
+ {"type":"snapshot_render_stats","source":"animation","target":"#many-bindings","clip":"last","name":"action"},
+ {"type":"script","js":"document.querySelector('#first keyframe-track').setAttribute('values','0 0 0 0.3 0 0')"},
+ {"type":"scene","op":"snapshot","target":"#many-bindings","width":320,"height":240},
+ {"type":"assert_render_stats","source":"animation","target":"#many-bindings","clip":"last","fields":{"exists":1,"time":{"baseline":"action","eq":0}}},
+ {"type":"scene","op":"automatic","target":"#many-bindings","enabled":true},
+ {"type":"key_press","key":"p"},
+ {"type":"advance_time","ms":100,"steps":3},
+ {"type":"key_press","key":"i"},
+ {"type":"assert_script","js":"JSON.parse(document.getElementById('animation-state').textContent).clips.find(c=>c.clip==='last').time_scale===0"},
+ {"type":"release_surface","name":"rest"}
+]}

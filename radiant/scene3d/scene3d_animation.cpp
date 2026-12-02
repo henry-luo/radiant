@@ -45,7 +45,6 @@ struct Scene3dMotionController {
     int requested, playing;
 };
 static constexpr unsigned SCENE_MOTION_STATE_LIMIT = 64;
-static constexpr unsigned SCENE_ANIMATION_BINDING_LIMIT = 1024;
 static const char* scene3d_animation_commands_apply(void* owner, const void* payload);
 Scene3dAnimationClip* scene3d_animation_clip(Scene3dAnimationState* state, const char* name) {
     if (state && name) {
@@ -377,8 +376,10 @@ static Scene3dAnimationBinding* scene3d_animation_resolve(Scene3dAnimationState*
     DomNodeRef target = dom_node_ref(node);
     if (auto* binding = scene3d_animation_property(state, target, property))
         return binding;
-    if (state->binding_count >= SCENE_ANIMATION_BINDING_LIMIT)
+    if (state->binding_count == UINT_MAX) {
+        log_error("scene3d animation: binding identity capacity exhausted");
         return nullptr;
+    }
     if (!lam::pool_grow_array(state->pool, &state->bindings_by_identity, &state->binding_capacity,
                               (size_t)state->binding_count + 1, (size_t)8))
         return nullptr;
@@ -1051,7 +1052,8 @@ struct Scene3dAnimationMatch {
     const unsigned* channels;
 };
 static bool scene3d_animation_compatible(const Scene3dAnimationClip* clip, const Scene3dAnimationClip* before,
-                                         const unsigned* bindings, unsigned* mapping) {
+                                         const unsigned* bindings, size_t binding_count,
+                                         unsigned* heads, size_t head_count, unsigned* mapping) {
     if (!before || clip->autoplay != before->autoplay || clip->controlled != before->controlled) {
         return false;
     }
@@ -1060,10 +1062,11 @@ static bool scene3d_animation_compatible(const Scene3dAnimationClip* clip, const
     if (a.count != b.count || a.duration != b.duration || a.additive != b.additive) {
         return false;
     }
-    unsigned heads[SCENE_ANIMATION_BINDING_LIMIT + 1] = {}, next[SCENE3D_ANIMATION_TRACK_LIMIT];
+    memset(heads, 0, (size_t)head_count * sizeof(*heads));
+    unsigned next[SCENE3D_ANIMATION_TRACK_LIMIT];
     for (unsigned i = b.count; i > 0; i--) {
         uint64_t property = b.channels[i - 1].property;
-        if (!property || property > SCENE_ANIMATION_BINDING_LIMIT) {
+        if (!property || property >= head_count) {
             return false;
         }
         next[i - 1] = heads[property];
@@ -1071,10 +1074,12 @@ static bool scene3d_animation_compatible(const Scene3dAnimationClip* clip, const
     }
     for (unsigned i = 0; i < a.count; i++) {
         const auto& left = a.channels[i];
-        if (!left.property || left.property > SCENE_ANIMATION_BINDING_LIMIT || !bindings[left.property]) {
+        if (!left.property || left.property >= binding_count || !bindings[left.property]) {
             return false;
         }
-        unsigned property = bindings[left.property], index = heads[property];
+        unsigned property = bindings[left.property];
+        if (property >= head_count) return false;
+        unsigned index = heads[property];
         if (!index) {
             return false;
         }
@@ -1092,7 +1097,11 @@ static bool scene3d_animation_compatible(const Scene3dAnimationClip* clip, const
 static bool scene3d_animation_matches_build(Scene3dAnimationState* current, Scene3dAnimationState* previous,
                                             Scene3dAnimationMatch* matches, lam::ArrayList<unsigned>& channels,
                                             unsigned* count) {
-    unsigned bindings[SCENE_ANIMATION_BINDING_LIMIT + 1] = {};
+    lam::ArrayList<unsigned> bindings(MEM_CAT_RENDER, 0), heads(MEM_CAT_RENDER, 0);
+    size_t binding_count = (size_t)current->binding_count + 1, head_count = (size_t)previous->binding_count + 1;
+    if (!bindings.reserve(binding_count) || !heads.reserve(head_count)) return false;
+    for (size_t i = 0; i < binding_count; i++) if (!bindings.append(0)) return false;
+    for (size_t i = 0; i < head_count; i++) if (!heads.append(0)) return false;
     for (auto* target = current->bindings; target; target = target->next) {
         auto* source = scene3d_animation_property(previous, target->node, target->property);
         if (source) bindings[target->identity] = (unsigned)source->identity;
@@ -1110,7 +1119,8 @@ static bool scene3d_animation_matches_build(Scene3dAnimationState* current, Scen
         auto* before = scene3d_animation_clip(previous, clip->name);
         Scene3dAnimationMatch match = {clip, before, nullptr};
         unsigned indices[SCENE3D_ANIMATION_TRACK_LIMIT];
-        if (scene3d_animation_compatible(clip, before, bindings, indices)) {
+        if (scene3d_animation_compatible(clip, before, bindings.data(), binding_count,
+                                         heads.data(), head_count, indices)) {
             size_t offset = channels.size();
             for (unsigned c = 0; c < clip->action->clip.count; c++) {
                 if (!channels.append(indices[c])) {
@@ -1402,14 +1412,15 @@ static const char* scene3d_animation_commands_apply(void* owner, const void* pay
             return "animation commands: binding scratch allocation failed";
         }
     }
-    Scene3dAnimationBinding* by_identity[SCENE_ANIMATION_BINDING_LIMIT];
+    lam::ArrayList<Scene3dAnimationBinding*> by_identity(MEM_CAT_RENDER, 0);
+    if (!by_identity.reserve(bindings.size())) return "animation commands: binding scratch allocation failed";
     for (size_t i = 0; i < bindings.size(); i++) {
         bindings[i].next = i ? &bindings[i - 1] : nullptr;
-        by_identity[i] = &bindings[i];
+        if (!by_identity.append(&bindings[i])) return "animation commands: binding scratch allocation failed";
     }
     Scene3dAnimationState staged = *state;
     staged.bindings = bindings.empty() ? nullptr : &bindings[bindings.size() - 1];
-    staged.bindings_by_identity = by_identity;
+    staged.bindings_by_identity = by_identity.data();
     staged.quiet = true;
     staged.controllers = nullptr;
     const AnimationBindingOps silent = {scene3d_animation_read, scene3d_animation_write, nullptr,
