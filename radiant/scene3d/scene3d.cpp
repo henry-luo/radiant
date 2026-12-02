@@ -1610,7 +1610,9 @@ static bool scene3d_collect_definitions(Scene3dBuild* build, DomElement* node, u
     if (pose_binding != SCENE_POSE_SERVICES) {
         if (scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone") ||
             scene3d_tag(node, "motion-controller") || scene3d_tag(node, "physics") ||
-            scene3d_tag(node, "rigid-body") || scene3d_tag(node, "particle-emitter"))
+            scene3d_tag(node, "rigid-body") || scene3d_tag(node, "particle-emitter") ||
+            scene3d_audio_tag(node) || scene3d_present(node, "physics") ||
+            scene3d_present(node, "physics-body"))
             pose_binding = SCENE_POSE_SERVICES;
         else if (scene3d_tag(node, "environment"))
             pose_binding = SCENE_POSE_ENVIRONMENT;
@@ -5021,7 +5023,7 @@ static bool scene3d_refresh_instance_data(Scene3dEntry* entry, DomElement* node,
     return true;
 }
 static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool projected,
-                                bool trusted, bool animation_changed) {
+                                bool trusted, bool animation_changed, bool refresh_bind) {
     // share the ownership index across the source and bone checks for this pose.
     DomNodeValidationScope owners(root->doc);
     Scene3dProjection* p = &entry->projection;
@@ -5123,12 +5125,24 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             Scene3dMatrix inverse_mesh;
             if (!scene3d_inverse_affine(mesh->world, &inverse_mesh))
                 return false;
+            bool bind_refreshed = false;
             for (unsigned bone = 0; bone < mesh->bone_count; bone++) {
                 DomNode* source = dom_node_ref_validate(root->doc, mesh->bones[bone]);
                 Scene3dMatrix bone_world;
                 bool visible;
-                if (!source || !source->is_element() ||
-                    !scene3d_world(entry, source->as_element(), &bone_world, &visible))
+                if (!source || !source->is_element())
+                    return false;
+                // derived binds follow authored edits without incorporating the animated pose.
+                if (refresh_bind && !mesh->authored_bind[bone]) {
+                    if (!bind_refreshed &&
+                        !scene3d_world(entry, node->as_element(), &mesh->bind_matrix, &visible, true))
+                        return false;
+                    bind_refreshed = true;
+                    if (!scene3d_world(entry, source->as_element(), &bone_world, &visible, true) ||
+                        !scene3d_inverse_affine(bone_world, &mesh->inverse_bind[bone]))
+                        return false;
+                }
+                if (!scene3d_world(entry, source->as_element(), &bone_world, &visible))
                     return false;
                 // attached skinning converts the current bone world pose back into this mesh's local frame.
                 mesh->bone_matrices[bone] = scene3d_multiply(
@@ -11018,7 +11032,10 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     const bool trusted_pose = !reproject && entry->snapshot &&
         (entry->mutation_epoch == root->doc->mutation_epoch || camera_only || attribute_scope ||
          (source_valid && scan.trust_layers));
-    bool valid_pose = pose_changed ? scene3d_refresh_pose(entry, root, reproject, trusted_pose, animation_changed)
+    // a rejected frame can leave derived binds partially updated, even if transforms are restored.
+    bool refresh_bind = !reproject && (keys.transforms != entry->transform_key || !entry->snapshot);
+    bool valid_pose = pose_changed ? scene3d_refresh_pose(entry, root, reproject, trusted_pose,
+                                                          animation_changed, refresh_bind)
                                    : scene3d_refresh_dynamic(entry, root, true);
     if (!valid_pose) {
         // camera-only refresh must preserve the same validation diagnostic as full projection.
