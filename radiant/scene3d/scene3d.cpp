@@ -314,7 +314,7 @@ struct Scene3dProjection {
     int mesh_count, mesh_capacity;
     Scene3dLod** lods;
     int lod_count, lod_capacity;
-    bool frustum_culling, binds_authored_pose;
+    bool frustum_culling, requires_pose_projection;
     NativeGlResource identity;
     NativeGlResource* resources;
     int resource_count, resource_capacity;
@@ -1209,13 +1209,13 @@ static bool scene3d_collect_definitions(Scene3dBuild* build, DomElement* node, u
         return scene3d_fail(build->entry, "scene hierarchy quota exceeded");
     Scene3dDefinition* d = &build->definitions[build->definition_count++];
     d->source = node;
-    // bind matrices and simulation sources can depend on their authored ancestor transforms.
-    auto& binds_pose = build->entry->projection.binds_authored_pose;
+    // these services can bind authored ancestor transforms and require a full projection.
+    auto& binds_pose = build->entry->projection.requires_pose_projection;
     if (!binds_pose)
-        binds_pose = scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone") ||
-                     scene3d_tag(node, "motion-controller") ||
+        binds_pose = scene3d_tag(node, "motion-controller") || scene3d_audio_tag(node) ||
                      scene3d_tag(node, "physics") || scene3d_tag(node, "rigid-body") ||
-                     scene3d_tag(node, "particle-emitter") || scene3d_tag(node, "environment");
+                     scene3d_tag(node, "particle-emitter") || scene3d_tag(node, "environment") ||
+                     scene3d_present(node, "physics") || scene3d_present(node, "physics-body");
     if (!scene3d_validate_text_attributes(build->entry, node))
         return false;
     const char* id = scene3d_text(node, "id");
@@ -3805,7 +3805,7 @@ static bool scene3d_refresh_instance_data(Scene3dEntry* entry, DomElement* node,
     mesh->instance_hash = hash;
     return true;
 }
-static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool projected) {
+static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool projected, bool refresh_bind) {
     // share the ownership index across the source and bone checks for this pose.
     DomNodeValidationScope owners(root->doc);
     Scene3dProjection* p = &entry->projection;
@@ -3896,12 +3896,24 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             Scene3dMatrix inverse_mesh;
             if (!scene3d_inverse_affine(mesh->world, &inverse_mesh))
                 return false;
+            bool bind_refreshed = false;
             for (unsigned bone = 0; bone < mesh->bone_count; bone++) {
                 DomNode* source = dom_node_ref_validate(root->doc, mesh->bones[bone]);
                 Scene3dMatrix bone_world;
                 bool visible;
-                if (!source || !source->is_element() ||
-                    !scene3d_world(entry, source->as_element(), &bone_world, &visible))
+                if (!source || !source->is_element())
+                    return false;
+                // derived binds follow authored edits without incorporating the animated pose.
+                if (refresh_bind && !mesh->authored_bind[bone]) {
+                    if (!bind_refreshed &&
+                        !scene3d_world(entry, node->as_element(), &mesh->bind_matrix, &visible, true))
+                        return false;
+                    bind_refreshed = true;
+                    if (!scene3d_world(entry, source->as_element(), &bone_world, &visible, true) ||
+                        !scene3d_inverse_affine(bone_world, &mesh->inverse_bind[bone]))
+                        return false;
+                }
+                if (!scene3d_world(entry, source->as_element(), &bone_world, &visible))
                     return false;
                 // attached skinning converts the current bone world pose back into this mesh's local frame.
                 mesh->bone_matrices[bone] = scene3d_multiply(
@@ -7091,7 +7103,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         unsigned count = 0;
         reproject = !scene3d_hash_source(root, &source_key, &count, 0, true, &keys) || !entry->projection.pool ||
                     entry->mutation_epoch == DOM_MUTATION_EPOCH_UNSTAMPED || source_key != entry->source_key ||
-                    (entry->projection.binds_authored_pose && keys.transforms != entry->transform_key);
+                    (entry->projection.requires_pose_projection && keys.transforms != entry->transform_key);
     }
     if (reproject && !scene3d_compile(entry, root, ui, width / height, pixel_width, pixel_height)) {
         scene3d_projection_destroy(entry);
@@ -7112,7 +7124,9 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
                         entry->animated_generation != scene3d_animation_generation(entry->animation) ||
                         entry->physical_generation != scene3d_physics_generation(entry->physics) ||
                         entry->particle_generation != scene3d_particles_generation(entry->particles);
-    bool valid_pose = pose_changed ? scene3d_refresh_pose(entry, root, reproject)
+    // a rejected frame can leave derived binds partially updated, even if transforms are restored.
+    bool refresh_bind = !reproject && (keys.transforms != entry->transform_key || !entry->snapshot);
+    bool valid_pose = pose_changed ? scene3d_refresh_pose(entry, root, reproject, refresh_bind)
                                    : scene3d_refresh_dynamic(entry, root, true);
     if (!valid_pose) {
         // camera-only refresh must preserve the same validation diagnostic as full projection.
