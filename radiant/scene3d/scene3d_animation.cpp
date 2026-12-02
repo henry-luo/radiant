@@ -1324,6 +1324,9 @@ bool scene3d_animation_matches(Scene3dAnimationState* state, DomElement* root) {
 uint64_t scene3d_animation_generation(Scene3dAnimationState* state) {
     return state ? state->generation : 0;
 }
+double scene3d_animation_time(Scene3dAnimationState* state) {
+    return state && state->mixer ? animation_mixer_time(state->mixer) : -1;
+}
 void scene3d_animation_follow_rebuild(Scene3dAnimationState* state, DomNode* old_root, DomNode* new_root) {
     if (!state)
         return;

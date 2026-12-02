@@ -1,0 +1,108 @@
+{
+  "name": "Shadow cadence updates after interval and rewind",
+  "viewport": {
+    "width": 600,
+    "height": 400
+  },
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "name": "initial"
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0.1
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "fields": {
+        "shadow_passes": {
+          "baseline": "initial",
+          "eq": 0
+        }
+      }
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0.3
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "fields": {
+        "shadow_passes": {
+          "baseline": "initial",
+          "min": 1
+        }
+      }
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "name": "after"
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0.05
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "fields": {
+        "shadow_passes": {
+          "baseline": "after",
+          "min": 1
+        }
+      }
+    }
+  ]
+}

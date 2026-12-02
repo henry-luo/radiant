@@ -4,8 +4,20 @@
 static const char* scene3d_outdoor_vertex = R"GLSL(
 uniform vec4 wind_params; // displacement, reference height, spatial frequency, authored phase
 uniform float wind_direction;
+uniform vec3 wind_gust; // profile, lateral ratio, flutter amplitude
 void outdoor_vertex(inout vec3 p,inout vec3 n,inout vec3 t,mat4 world) {
     if(wind_params.x<=0.0) return;
+    if(wind_gust.x>0.5) {
+        float phase=dot(world[3].xz,vec2(0.37,0.22))*wind_params.z;
+        float time=wind_params.w/1.25;
+        float height=wind_gust.x==2.0?max(p.y,0.0)/wind_params.y:min(1.0,p.y/wind_params.y);
+        float wave=sin(time*1.25+phase)+0.36*sin(time*2.17+phase*1.47);
+        float flutter=wind_gust.x==3.0?sin(time*4.3+p.x*13.0+p.z*17.0)*wind_gust.z*clamp(uv.y,0.0,1.0):0.0;
+        p.x+=wave*height*wind_params.x+flutter*0.45;
+        p.z+=cos(time*0.93+phase)*height*wind_params.x*wind_gust.y;
+        p.y+=flutter;
+        return;
+    }
     vec2 direction=vec2(cos(wind_direction),sin(wind_direction));
     float phase=wind_params.w+dot(world[3].xz,vec2(0.73,0.41))*wind_params.z;
     float height=max(p.y,0.0)/wind_params.y;

@@ -212,7 +212,7 @@ struct NativeGlSlot {
     NativeGlAttribute attributes[16];
     unsigned attribute_count;
     NativeGlResource indices;
-    bool initialized, webgl, immutable, hdr, resolve_dirty, top_down;
+    bool initialized, webgl, immutable, hdr, resolve_dirty, top_down, sampled_depth;
     // a published target's fences: producer to presenter, and the presenter's last draw back
     GLsync produced, consumed;
     uint64_t publication;  // advances with every publication of the target
@@ -893,7 +893,8 @@ void native_gl_release(NativeGlContext* context, NativeGlResource resource) {
             case NATIVE_GL_TARGET:
                 gl.DeleteFramebuffers(1, &slot.name); gl.DeleteFramebuffers(1, &slot.resolve);
                 if (slot.hdr) gl.DeleteTextures(1,&slot.color);else gl.DeleteRenderbuffers(1, &slot.color);
-                gl.DeleteRenderbuffers(1, &slot.depth);
+                if (slot.sampled_depth) gl.DeleteTextures(1, &slot.depth);
+                else gl.DeleteRenderbuffers(1, &slot.depth);
                 gl.DeleteTextures(1, &slot.texture);
                 if (slot.produced) gl.DeleteSync(slot.produced);
                 if (slot.consumed) gl.DeleteSync(slot.consumed);
@@ -1188,7 +1189,8 @@ bool native_gl_data_texture_update(NativeGlContext* context, NativeGlResource te
 #endif
 }
 
-NativeGlResource native_gl_target(NativeGlContext* context, unsigned width, unsigned height, unsigned samples, bool hdr) {
+NativeGlResource native_gl_target(NativeGlContext* context, unsigned width, unsigned height, unsigned samples, bool hdr,
+                                  bool sampled_depth) {
 #ifdef NATIVE_GL_ENABLED
     NativeGlScope scope(context);
     if (!scope.valid || !width || !height || width > GL_DIMENSION_LIMIT || height > GL_DIMENSION_LIMIT || samples > 4) {
@@ -1200,7 +1202,7 @@ NativeGlResource native_gl_target(NativeGlContext* context, unsigned width, unsi
     NativeGlSlot* slot = native_gl_allocate(context, NATIVE_GL_TARGET,
         (size_t)width * height * ((color_bytes+4u)*samples+color_bytes));
     if (!slot) return {};
-    slot->width = width; slot->height = height; slot->samples = samples;slot->hdr=hdr;
+    slot->width = width; slot->height = height; slot->samples = samples;slot->hdr=hdr;slot->sampled_depth=sampled_depth;
     gl.GenFramebuffers(1, &slot->name); gl.BindFramebuffer(GL_FRAMEBUFFER, slot->name);
     if (hdr) {
         // retain individual radiance samples: tone mapping and MSAA resolution do not commute.
@@ -1212,9 +1214,15 @@ NativeGlResource native_gl_target(NativeGlContext* context, unsigned width, unsi
         gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_SRGB8_ALPHA8, width, height);
         gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, slot->color);
     }
-    gl.GenRenderbuffers(1, &slot->depth); gl.BindRenderbuffer(GL_RENDERBUFFER, slot->depth);
-    gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width, height);
-    gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, slot->depth);
+    if (sampled_depth) {
+        gl.GenTextures(1, &slot->depth); gl.BindTexture(GL_TEXTURE_2D_MULTISAMPLE, slot->depth);
+        gl.TexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, GL_DEPTH24_STENCIL8, width, height, GL_TRUE);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, slot->depth, 0);
+    } else {
+        gl.GenRenderbuffers(1, &slot->depth); gl.BindRenderbuffer(GL_RENDERBUFFER, slot->depth);
+        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width, height);
+        gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, slot->depth);
+    }
     bool complete = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     gl.GenFramebuffers(1, &slot->resolve); gl.BindFramebuffer(GL_FRAMEBUFFER, slot->resolve);
     gl.GenTextures(1, &slot->texture); gl.BindTexture(GL_TEXTURE_2D, slot->texture);
@@ -1547,14 +1555,16 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
                 binding.kind == NATIVE_GL_BIND_FLOAT ? slot->layered == NATIVE_GL_LAYERS_FLOAT :
                 binding.kind == NATIVE_GL_BIND_TARGET ? slot->layered == NATIVE_GL_LAYERS_NONE && slot->initialized :
                 binding.kind == NATIVE_GL_BIND_MULTISAMPLE ? slot->hdr && slot->initialized :
+                binding.kind == NATIVE_GL_BIND_DEPTH_MULTISAMPLE ? slot->sampled_depth && slot->initialized :
                 binding.kind == NATIVE_GL_BIND_SHADOW && (slot->layered == NATIVE_GL_LAYERS_DEPTH || slot->layered == NATIVE_GL_LAYERS_DEPTH_CUBE)));
         if (!matches) { native_gl_error(context, "draw binding names a missing or mismatched texture"); return false; }
         // sampling the target being drawn into is a feedback loop with undefined results
         if (!texture && slot->id == context->drawing) { native_gl_error(context, "draw samples its own target"); return false; }
         // resolve only after the producer has finished; later passes share the same completed color.
         if (binding.kind==NATIVE_GL_BIND_TARGET && slot->resolve_dirty) native_gl_resolve(context,slot);
-        names[i] = texture ? slot->name : binding.kind==NATIVE_GL_BIND_MULTISAMPLE?slot->color:slot->texture;
-        targets[i] = binding.kind==NATIVE_GL_BIND_MULTISAMPLE?GL_TEXTURE_2D_MULTISAMPLE:
+        names[i] = texture ? slot->name : binding.kind==NATIVE_GL_BIND_MULTISAMPLE?slot->color:
+            binding.kind==NATIVE_GL_BIND_DEPTH_MULTISAMPLE?slot->depth:slot->texture;
+        targets[i] = binding.kind==NATIVE_GL_BIND_MULTISAMPLE || binding.kind==NATIVE_GL_BIND_DEPTH_MULTISAMPLE ? GL_TEXTURE_2D_MULTISAMPLE:
             binding.kind == NATIVE_GL_BIND_CUBE || slot->layered == NATIVE_GL_LAYERS_DEPTH_CUBE ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
     }
     uint32_t maximum = draw->count - 1;
@@ -1607,7 +1617,10 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
     // display-space blends must not linearize the encoded destination during this draw.
     bool restore_srgb = draw->display_blend && gl.IsEnabled(GL_FRAMEBUFFER_SRGB);
     if (restore_srgb) gl.Disable(GL_FRAMEBUFFER_SRGB);
-    if (draw->transparent) { gl.Enable(GL_BLEND); gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
+    if (draw->transparent) {
+        gl.Enable(GL_BLEND);
+        gl.BlendFuncSeparate(GL_ONE, draw->additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
     else gl.Disable(GL_BLEND);
     gl.DepthMask(draw->transparent ? GL_FALSE : GL_TRUE);
     // A biased depth prepass hides rear wireframe edges without painting an artificial surface color.

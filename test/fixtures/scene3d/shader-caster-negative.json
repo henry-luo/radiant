@@ -1,0 +1,18 @@
+{
+  "name": "Invalid shadow cull distance",
+  "viewport": {
+    "width": 600,
+    "height": 400
+  },
+  "events": [
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "success": false,
+      "diagnostic": "invalid shadow cull distance"
+    }
+  ]
+}

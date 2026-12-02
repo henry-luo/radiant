@@ -62,6 +62,35 @@ inline Scene3dMatrix scene3d_multiply(const Scene3dMatrix& a, const Scene3dMatri
                 m.v[c * 4 + r] += a.v[k * 4 + r] * b.v[c * 4 + k];
     return m;
 }
+// Projection matrices include perspective and viewbox framing. Invert with
+// partial pivoting in double precision so depth reconstruction handles both.
+inline bool scene3d_inverse(const Scene3dMatrix& matrix, Scene3dMatrix* inverse) {
+    double rows[4][8] = {};
+    for (unsigned r = 0; r < 4; r++) {
+        for (unsigned c = 0; c < 4; c++) rows[r][c] = matrix.v[c * 4 + r];
+        rows[r][4 + r] = 1;
+    }
+    for (unsigned c = 0; c < 4; c++) {
+        unsigned pivot = c;
+        for (unsigned r = c + 1; r < 4; r++)
+            if (fabs(rows[r][c]) > fabs(rows[pivot][c])) pivot = r;
+        if (!isfinite(rows[pivot][c]) || fabs(rows[pivot][c]) < 1e-15) return false;
+        if (pivot != c) for (unsigned i = 0; i < 8; i++) {
+            double tmp = rows[c][i]; rows[c][i] = rows[pivot][i]; rows[pivot][i] = tmp;
+        }
+        double divisor = rows[c][c];
+        for (unsigned i = 0; i < 8; i++) rows[c][i] /= divisor;
+        for (unsigned r = 0; r < 4; r++) if (r != c) {
+            double factor = rows[r][c];
+            for (unsigned i = 0; i < 8; i++) rows[r][i] -= factor * rows[c][i];
+        }
+    }
+    for (unsigned r = 0; r < 4; r++) for (unsigned c = 0; c < 4; c++) {
+        inverse->v[c * 4 + r] = (float)rows[r][4 + c];
+        if (!isfinite(inverse->v[c * 4 + r])) return false;
+    }
+    return true;
+}
 inline bool scene3d_inverse_affine(const Scene3dMatrix& matrix, Scene3dMatrix* inverse) {
     if (matrix.v[3] != 0 || matrix.v[7] != 0 || matrix.v[11] != 0 || matrix.v[15] != 1)
         return false;
