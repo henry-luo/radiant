@@ -67,7 +67,7 @@ static constexpr unsigned SCENE_ENV_SIZE = 256, SCENE_ENV_LODS = 11, SCENE_ENV_L
 // Shader materials (SH1–SH3): Lambda-authored GLSL bodies behind a host prefix. A uniform name stays
 // short enough for its animation path `uniforms.<name>` to fit a playback binding.
 static constexpr unsigned SCENE_SHADER_UNIFORM_LIMIT = 32, SCENE_SHADER_SAMPLER_LIMIT = 8,
-                          SCENE_SHADER_VALUE_LIMIT = 256, SCENE_SHADER_NAME_LIMIT = 23, SCENE_SHADER_PROGRAM_LIMIT = 32,
+                          SCENE_SHADER_VALUE_LIMIT = 256, SCENE_SHADER_NAME_LIMIT = 23,
                           SCENE_INSTANCE_DATA_LIMIT = 6;
 // GPU simulations (SH5): per scene, variables per simulation, records per variable, and the fixed
 // steps one frame may take before a far-behind simulation resynchronizes with its time
@@ -167,8 +167,8 @@ struct Scene3dShader {
     const char *vertex, *fragment; // borrowed from the material element during projection only
     Scene3dShaderUniform* uniforms;
     unsigned uniform_count;
-    NativeGlResource validated_programs[SCENE_SHADER_PROGRAM_LIMIT];
-    unsigned validated_program_count;
+    NativeGlResource* validated_programs;
+    size_t validated_program_count, validated_program_capacity;
     bool alpha_to_coverage, shadow_input, shadow_caster, additive;
 };
 enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHADER };
@@ -401,8 +401,8 @@ struct Scene3dEntry {
     bool shadow_cubes[SCENE_SHADOW_LIMIT];
     uint64_t shadow_keys[SCENE_SHADOW_LIMIT], shadow_frame_keys[SCENE_SHADOW_LIMIT];
     double shadow_times[SCENE_SHADOW_LIMIT];
-    Scene3dShaderProgram shader_programs[SCENE_SHADER_PROGRAM_LIMIT];
-    unsigned shader_program_count;
+    Scene3dShaderProgram* shader_programs;
+    size_t shader_program_count, shader_program_capacity;
     Scene3dSimulation* simulations[SCENE_SIMULATION_LIMIT];
     unsigned simulation_count;
     NativeGlResource fullscreen_buffer, fullscreen_triangle; // one full-screen triangle for every pass
@@ -2185,16 +2185,21 @@ static NativeGlResource scene3d_cached_program(Scene3dEntry* entry, const char* 
                                                const char* label) {
     uint64_t key = hash_fnv1a_64_extend_cstr(hash_fnv1a_64_extend_cstr(HASH_FNV1A_64_OFFSET_BASIS, vertex), fragment);
     NativeGlResource program = {};
-    for (unsigned i = 0; i < entry->shader_program_count && !program.id; i++)
+    for (size_t i = 0; i < entry->shader_program_count && !program.id; i++)
         if (entry->shader_programs[i].key == key) {
             entry->shader_programs[i].generation = entry->projection_generation + 1;
             program = entry->shader_programs[i].program;
         }
-    if (!program.id && entry->shader_program_count >= SCENE_SHADER_PROGRAM_LIMIT)
-        scene3d_fail(entry, "shader program quota exceeded");
-    else if (!program.id) {
+    if (!program.id) {
         program = native_gl_program(entry->graphics, vertex, fragment);
         if (program.id) {
+            if (entry->shader_program_count == SIZE_MAX ||
+                !lam::mem_grow_array(&entry->shader_programs, &entry->shader_program_capacity,
+                    entry->shader_program_count + 1, (size_t)8, MEM_CAT_RENDER)) {
+                native_gl_release(entry->graphics, program);
+                scene3d_fail(entry, "shader program cache allocation failed");
+                return {};
+            }
             entry->shader_programs[entry->shader_program_count++] = {key, entry->projection_generation + 1, program};
             entry->stats.shader_links++;
         } else {
@@ -2236,22 +2241,28 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
     if (shader->shadow_caster) host[host_count++] = "scene_shadow_pass";
     // a material's bindings are shared by its draws; validate each linked variant once per projection.
     bool validated = false;
-    for (unsigned i = 0; i < shader->validated_program_count; i++)
+    for (size_t i = 0; i < shader->validated_program_count; i++)
         if (shader->validated_programs[i].id == program.id) { validated = true; break; }
     if (program.id && !validated) {
         if (!scene3d_shader_validate(build, shader->uniforms, shader->uniform_count, program, host,
                                      host_count, shader->shadow_input, shader->shadow_caster))
             return {};
-        if (shader->validated_program_count < SCENE_SHADER_PROGRAM_LIMIT)
-            shader->validated_programs[shader->validated_program_count++] = program;
+        // a shared material may compile more variants than one scene previously allowed.
+        if (shader->validated_program_count == SIZE_MAX ||
+            !lam::pool_grow_array(entry->projection.pool, &shader->validated_programs,
+                &shader->validated_program_capacity, shader->validated_program_count + 1, (size_t)4)) {
+            scene3d_fail(entry, "shader validation cache allocation failed");
+            return {};
+        }
+        shader->validated_programs[shader->validated_program_count++] = program;
     }
     if (program.id && shader->shadow_input && !scene3d_shadow_blank(entry)) return {};
     return program;
 }
 // programs the finished projection no longer uses are released; a failed one keeps them all
 static void scene3d_shader_prune(Scene3dEntry* entry) {
-    unsigned kept = 0;
-    for (unsigned i = 0; i < entry->shader_program_count; i++) {
+    size_t kept = 0;
+    for (size_t i = 0; i < entry->shader_program_count; i++) {
         if (entry->shader_programs[i].generation == entry->projection_generation)
             entry->shader_programs[kept++] = entry->shader_programs[i];
         else
@@ -4155,6 +4166,7 @@ static void scene3d_entry_destroy(Scene3dEntry* entry) {
     }
     native_gl_destroy(entry->graphics);
     mem_free(entry->mapped_programs);
+    mem_free(entry->shader_programs);
     mem_free(entry->environment_path);
     mem_free(entry);
 }
@@ -4574,7 +4586,10 @@ void scene3d_context_lost(DomElement* root) {
         e->shadow_frame_keys[s] = 0;
         e->shadow_times[s] = 0;
     }
-    e->shader_program_count = 0;
+    mem_free(e->shader_programs);
+    e->shader_programs = nullptr;
+    e->shader_program_count = e->shader_program_capacity = 0;
+    e->stats.shader_programs = 0;
     for (auto* group : {e->post_linear, e->post_blur, e->post_display, e->post_aux, e->post_programs})
         for (unsigned i = 0; i < (group == e->post_programs ? 4u : 2u); i++)
             group[i] = {};
@@ -5587,10 +5602,10 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
     scene3d_projection_destroy(entry);
     entry->diagnostic[0] = 0;
     // failed attempts must not mark unused programs as members of the next committed projection.
-    unsigned retained_programs = entry->shader_program_count;
+    size_t retained_programs = entry->shader_program_count;
     for (auto* choice = entry->lod_choices; choice; choice = choice->next)
         choice->used = false;
-    for (unsigned i = 0; i < retained_programs; i++)
+    for (size_t i = 0; i < retained_programs; i++)
         entry->shader_programs[i].generation = 0;
     if (!scene3d_prepare_services(entry, root, !ui->export_native_graphics))
         return false;

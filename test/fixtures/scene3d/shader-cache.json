@@ -1,0 +1,221 @@
+{
+  "name": "Shader caches grow past 32 and retain their lifecycle",
+  "viewport": {
+    "width": 640,
+    "height": 430
+  },
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#unique-cache",
+      "width": 320,
+      "height": 400,
+      "different_from_pixel": [
+        0,
+        0
+      ],
+      "count": {
+        "min": 1000
+      }
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#unique-cache",
+      "fields": {
+        "shader_programs": {
+          "eq": 81
+        },
+        "shader_links": {
+          "eq": 81
+        }
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shared-cache",
+      "width": 320,
+      "height": 400,
+      "different_from_pixel": [
+        0,
+        0
+      ],
+      "count": {
+        "min": 1000
+      }
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#shared-cache",
+      "fields": {
+        "shader_programs": {
+          "eq": 80
+        },
+        "shader_links": {
+          "eq": 80
+        }
+      }
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#unique-cache",
+      "name": "first"
+    },
+    {
+      "type": "click",
+      "target": {
+        "selector": "#next"
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#unique-cache",
+      "width": 320,
+      "height": 400,
+      "different_from_pixel": [
+        0,
+        0
+      ],
+      "count": {
+        "min": 1000
+      }
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#unique-cache",
+      "fields": {
+        "shader_programs": {
+          "eq": 81
+        },
+        "shader_links": {
+          "baseline": "first",
+          "eq": 40
+        }
+      }
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#unique-cache",
+      "name": "second"
+    },
+    {
+      "type": "click",
+      "target": {
+        "selector": "#break"
+      }
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#unique-cache",
+      "width": 320,
+      "height": 400,
+      "success": false,
+      "diagnostic": "shader material:"
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#unique-cache",
+      "fields": {
+        "shader_programs": {
+          "eq": 81
+        }
+      }
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#unique-cache",
+      "name": "after-failure"
+    },
+    {
+      "type": "click",
+      "target": {
+        "selector": "#restore"
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#unique-cache",
+      "width": 320,
+      "height": 400,
+      "different_from_pixel": [
+        0,
+        0
+      ],
+      "count": {
+        "min": 1000
+      }
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#unique-cache",
+      "fields": {
+        "shader_programs": {
+          "eq": 81
+        },
+        "shader_links": {
+          "baseline": "after-failure",
+          "eq": 0
+        },
+        "graphics.resources": {
+          "baseline": "second",
+          "eq": 0
+        },
+        "graphics.allocated_bytes": {
+          "baseline": "second",
+          "eq": 0
+        }
+      }
+    },
+    {
+      "type": "scene",
+      "op": "lose_context",
+      "target": "#unique-cache"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#unique-cache",
+      "width": 320,
+      "height": 400,
+      "different_from_pixel": [
+        0,
+        0
+      ],
+      "count": {
+        "min": 1000
+      }
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#unique-cache",
+      "fields": {
+        "shader_programs": {
+          "eq": 81
+        },
+        "graphics.resources": {
+          "baseline": "second",
+          "eq": 0
+        },
+        "graphics.allocated_bytes": {
+          "baseline": "second",
+          "eq": 0
+        }
+      }
+    }
+  ]
+}

@@ -33,6 +33,8 @@ On macOS, `make test-native-closure` force-loads the complete Radiant and input 
 `make test-scene3d-index-sharing LAMBDA_ROOT=..` uses the optional Lambda host to
 check Scene3D index-buffer sharing, source edits, pixels and context recovery.
 The host remains outside the Radiant archive under D9.5.6v2.
+`make test-scene3d-shader-cache LAMBDA_ROOT=..` checks more than 32 shader
+programs, shared-material variants, reprojection, failure rollback and context recovery.
 `make test-scene3d-physics-audio LAMBDA_ROOT=..` checks that audio parameter
 edits retain the physics source and that pending authored body edits still
 reach the physics world under D10.1.7.

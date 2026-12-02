@@ -190,6 +190,10 @@ test-navigation-cli: $(LAYOUT_EXE_DEP)
 test-scene3d-index-sharing:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 "$(LAMBDA_HOST)" view test/fixtures/scene3d/index-sharing.html --headless --event-file test/fixtures/scene3d/index-sharing.json
 
+.PHONY: test-scene3d-shader-cache
+test-scene3d-shader-cache:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-cache.ls --headless --event-file test/fixtures/scene3d/shader-cache.json
+
 .PHONY: test-scene3d-physics-audio
 test-scene3d-physics-audio:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/physics-audio-invalidation.html --headless --event-file test/fixtures/scene3d/physics-audio-invalidation.json
