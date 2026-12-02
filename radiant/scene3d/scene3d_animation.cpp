@@ -257,7 +257,7 @@ static bool scene3d_animation_initial(DomElement* node, const char* property, An
                 return true;
             }
     bool emissive = !strcmp(tag, "material") && !strcmp(property, "emissive");
-    bool background = !strcmp(tag, "scene3d") && !strcmp(property, "background");
+    bool background = !strcmp(tag, "scene") && !strcmp(property, "background");
     bool fog_color = !strcmp(tag, "fog") && !strcmp(property, "color");
     if (emissive || background || fog_color ||
         (!strcmp(property, "color") && (!strcmp(tag, "material") || !strcmp(tag, "light")))) {
@@ -319,7 +319,7 @@ static bool scene3d_animation_initial(DomElement* node, const char* property, An
                                               {"material", "roughness", 1, true},
                                               {"light", "intensity", 1},
                                               {"light", "shadow-softness", 1.5f},
-                                              {"scene3d", "environment-intensity", 1},
+                                              {"scene", "environment-intensity", 1},
                                               {"effect", "strength", 1},
                                               {"effect", "threshold", 1},
                                               {"effect", "radius", 2},

@@ -90,7 +90,7 @@ bool scene3d_audio_description(DomElement* node, AudioDescription* description) 
 }
 Scene3dVisit scene3d_audio_gather(DomElement* node, void* context) {
     auto* gather = (AudioGather*)context;
-    if (node != gather->root && scene3d_tag(node, "scene3d")) return SCENE3D_VISIT_SKIP;
+    if (node != gather->root && scene3d_tag(node, "scene")) return SCENE3D_VISIT_SKIP;
     if (scene3d_tag(node, "audio-bus")) {
         if (gather->bus_count == AUDIO_GRAPH_BUSES) return SCENE3D_VISIT_ERROR;
         gather->buses[gather->bus_count++] = node; return SCENE3D_VISIT_SKIP;
@@ -118,7 +118,7 @@ Scene3dVisit scene3d_audio_gather(DomElement* node, void* context) {
 struct AudioIdCheck { AudioGather* gather; AudioSource* sources; AudioListener* listener; };
 static Scene3dVisit audio_check_ids(DomElement* node, void* context) {
     auto& check = *(AudioIdCheck*)context;
-    if (node != check.gather->root && scene3d_tag(node, "scene3d")) return SCENE3D_VISIT_SKIP;
+    if (node != check.gather->root && scene3d_tag(node, "scene")) return SCENE3D_VISIT_SKIP;
     const char* id = scene3d_text(node, "id");
     if (id) {
         for (unsigned i = 0; i < check.gather->count; i++)

@@ -270,7 +270,7 @@ bool scene3d_collect_navigation_geometry(DomElement* root, const Scene3dNavigati
         strbuf_free(text);
         return false;
     };
-    if (!root || !root->doc || strcmp(root->local_name(), "scene3d") || !output || !selections || !count || count > 64)
+    if (!root || !root->doc || strcmp(root->local_name(), "scene") || !output || !selections || !count || count > 64)
         return fail("requires a scene and 1..64 source selections");
     struct Scratch {
         Pool* pool = pool_create();

@@ -2,18 +2,18 @@
   "name": "Transmission honors alpha coverage without drawing glass twice",
   "viewport": {"width": 128, "height": 128},
   "events": [
-    {"type": "snapshot_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128, "name": "background"},
+    {"type": "snapshot_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128, "name": "background"},
     {"type": "script", "js": "document.getElementById('glass').setAttribute('visible','true')"},
-    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"meshes": 2}},
-    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128, "reference": "background", "count": {"max": 0}},
+    {"type": "assert_render_stats", "source": "scene", "target": "#scene", "fields": {"meshes": 2}},
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128, "reference": "background", "count": {"max": 0}},
     {"type": "script", "js": "document.getElementById('finish').setAttribute('opacity','0.5')"},
-    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128, "reference": "background", "count": {"min": 100}},
-    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"transmission_captures": {"min": 1}}},
-    {"type": "snapshot_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128, "name": "half"},
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128, "reference": "background", "count": {"min": 100}},
+    {"type": "assert_render_stats", "source": "scene", "target": "#scene", "fields": {"transmission_captures": {"min": 1}}},
+    {"type": "snapshot_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128, "name": "half"},
     {"type": "script", "js": "document.getElementById('finish').setAttribute('opacity','1')"},
-    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128, "reference": "half", "count": {"min": 100}},
-    {"type": "snapshot_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128, "name": "full"},
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128, "reference": "half", "count": {"min": 100}},
+    {"type": "snapshot_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128, "name": "full"},
     {"type": "script", "js": "document.getElementById('finish').setAttribute('alpha-mode','opaque')"},
-    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128, "reference": "full", "count": {"max": 0}}
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128, "reference": "full", "count": {"max": 0}}
   ]
 }

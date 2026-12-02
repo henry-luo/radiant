@@ -2265,7 +2265,7 @@ ImageSurface* compositor_clip_coverage(const CompositorClip* clips, unsigned cou
 // One native viewport the GPU presenter composites in place of its snapshot.
 struct RenderCompositorViewport {
     int cut;                     // top-level index of the viewport's image item
-    DomElement* element;         // its <scene3d> or WebGL <canvas>
+    DomElement* element;         // its <scene> or WebGL <canvas>
     bool (*materialize)(DomElement* element); // fills its snapshot if the frame abandons this cut
     NativeGlPresentLayer layer;  // where the presenter draws the viewport
     bool opaque;                 // every pixel of the viewport is opaque

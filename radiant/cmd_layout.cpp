@@ -3560,7 +3560,7 @@ static DomDocument* load_glb_preview_doc(Url* url, const char* path,
     Item ambient = builder.element("light").attr("type", "ambient").attr("intensity", 1.1).final();
     Item light = builder.element("light").attr("type", "directional")
         .attr("position", "3 4 5").attr("intensity", 2.5).final();
-    Item scene = builder.element("scene3d")
+    Item scene = builder.element("scene")
         .attr("style", "display:block;width:100vw;height:100vh")
         .attr("background", "#30343a").attr("tone-mapping", "neutral")
         .attr("camera", "preview-camera").attr("max-pixel-ratio", 1.0)

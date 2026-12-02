@@ -1160,7 +1160,7 @@ static Scene3dVisit particle_source_visit(DomElement *node, void* context) {
         if (sources->count == PARTICLE_EMITTER_LIMIT)
             return SCENE3D_VISIT_ERROR;
         auto *parent = node->parent && node->parent->is_element() ? node->parent->as_element() : nullptr;
-        if (!parent || (strcmp(parent->local_name(), "scene3d") && strcmp(parent->local_name(), "group") &&
+        if (!parent || (strcmp(parent->local_name(), "scene") && strcmp(parent->local_name(), "group") &&
                         strcmp(parent->local_name(), "rigid-body")))
             return SCENE3D_VISIT_ERROR;
         sources->nodes[sources->count++] = node;

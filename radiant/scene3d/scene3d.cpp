@@ -3484,7 +3484,7 @@ static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, int pare
     if (scene3d_tag(node, "physics") || scene3d_tag(node, "joint") || scene3d_tag(node, "ragdoll") ||
         scene3d_tag(node, "collider") || scene3d_tag(node, "collision-geometry") || scene3d_tag(node, "simulation"))
         return true;
-    if (node != build->root && scene3d_tag(node, "scene3d"))
+    if (node != build->root && scene3d_tag(node, "scene"))
         return scene3d_fail(build->entry, "nested scene viewport is not a scene object");
     Scene3dProjection* p = &build->entry->projection;
     if (!lam::pool_grow_array(p->pool, &p->poses, &p->pose_capacity, p->pose_count + 1, 32))
@@ -3501,7 +3501,7 @@ static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, int pare
     bool rig = scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone"),
          environment = scene3d_tag(node, "environment");
     bool is_lod = scene3d_tag(node, "lod");
-    bool branch = scene3d_tag(node, "scene3d") || scene3d_tag(node, "group") || is_lod ||
+    bool branch = scene3d_tag(node, "scene") || scene3d_tag(node, "group") || is_lod ||
                   scene3d_tag(node, "rigid-body") || scene3d_tag(node, "resources") || rig || environment;
     if (!branch && !scene3d_tag(node, "particle-emitter") && scene3d_drawable_kind(node->local_name()) < 0 &&
         node->first_child)
@@ -3839,8 +3839,8 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             return false;
         mesh->visible = pose.visible;
         mesh->world = scene3d_multiply(pose.world, mesh->local_instance);
-        if (!projected && !scene3d_refresh_instance_data(entry, node->as_element(), mesh)) return false;
         if (scene3d_tag(node->as_element(), "particle-emitter")) {
+            // Particle instance buffers are maintained by the emitter, not authored instance-data.
             Scene3dEmitterView particles = {};
             if (!scene3d_particles_view(entry->particles, node->as_element(), &particles))
                 return false;
@@ -3875,6 +3875,8 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             }
             scene3d_particle_bounds(mesh, particles);
             mesh->visible = mesh->visible && particles.count != 0;
+        } else if (!projected && !scene3d_refresh_instance_data(entry, node->as_element(), mesh)) {
+            return false;
         }
         float determinant = scene3d_determinant(mesh->world.v);
         if (!isfinite(determinant) || determinant == 0)
@@ -4061,7 +4063,7 @@ void scene3d_follow_rebuild(DomDocument* document, DomNode* old_root, DomNode* n
                     break;
                 }
         }
-        if (!replacement || !replacement->is_element() || !scene3d_tag(replacement->as_element(), "scene3d"))
+        if (!replacement || !replacement->is_element() || !scene3d_tag(replacement->as_element(), "scene"))
             continue;
         entry->root = dom_node_ref(replacement);
         entry->mutation_epoch = DOM_MUTATION_EPOCH_UNSTAMPED;
@@ -4106,7 +4108,7 @@ void scene3d_release_subtree(DomNode* root) {
 }
 static void scene3d_note_audio_parameter(DomNode* target);
 static Scene3dEntry* scene3d_entry(DomElement* root, bool create) {
-    if (!root || !scene3d_tag(root, "scene3d"))
+    if (!root || !scene3d_tag(root, "scene"))
         return nullptr;
     Scene3dRegistry* registry = scene3d_registry(root->doc, create);
     if (!registry)
@@ -4150,7 +4152,7 @@ static Scene3dEntry* scene3d_entry(DomElement* root, bool create) {
 static void scene3d_note_audio_parameter(DomNode* target) {
     if (!target || !target->is_element() || !scene3d_tag(target->as_element(), "audio-source")) return;
     for (DomNode* node = dom_shadow_including_parent(target); node; node = dom_shadow_including_parent(node)) {
-        if (!node->is_element() || !scene3d_tag(node->as_element(), "scene3d")) continue;
+        if (!node->is_element() || !scene3d_tag(node->as_element(), "scene")) continue;
         auto* root = node->as_element();
         auto* entry = scene3d_entry(root, false);
         if (entry) {

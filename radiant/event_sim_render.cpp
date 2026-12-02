@@ -54,7 +54,7 @@ struct RenderCheckpoint {
 struct EventSimRenderState { RenderCheckpoint* checkpoints; };
 
 static const char* render_commands[] = {
-    "script", "assert_script", "collect_gc", "scene3d", "animation_tick", "animation_frame",
+    "script", "assert_script", "collect_gc", "scene", "animation_tick", "animation_frame",
     "snapshot_surface", "release_surface", "assert_surface",
     "snapshot_render_stats", "assert_render_stats", "css_animation", "pointer_event", "prepare_canvas",
     "capture_surface", "measure_frames",
@@ -141,7 +141,7 @@ static const char* text(MapReader& args, const char* key, const char* fallback =
 static DomElement* target(UiContext* ui, MapReader& args) {
     const char* selector = args.get("target").cstring();
     if (!selector && args.get("target").isMap()) selector = args.get("target").asMap().get("selector").cstring();
-    DomNode* node = ui && ui->document ? event_sim_find_element(ui->document, selector ? selector : "scene3d") : nullptr;
+    DomNode* node = ui && ui->document ? event_sim_find_element(ui->document, selector ? selector : "scene") : nullptr;
     return node && node->is_element() ? node->as_element() : nullptr;
 }
 static AnimationInstance* css_instance(UiContext* ui, DomElement* element, bool resolve = false) {
@@ -195,16 +195,16 @@ static ImageSurface* read_surface(EventSimContext* context, UiContext* ui, MapRe
     auto* element = target(ui, args);
     if (!element) return nullptr;
     if (!strcmp(source, "canvas")) return render_canvas_surface((ViewBlock*)element);
-    if (!strcmp(source, "scene3d")) return sim_scene_snapshot(element, ui,
+    if (!strcmp(source, "scene")) return sim_scene_snapshot(element, ui,
         number(args.get("width"), element->width), number(args.get("height"), element->height),
         number(args.get("scale"), 1));
     return nullptr;
 }
 
 static bool read_metrics(EventSimContext* context, UiContext* ui, MapReader& args, RenderMetrics* metrics) {
-    const char* source = text(args, "source", "scene3d");
+    const char* source = text(args, "source", "scene");
     auto* element = target(ui, args);
-    if (!strcmp(source, "scene3d")) {
+    if (!strcmp(source, "scene")) {
         Scene3dStats stats = {};
         bool exists = element && scene3d_stats(element, &stats);
         metrics->put("exists", exists);
@@ -539,7 +539,7 @@ static bool measure_frames(EventSimContext* context, UiContext* ui, MapReader& a
     auto* element = target(ui, args);
     NativeGlStats before = {}, after = {};
     Scene3dStats scene_before = {}, scene_after = {};
-    bool native_scene = !strcmp(text(args, "source", "webgl"), "scene3d");
+    bool native_scene = !strcmp(text(args, "source", "webgl"), "scene");
     if (!element) return false;
     if (native_scene) {
         if (!scene3d_stats(element, &scene_before)) return false;
@@ -630,7 +630,7 @@ bool event_sim_render_execute(EventSimContext* context, UiContext* ui, SimEvent*
         passed = radiant_event_sim_evaluate(ui, text(args, "js"), !strcmp(name, "assert_script"));
     } else if (!strcmp(name, "collect_gc")) {
         passed = radiant_event_sim_collect_gc(ui, number(args.get("count"), 1));
-    } else if (!strcmp(name, "scene3d")) passed = scene_command(context, ui, args);
+    } else if (!strcmp(name, "scene")) passed = scene_command(context, ui, args);
     else if (!strcmp(name, "prepare_canvas")) { radiant_canvas_prepare_document(ui->document, false); passed = true; }
     else if (!strcmp(name, "capture_surface")) passed = capture_surface(context, ui, args);
     else if (!strcmp(name, "measure_frames")) passed = measure_frames(context, ui, args);

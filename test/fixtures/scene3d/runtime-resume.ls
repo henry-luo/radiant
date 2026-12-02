@@ -1,15 +1,15 @@
 // D10.1.7: time spent in a paused input handler is not simulation debt.
 import dom
 import physics: lambda.physics
-import runtime: lambda.scene3d.runtime
-import s: lambda.scene3d
-import scene_dom: lambda.scene3d.dom
+import runtime: lambda.scene.runtime
+import s: lambda.scene
+import scene_dom: lambda.scene.dom
 
 view <fixture> state marker: 0 {
     <main id: "owner", *[
         <button id: "load", "Pause, load and resume">,
         <button id: "replace", "Pause, load and replace">,
-        <scene3d id: "scene", camera: "camera", width: 128, height: 128, *[
+        <scene id: "scene", camera: "camera", width: 128, height: 128, *[
             physics.world({state: 'playing'}),
             <camera id: "camera", type: 'perspective', position: [0.0, 0.0, 5.0], target: [0.0, 0.0, 0.0]>,
             physics.body("body", [physics.collider("shape", 'box', {size: [1.0, 1.0, 1.0]}),

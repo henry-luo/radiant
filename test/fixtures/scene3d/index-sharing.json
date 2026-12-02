@@ -2,20 +2,20 @@
   "name": "Index buffers share exact content and survive reprojection and context loss",
   "viewport": {"width": 128, "height": 128},
   "events": [
-    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128,
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128,
      "pixels": [[51, 64, 255, 0, 0], [77, 64, 0, 255, 0]]},
-    {"type": "snapshot_render_stats", "source": "scene3d", "target": "#scene", "name": "shared"},
+    {"type": "snapshot_render_stats", "source": "scene", "target": "#scene", "name": "shared"},
     {"type": "script", "js": "document.getElementById('second').setAttribute('indices', '0 2 3 0 1 2')"},
-    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128,
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128,
      "pixels": [[51, 64, 255, 0, 0], [77, 64, 0, 255, 0]]},
-    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"graphics.resources": {"baseline": "shared", "eq": 1}}},
+    {"type": "assert_render_stats", "source": "scene", "target": "#scene", "fields": {"graphics.resources": {"baseline": "shared", "eq": 1}}},
     {"type": "script", "js": "document.getElementById('second').setAttribute('indices', '0 1 2 0 2 3')"},
-    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128,
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128,
      "pixels": [[51, 64, 255, 0, 0], [77, 64, 0, 255, 0]]},
-    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"graphics.resources": {"baseline": "shared", "eq": 0}}},
-    {"type": "scene3d", "target": "#scene", "op": "lose_context"},
-    {"type": "assert_surface", "source": "scene3d", "target": "#scene", "width": 128, "height": 128,
+    {"type": "assert_render_stats", "source": "scene", "target": "#scene", "fields": {"graphics.resources": {"baseline": "shared", "eq": 0}}},
+    {"type": "scene", "target": "#scene", "op": "lose_context"},
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128,
      "pixels": [[51, 64, 255, 0, 0], [77, 64, 0, 255, 0]]},
-    {"type": "assert_render_stats", "source": "scene3d", "target": "#scene", "fields": {"graphics.resources": {"baseline": "shared", "eq": 0}}}
+    {"type": "assert_render_stats", "source": "scene", "target": "#scene", "fields": {"graphics.resources": {"baseline": "shared", "eq": 0}}}
   ]
 }

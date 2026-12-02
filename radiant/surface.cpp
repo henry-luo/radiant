@@ -398,8 +398,9 @@ static ImageSurface* load_image_resource(DomDocument* document, lam::Own<hashmap
         } else {
             ImageSource source = image_source_memory(decoded.get(), decoded_len);
             ImageInfo info = {};
-            if (image_probe(nullptr, &source, &info, nullptr) != IMAGE_OK) {
-                log_warn("IMAGE_IO: unsupported inline image, using placeholder"); return NULL;
+            ImageError error = {};
+            if (image_probe(nullptr, &source, &info, &error) != IMAGE_OK) {
+                log_warn("IMAGE_IO: inline image probe failed: %s", error.message); return NULL;
             }
             surface = image_surface_decode_data_limited(decoded.get(), decoded_len, raster_limit);
             if (surface && animate_gif && info.format == IMAGE_CODEC_GIF)

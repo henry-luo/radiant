@@ -1,6 +1,6 @@
 <!doctype html>
 <html><head><style>html,body{margin:0}scene3d{display:block;width:128px;height:128px}</style></head>
-<body><scene3d id="scene" camera="camera" background="#000000">
+<body><scene id="scene" camera="camera" background="#000000">
   <physics state="paused"></physics>
   <camera id="camera" type="perspective" position="0 0 5" target="0 0 0" fov="60"></camera>
   <audio-source id="speaker" clip="tone" spatial="none" gain="0.2" pitch="1"></audio-source>
@@ -8,4 +8,4 @@
     <collider id="shape" shape="box" size="1 1 1"></collider>
     <mesh><geometry type="box" size="1 1 1"></geometry><material type="basic" color="#ff0000"></material></mesh>
   </rigid-body>
-</scene3d></body></html>
+</scene></body></html>
