@@ -1,0 +1,98 @@
+{
+  "name": "Fog distance modes and retained edits",
+  "viewport": {
+    "width": 960,
+    "height": 240
+  },
+  "events": [
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#view",
+      "width": 320,
+      "height": 240,
+      "name": "view"
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#radial",
+      "width": 320,
+      "height": 240,
+      "name": "radial"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#default",
+      "width": 320,
+      "height": 240,
+      "reference": "radial",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#view",
+      "width": 320,
+      "height": 240,
+      "reference": "radial",
+      "count": {
+        "min": 10000
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.querySelector('#view-fog').setAttribute('distance-mode','radial')"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#view",
+      "width": 320,
+      "height": 240,
+      "reference": "radial",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.querySelector('#view-fog').setAttribute('distance-mode','invalid')"
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#view",
+      "width": 320,
+      "height": 240,
+      "success": false,
+      "diagnostic": "invalid fog distance mode"
+    },
+    {
+      "type": "script",
+      "js": "document.querySelector('#view-fog').setAttribute('distance-mode','view')"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#view",
+      "width": 320,
+      "height": 240,
+      "reference": "view",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "release_surface",
+      "name": "view"
+    },
+    {
+      "type": "release_surface",
+      "name": "radial"
+    }
+  ]
+}

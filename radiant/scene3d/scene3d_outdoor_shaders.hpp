@@ -33,12 +33,14 @@ static const char* scene3d_outdoor_fragment = R"GLSL(
 uniform vec4 fog_params; // mode (0/off,1/linear,2/exp2,3/height), near, far, density
 uniform vec2 fog_height; // base elevation and inverse-height falloff
 uniform vec3 fog_color,fog_eye;
+uniform vec4 fog_view; // forward direction and view-depth selection
 uniform vec4 water_params; // ripple height, spatial frequency, authored phase, direction
 uniform vec2 foliage_params; // backlight factor, optical thickness
 uniform vec3 foliage_color;
 vec3 outdoor_fog(vec3 color,vec3 position) {
     if(fog_params.x<0.5) return color;
-    float distance=length(position-fog_eye),amount;
+    vec3 delta=position-fog_eye;
+    float distance=fog_view.w>0.5?max(dot(delta,fog_view.xyz),0.0):length(delta),amount;
     if(fog_params.x<1.5) amount=clamp((distance-fog_params.y)/(fog_params.z-fog_params.y),0.0,1.0);
     else if(fog_params.x<2.5) amount=1.0-exp(-pow(distance*fog_params.w,2.0));
     else {

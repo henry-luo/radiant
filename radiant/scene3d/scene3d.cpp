@@ -368,7 +368,7 @@ struct Scene3dShadows {
     unsigned count;
 };
 struct Scene3dFog {
-    float params[4], height[2], color[3];
+    float params[4], height[2], color[3], view_depth;
     DomNodeRef source;
 };
 struct Scene3dObjectPose {
@@ -4723,6 +4723,11 @@ static Scene3dLod* scene3d_project_lod(Scene3dBuild* build, DomElement* node, co
 static bool scene3d_read_fog(Scene3dEntry* entry, DomElement* node) {
     auto* fog = &entry->projection.fog;
     const char* type = scene3d_text(node, "type");
+    const char* distance_mode = scene3d_text(node, "distance-mode");
+    if (scene3d_present(node, "distance-mode") &&
+        (!distance_mode || (strcmp(distance_mode, "radial") && strcmp(distance_mode, "view"))))
+        return scene3d_fail(entry, "invalid fog distance mode");
+    fog->view_depth = distance_mode && !strcmp(distance_mode, "view") ? 1.f : 0.f;
     float color[4];
     fog->params[0] = type && !strcmp(type, "linear")   ? 1
                      : type && !strcmp(type, "exp2")   ? 2
@@ -9902,7 +9907,9 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
         Scene3dFog empty = {};
         const auto* fog = pass.fog ? pass.fog : &empty;
         Scene3dMatrix inverse_view;
+        float fog_view[] = {-pass.view.v[2], -pass.view.v[6], -pass.view.v[10], fog->view_depth};
         if (!scene3d_inverse_affine(pass.view, &inverse_view) ||
+            !scene3d_uniform(entry, program, "fog_view", fog_view, 4) ||
             !scene3d_uniform(entry, program, "fog_params", fog->params, 4) ||
             !scene3d_uniform(entry, program, "fog_height", fog->height, 2) ||
             !scene3d_uniform(entry, program, "fog_color", fog->color, 3) ||
