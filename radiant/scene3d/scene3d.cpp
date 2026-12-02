@@ -174,7 +174,7 @@ struct Scene3dMaterial {
     float outdoor[SCENE_OUTDOOR_COUNT], foliage_color[3], wind_gust[3];
     float alpha_cutoff; // alpha-mode 'mask': fragments below it are discarded; 0 otherwise
     bool source_transparent, authored_transparent;
-    bool lambert, standard, physical, mtoon, transparent, force_opaque, depth_only, display_blend;
+    bool lambert, standard, physical, mtoon, transparent, force_opaque, depth_only, display_blend, transparent_depth_write;
     int side;
     float physical_values[SCENE_PHYSICAL_COUNT], physical_colors[SCENE_PHYSICAL_COLORS][3], dielectric;
     bool transmission; // declared factor/map/track; numeric playback does not change the program key
@@ -2491,6 +2491,7 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
     const char* side = scene3d_text(node, "side");
     if ((side && strcmp(side, "front") && strcmp(side, "back") && strcmp(side, "double")) ||
         !scene3d_flag(node, "transparent", false, &material->source_transparent) ||
+        !scene3d_flag(node, "depth-write", false, &material->transparent_depth_write) ||
         !scene3d_flag(node, "alpha-to-coverage", false, &shader->alpha_to_coverage) ||
         !scene3d_flag(node, "shadow-input", false, &shader->shadow_input) ||
         !scene3d_flag(node, "shadow-caster", false, &shader->shadow_caster) ||
@@ -2727,7 +2728,8 @@ static Scene3dMaterial* scene3d_build_material(Scene3dBuild* build, Scene3dDefin
             }
     }
     if (!scene3d_flag(node, "transparent", false, &material->transparent) ||
-        !scene3d_flag(node, "depth_only", false, &material->depth_only)) {
+        !scene3d_flag(node, "depth_only", false, &material->depth_only) ||
+        !scene3d_flag(node, "depth-write", false, &material->transparent_depth_write)) {
         scene3d_fail(build->entry, "invalid material color or opacity");
         return nullptr;
     }
@@ -9691,6 +9693,7 @@ static bool scene3d_draw_shader(Scene3dEntry* entry, const Scene3dPass& pass, Sc
                          shadow_depth && mesh->material->side != 2 ? 1 - mesh->material->side : mesh->material->side,
                          mesh->clockwise};
     draw.depth_only = shadow_depth;
+    draw.transparent_depth_write = !shadow_depth && mesh->material->transparent_depth_write;
     draw.alpha_to_coverage = !shadow_depth && shader->alpha_to_coverage;
     draw.additive = !shadow_depth && shader->additive;
     if (!scene3d_bind_uniforms(entry, program, shader->uniforms, shader->uniform_count, &draw))
@@ -9951,6 +9954,7 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
                          material->side,
                          mesh->clockwise};
     draw.depth_only = material->depth_only;
+    draw.transparent_depth_write = material->transparent_depth_write;
     draw.display_blend = pass.display_output && material->display_blend && draw.transparent;
     if (pass.wireframe && mesh->geometry->topology == SCENE_TRIANGLES && !mesh->particle_trail && !draw.depth_only)
         draw.mode = NATIVE_GL_DRAW_WIREFRAME;
@@ -11522,7 +11526,12 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
                         ++entry->frame,
                         lens};
     pass.fog = &p->fog;
-    bool show_skeleton;
+    bool show_skeleton, linear_transparency;
+    if (!scene3d_flag(root, "linear-transparency", false, &linear_transparency)) {
+        scene3d_fail(entry, "invalid linear transparency flag");
+        scene3d_retire_snapshot(entry);
+        return nullptr;
+    }
     if (!scene3d_flag(root, "wireframe", false, &pass.wireframe) ||
         !scene3d_flag(root, "show-skeleton", false, &show_skeleton)) {
         scene3d_fail(entry, "invalid inspection flag");
@@ -11548,7 +11557,8 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         // reserve every declared level's program before a camera reveals it; geometry remains retained.
         if (!mesh->material->shader) {
             Scene3dPass warm = pass;
-            warm.tone = scene3d_transparent(mesh) && !mesh->material->transmission ? (unsigned)p->tone_mapping : 0;
+            warm.tone = !linear_transparency && scene3d_transparent(mesh) && !mesh->material->transmission
+                ? (unsigned)p->tone_mapping : 0;
             if (!scene3d_mesh_program(entry, warm, mesh, nullptr).id) {
                 scene3d_retire_snapshot(entry);
                 return nullptr;
@@ -11591,17 +11601,24 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     for (int i = 0; rendered && i < p->mesh_count; i++)
         if (p->meshes[i]->view_visible && p->meshes[i]->material->transmission)
             rendered = scene3d_draw_mesh(entry, pass, p->meshes[i]);
+    // opt-in transparent draws share the HDR scene before its linear effects.
+    if (linear_transparency) {
+        pass.frame = ++entry->frame;
+        for (int i = 0; rendered && i < p->mesh_count; i++)
+            if (p->meshes[i]->view_visible && scene3d_transparent(p->meshes[i]) && !p->meshes[i]->material->transmission)
+                rendered = scene3d_draw_mesh(entry, pass, p->meshes[i]);
+    }
     NativeGlResource processed = {};
     if (rendered)
         rendered = scene3d_post_linear(entry, root, render_scale, pass, &processed) && scene3d_output(entry, p, processed);
     // only forward transparent draws read the opaque pass's per-sample depth.
-    if (rendered && transparent_visible)
+    if (rendered && transparent_visible && !linear_transparency)
         rendered = native_gl_copy_depth(entry->graphics, entry->hdr_target, entry->target);
     pass.tone = (unsigned)p->tone_mapping;
     pass.display_output = true;
     pass.frame = ++entry->frame;
     for (int i = 0; rendered && i < p->mesh_count; i++)
-        if (p->meshes[i]->view_visible && scene3d_transparent(p->meshes[i]) && !p->meshes[i]->material->transmission)
+        if (!linear_transparency && p->meshes[i]->view_visible && scene3d_transparent(p->meshes[i]) && !p->meshes[i]->material->transmission)
             rendered = scene3d_draw_mesh(entry, pass, p->meshes[i]);
     if (rendered && show_skeleton)
         rendered = scene3d_draw_skeleton(entry, root, projection);
