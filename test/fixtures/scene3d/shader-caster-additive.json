@@ -12,7 +12,7 @@
       "width": 600,
       "height": 400,
       "success": false,
-      "diagnostic": "shader shadow caster requires opaque material"
+      "diagnostic": "additive shader shadow caster is unsupported"
     }
   ]
 }

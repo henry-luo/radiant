@@ -2509,8 +2509,8 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         scene3d_fail(build->entry, "shader additive blending requires transparency");
         return nullptr;
     }
-    if (shader->shadow_caster && material->source_transparent) {
-        scene3d_fail(build->entry, "shader shadow caster requires opaque material");
+    if (shader->shadow_caster && shader->additive) {
+        scene3d_fail(build->entry, "additive shader shadow caster is unsupported");
         return nullptr;
     }
     material->side = side && !strcmp(side, "double") ? 2 : side && !strcmp(side, "back") ? 1 : 0;
@@ -10537,9 +10537,11 @@ static bool scene3d_mesh_in_view(Scene3dEntry* entry, const Scene3dMesh* mesh, c
     return visible;
 }
 static bool scene3d_casts(const Scene3dMesh* mesh) {
-    // Shader casters opt into an opaque depth pass using their own vertex stage.
-    return mesh->layer == SCENE_LAYER_SCENE && mesh->visible && mesh->cast_shadow && !scene3d_transparent(mesh) &&
-           !mesh->material->depth_only && (!mesh->material->shader || mesh->material->shader->shadow_caster) &&
+    // Shader casters explicitly opt into an opaque silhouette, even when their color pass blends.
+    const bool shader_caster = mesh->material->shader && mesh->material->shader->shadow_caster;
+    return mesh->layer == SCENE_LAYER_SCENE && mesh->visible && mesh->cast_shadow &&
+           (shader_caster || !scene3d_transparent(mesh)) &&
+           !mesh->material->depth_only && (!mesh->material->shader || shader_caster) &&
            scene3d_lod_accepts(mesh, {}, 2);
 }
 // An authored bound can reject an entire distant caster without changing visible geometry.

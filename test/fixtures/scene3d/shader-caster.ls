@@ -28,6 +28,6 @@ let disabled=sys.proc.self.env.SCENE3D_SHADER_SHADOW_CONTROL == "disabled";
   <mesh rotation:[0.0-math.pi/2.0,0.0,0.0], 'cast-shadow':false,'receive-shadow':not disabled,
    s.plane([8.0,8.0,1.0]);s.shader_material(vertex,fragment,{}, {id:"receiver",'shadow-input':true})>;
   <mesh position:[0.0,1.0,0.0], 'cast-shadow':true,'instance-count':1,'instance-data':{offset:[0.0]},bounds:[-4.0,-3.0,-4.0,4.0,4.0,4.0],'shadow-cull-distance':cull,
-   s.box([1.5,2.0,1.5]);s.shader_material(caster_vertex,caster_fragment,caster_uniforms,{id:"caster",'shadow-caster':true,'shadow-input':caster_test != "no-input",transparent:caster_test == "transparent"})>;
+   s.box([1.5,2.0,1.5]);s.shader_material(caster_vertex,caster_fragment,caster_uniforms,{id:"caster",'shadow-caster':true,'shadow-input':caster_test != "no-input",transparent:caster_test in ["transparent","additive"],'blend-mode':if (caster_test == "additive") 'additive' else 'normal'})>;
   s.clip("caster-motion",[s.track("caster.uniforms.drift",[0.0,1.0,2.0],[0.0,1.0,1.0])^,
    s.track("shadow-input-camera.position",[0.0,1.0,2.0],[0.0,8.0,12.0,0.0,8.0,12.0,2.0,8.0,12.0],'vector')^,*light_tracks],{duration:2.0,autoplay:true})^> >>
