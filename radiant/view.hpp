@@ -4962,7 +4962,7 @@ ImageSurface* load_document_image(DomDocument* document, UiContext* uicon, const
                                   unsigned raster_limit = 0);
 ImageSurface* image_element_surface(DomElement* element);
 ImageSurface* load_document_image_resource(DomDocument* document, lam::Own<struct hashmap>* cache,
-    const char* source);
+        const char* source, unsigned raster_limit = 0);
 void image_resource_cache_cleanup(lam::Own<struct hashmap>* cache, UiContext* animation_ui = nullptr);
 // The image cache takes a surface decoded elsewhere under `key` and returns the
 // surface it holds for that key: `surface`, or an earlier one (then `surface`

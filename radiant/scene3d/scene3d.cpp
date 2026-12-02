@@ -463,6 +463,7 @@ struct Scene3dBuild {
     DomElement* root;
     Scene3dDefinition* definitions;
     unsigned definition_count;
+    lam::Own<hashmap> inline_texture_images;
     TypedHashMap<Scene3dDefinitionRef, HashMapCStrMemberKeyOps<Scene3dDefinitionRef, &Scene3dDefinitionRef::id>> by_id;
     TypedHashMap<Scene3dDefinitionRef, HashMapPointerMemberKeyOps<Scene3dDefinitionRef, &Scene3dDefinitionRef::source>> by_node;
     TypedHashMap<Scene3dIndexBuffer, HashMapLenStrMemberKeyOps<Scene3dIndexBuffer, &Scene3dIndexBuffer::bytes,
@@ -476,6 +477,7 @@ struct Scene3dBuild {
     bool model_thumbnail;
 
     ~Scene3dBuild() {
+        if (inline_texture_images) image_resource_cache_cleanup(&inline_texture_images);
         index_buffers.destroy();
         by_node.destroy();
         by_id.destroy();
@@ -1567,7 +1569,11 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         raster_limit = edge < sampler.max_size ? edge : sampler.max_size;
         sampler.max_size = raster_limit;
     }
-    ImageSurface* image = load_document_image(build->root->doc, build->ui, source, raster_limit);
+    // embedded pixels can be shared across maps during upload, then released with the build.
+    // the projection retains the GPU textures and has no borrow of the decoded image.
+    ImageSurface* image = !strncmp(source, "data:", 5)
+        ? load_document_image_resource(build->root->doc, &build->inline_texture_images, source, raster_limit)
+        : load_document_image(build->root->doc, build->ui, source, raster_limit);
     if (!image || image->width <= 0 || image->height <= 0) {
         scene3d_fail(build->entry, "texture acquisition or format failed");
         return {};

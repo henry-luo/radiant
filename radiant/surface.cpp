@@ -713,10 +713,10 @@ ImageSurface* load_document_image(DomDocument* document, UiContext* uicon, const
 }
 
 ImageSurface* load_document_image_resource(DomDocument* document, lam::Own<hashmap>* cache,
-        const char* source) {
+        const char* source, unsigned raster_limit) {
     // a selected generation owns its cache; admission precedes even a warm lookup.
     return document_dependency_admits(document, source)
-        ? load_image_resource(document, cache, nullptr, source, false) : nullptr;
+        ? load_image_resource(document, cache, nullptr, source, false, raster_limit) : nullptr;
 }
 
 bool image_entry_free(const void *item, void *udata) {
