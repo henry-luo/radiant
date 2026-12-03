@@ -519,7 +519,8 @@ static void refresh_marker_content(LayoutContext* lycon, DomElement* parent_elem
         content = marker_css_content;
         marker_prop->marker_type = CSS_VALUE_DECIMAL;  // force text rendering
     } else if (is_string_marker && !marker_prop->is_image_marker && !marker_prop->loaded_image) {
-        // CSS Lists 3 §4.1: use the string directly as marker content
+        // String styles use CSS_VALUE_NONE internally, but their content must paint as text.
+        marker_prop->marker_type = CSS_VALUE_DECIMAL;
         content = strview_from_cstr(string_marker);
     } else if (!is_bullet_marker && !marker_prop->is_image_marker && !marker_prop->loaded_image) {
         int marker_len = counter_format(lycon->counter_context, "list-item", marker_style, marker_text, sizeof(marker_text));

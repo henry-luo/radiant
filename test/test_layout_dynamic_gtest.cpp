@@ -2285,6 +2285,36 @@ TEST_F(DynamicLayoutTest, ZeroPositionedSiblingsSharePaintAndHitOrder) {
     }
 }
 
+TEST_F(DynamicLayoutTest, StringListMarkersPaintAndRefreshAfterStyleChanges) {
+    load("<!doctype html><style>html,body{margin:0;background:white}"
+         "ul{margin:0;padding-left:60px;font-size:32px}li{height:50px}"
+         "</style><ul id='list' style=\"list-style-type:'– '\">"
+         "<li id='item'></li></ul>");
+    const char* styles[] = {"list-style-type:'– '", "list-style-type:'∗ '",
+                            "list-style-type:'· '", "list-style-type:none"};
+    for (int phase = 0; phase < 4; phase++) {
+        SCOPED_TRACE(phase);
+        ASSERT_TRUE(element("list")->set_attribute("style", styles[phase]));
+        radiant_recascade_document(document);
+        layout_html_doc(&ui, document, false);
+        render_html_doc(&ui, document->view_tree, "temp/string-list-marker.png");
+        ASSERT_FALSE(ui.render_failed);
+        int width, height, channels;
+        unsigned char* pixels = image_load("temp/string-list-marker.png", &width, &height, &channels, 4);
+        ASSERT_NE(pixels, nullptr);
+        ASSERT_GT(width, 60); ASSERT_GT(height, 50);
+        bool painted = false;
+        for (int y = 0; y < 50; y++) {
+            for (int x = 0; x < 60; x++) {
+                const unsigned char* pixel = pixels + (y * width + x) * 4;
+                if (pixel[0] < 240 || pixel[1] < 240 || pixel[2] < 240) painted = true;
+            }
+        }
+        EXPECT_EQ(painted, phase != 3);
+        image_free(pixels);
+    }
+}
+
 TEST_F(DynamicLayoutTest, PropagatedBodyBackgroundPrecedesNegativeStackingLayers) {
     const char* backgrounds[] = {"body{background:white}",
         "body{background:linear-gradient(white,blue)}", "html{background:lime}body{background:white}"};
