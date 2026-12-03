@@ -236,6 +236,7 @@ struct NativeGlContext {
     NativeGlResource webgl_copy;
     bool webgl_copy_current;
     bool extension_checked, floating_targets;
+    float max_texture_anisotropy;
     unsigned webgl_colorspace;
     uint64_t drawing; // the target the last native begin bound; a draw may not sample it
 #ifdef NATIVE_GL_ENABLED
@@ -378,6 +379,17 @@ static const char* native_gl_load(NativeGlContext* context) {
     NativeGlFunctions& gl = context->gl;
     GLint units=0;gl.GetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,&units);
     context->texture_units=units>0?(unsigned)units:0;
+    // Query only when supported: these enums are not core on older contexts.
+    context->max_texture_anisotropy = 1.0f;
+    GLint major = 0, minor = 0;
+    gl.GetIntegerv(GL_MAJOR_VERSION, &major); gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+    if (major > 4 || (major == 4 && minor >= 6) ||
+        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") ||
+        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic")) {
+        gl.GetFloatv(0x84FF, &context->max_texture_anisotropy); // GL_MAX_TEXTURE_MAX_ANISOTROPY
+        if (!isfinite(context->max_texture_anisotropy) || context->max_texture_anisotropy < 1.0f)
+            context->max_texture_anisotropy = 1.0f;
+    }
     str_copy(context->stats.driver, sizeof(context->stats.driver), (const char*)gl.GetString(GL_RENDERER), strlen((const char*)gl.GetString(GL_RENDERER)));
     str_copy(context->stats.version, sizeof(context->stats.version), (const char*)gl.GetString(GL_VERSION), strlen((const char*)gl.GetString(GL_VERSION)));
     str_copy(context->stats.shading_language, sizeof(context->stats.shading_language), (const char*)gl.GetString(GL_SHADING_LANGUAGE_VERSION), strlen((const char*)gl.GetString(GL_SHADING_LANGUAGE_VERSION)));
@@ -1110,6 +1122,9 @@ NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface*
         (!mipmaps&&sampler.min_filter!=GL_NEAREST&&sampler.min_filter!=GL_LINEAR)||
         (sampler.mag_filter!=GL_NEAREST&&sampler.mag_filter!=GL_LINEAR)) {native_gl_error(context,"invalid texture sampler");return {};}
     if(!sampler.max_size||sampler.max_size>GL_DIMENSION_LIMIT) {native_gl_error(context,"invalid texture max-size");return {};}
+    if (!isfinite(sampler.anisotropy) || sampler.anisotropy < 0.0f ||
+        (sampler.anisotropy > 0.0f && sampler.anisotropy < 1.0f))
+        { native_gl_error(context,"invalid texture anisotropy"); return {}; }
     unsigned step=1;
     while(((unsigned)image->width+step-1)/step>sampler.max_size||((unsigned)image->height+step-1)/step>sampler.max_size) step*=2;
     unsigned upload_width=((unsigned)image->width+step-1)/step,upload_height=((unsigned)image->height+step-1)/step;
@@ -1144,6 +1159,10 @@ NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface*
     gl.TexImage2D(GL_TEXTURE_2D, 0, sampler.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, upload_width, upload_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, sampler.min_filter); gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, sampler.mag_filter);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, sampler.wrap_s); gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, sampler.wrap_t);
+    if (context->max_texture_anisotropy > 1.0f && sampler.anisotropy != 1.0f) {
+        float requested = sampler.anisotropy == 0.0f ? context->max_texture_anisotropy : sampler.anisotropy;
+        gl.TexParameterf(GL_TEXTURE_2D, 0x84FE, fminf(requested, context->max_texture_anisotropy)); // GL_TEXTURE_MAX_ANISOTROPY
+    }
     if(mipmaps) gl.GenerateMipmap(GL_TEXTURE_2D);
     mem_free(pixels);
     if (native_gl_check(context, "texture upload")) return {slot->id};

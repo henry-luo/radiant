@@ -2123,7 +2123,7 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
 static uint64_t scene3d_texture_upload_key(DomElement* source) {
     Scene3dSourceAttributeHash attributes;
     uint64_t key = 5381;
-    for (const char* field : {"src", "wrap-s", "wrap-t", "min-filter", "mag-filter", "max-size", "width", "height"})
+    for (const char* field : {"src", "wrap-s", "wrap-t", "min-filter", "mag-filter", "max-size", "anisotropy", "width", "height"})
         key = attributes.add(key, source, field);
     return key;
 }
@@ -2241,6 +2241,11 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         return {};
     }
     sampler.max_size = (unsigned)max_size;
+    if (!scene3d_number(definition->source, "anisotropy", 1.0f, &sampler.anisotropy) ||
+        sampler.anisotropy < 0.0f || (sampler.anisotropy > 0.0f && sampler.anisotropy < 1.0f)) {
+        scene3d_fail(build->entry, "texture anisotropy must be zero (GPU maximum) or at least one");
+        return {};
+    }
     sampler.srgb = srgb;
     unsigned raster_limit = 0;
     if (build->entry->projection.fit_model && build->ui->preview_still_images && build->ui->surface) {

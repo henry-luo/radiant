@@ -148,6 +148,7 @@ struct NativeGlSampler {
     unsigned wrap_s=0x812f,wrap_t=0x812f; // CLAMP_TO_EDGE
     unsigned min_filter=0x2601,mag_filter=0x2601; // LINEAR
     unsigned max_size=4096; // bound the uploaded resolution without changing the source image
+    float anisotropy=1.0f; // 0 uses the GPU maximum; unsupported devices use 1
     bool srgb=true; // false for data maps (normals, roughness, occlusion), sampled without sRGB decoding
 };
 NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface* image,
