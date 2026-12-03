@@ -6605,6 +6605,7 @@ uniform float mtoon;
 uniform vec3 mtoon_shade;
 uniform vec3 mtoon_shading; // shift, toony boundary and shift-map scale
 uniform vec3 mtoon_rim_color, mtoon_rim_factors, mtoon_matcap_color; // mix, power and lift
+uniform float mtoon_gi_equalization;
 uniform float mtoon_outline, mtoon_outline_mix;
 uniform vec3 mtoon_outline_color;
 // maps: metalness in B and roughness in G, occlusion in R, emission; an absent map is white
@@ -6634,11 +6635,16 @@ vec3 mtoon_light(vec3 base,vec3 emission) {
     float face=gl_FrontFacing?1.0:-1.0;
     vec3 n=normalize(world_normal)*face;
     if(maps.x>0.5) n=mapped_normal(normal_map,UV_normal_map,maps.y,n,face,maps.w>0.5);
-    vec3 incident=ambient+hemisphere_light(n);
-    vec3 result=base*incident;
+    // Two opposing world directions approximate the all-direction GI average required by MToon.
+    vec3 up=vec3(0.0,1.0,0.0), down=-up;
+    vec3 raw_gi=ambient+hemisphere_light(n);
+    vec3 uniform_gi=ambient+0.5*(hemisphere_light(up)+hemisphere_light(down));
 #ifdef ENVIRONMENT
-    result+=base*textureCubeUV(environment,n,1.0).rgb*environment_intensity;
+    raw_gi+=textureCubeUV(environment,n,1.0).rgb*environment_intensity;
+    uniform_gi+=0.5*(textureCubeUV(environment,up,1.0).rgb+textureCubeUV(environment,down,1.0).rgb)*environment_intensity;
 #endif
+    vec3 incident=mix(raw_gi,uniform_gi,mtoon_gi_equalization);
+    vec3 result=base*incident;
     vec3 shade=mtoon_shade*vertex_color.rgb;
 #if HAS_mtoon_shade_map
     shade*=texture(mtoon_shade_map,map_uv(UV_mtoon_shade_map)).rgb;
@@ -6666,8 +6672,8 @@ vec3 mtoon_light(vec3 base,vec3 emission) {
     // MatCap coordinates depend on the view-space normal, not mesh UVs.
     vec3 axis=vec3(v.z,0.0,-v.x);
     axis=length(axis)>0.0?normalize(axis):vec3(1.0,0.0,0.0);
-    vec3 up=cross(v,axis);
-    vec3 uv=vec3(0.5+0.5*vec2(dot(axis,view_n),-dot(up,view_n)),1.0);
+    vec3 matcap_up=cross(v,axis);
+    vec3 uv=vec3(0.5+0.5*vec2(dot(axis,view_n),-dot(matcap_up,view_n)),1.0);
     // Imported maps use flipped image coordinates; generated MatCap UVs must follow them too.
     uv.y=1.0-uv.y;
     vec2 matcap_uv=vec2(dot(uv_rows[UV_mtoon_matcap_map*2],uv),dot(uv_rows[UV_mtoon_matcap_map*2+1],uv));
@@ -10100,6 +10106,7 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
         !scene3d_uniform(entry, program, "mtoon_rim_color", material->mtoon_colors[SCENE_TOON_RIM], 3) ||
         !scene3d_uniform(entry, program, "mtoon_rim_factors", material->mtoon_values + SCENE_TOON_RIM_MIX, 3) ||
         !scene3d_uniform(entry, program, "mtoon_matcap_color", material->mtoon_colors[SCENE_TOON_MATCAP], 3) ||
+        !scene3d_uniform(entry, program, "mtoon_gi_equalization", material->mtoon_values + SCENE_TOON_GI_EQUALIZATION, 1) ||
         !scene3d_uniform(entry, program, "mtoon_outline_color", material->mtoon_colors[SCENE_TOON_OUTLINE], 3) ||
         !scene3d_uniform(entry, program, "mtoon_outline_width", material->mtoon_values + SCENE_TOON_OUTLINE_WIDTH, 1) ||
         !scene3d_uniform(entry, program, "mtoon_outline_mix", material->mtoon_values + SCENE_TOON_OUTLINE_MIX, 1) ||
