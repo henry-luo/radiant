@@ -28,6 +28,10 @@ struct Scene3dPoseUpdate {
 };
 bool scene3d_control_pose_batch(Scene3dEntry* entry, DomElement* root, const Scene3dPoseUpdate* updates, size_t count);
 
+// Rows contain the authored instance-data attributes in declaration order.
+bool scene3d_control_instance_stream(Scene3dEntry* entry, DomElement* root, DomElement* mesh,
+                                     unsigned count, const float* values, size_t length);
+
 Scene3dEntry* scene3d_control_open(DomElement* root);
 bool scene3d_control_prepare_services(Scene3dEntry* entry, DomElement* root);
 bool scene3d_control_prepare_audio(Scene3dEntry* entry, DomElement* root);

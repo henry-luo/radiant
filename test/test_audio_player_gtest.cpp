@@ -386,6 +386,32 @@ TEST_F(DecodedAudioPlayer, ConvertsMonoAndSampleRateBeforeTheCallback) {
     EXPECT_EQ(rdt_audio_state(player), RDT_AUDIO_ENDED);
 }
 
+TEST_F(DecodedAudioPlayer, DirectSignedStereoPcmMatchesWavResampling) {
+    constexpr unsigned rate = 24000, frames = 537;
+    int16_t pcm[frames * 2] = {};
+    unsigned char wav[44 + sizeof(pcm)];
+    ASSERT_EQ(audio_fixture_wave(wav, sizeof(wav), rate, 2, frames, 0, 0), sizeof(wav));
+    for (unsigned i = 40; i < frames * 2; i++) {
+        pcm[i] = (int16_t)((int)(i * 57 % 2301) * 23 - 27000);
+        const uint16_t word = (uint16_t)pcm[i];
+        wav[44 + i * 2] = (unsigned char)word;
+        wav[45 + i * 2] = (unsigned char)(word >> 8);
+    }
+    player = rdt_audio_open_bytes(wav, sizeof(wav));
+    ASSERT_NE(player, nullptr);
+    const size_t budget = rdt_audio_pcm_storage_bytes(rdt_audio_frames(player));
+    peer = rdt_audio_open_pcm16(pcm, frames, rate, budget);
+    ASSERT_NE(peer, nullptr);
+    EXPECT_EQ(rdt_audio_open_pcm16(pcm, frames, rate, budget - 1), nullptr);
+    ASSERT_EQ(rdt_audio_frames(player), rdt_audio_frames(peer));
+    float decoded[frames * 4] = {}, direct[frames * 4] = {};
+    ASSERT_TRUE(rdt_audio_play(player, 1));
+    ASSERT_TRUE(rdt_audio_play(peer, 1));
+    rdt_audio_mix(player, decoded, frames * 2, 0);
+    rdt_audio_mix(peer, direct, frames * 2, 0);
+    EXPECT_EQ(memcmp(decoded, direct, sizeof(decoded)), 0);
+}
+
 TEST_F(DecodedAudioPlayer, RenderingPartitionsDoNotChangePcmOrPlayhead) {
     unsigned char bytes[44 + 64 * 4];
     size_t length = audio_fixture_wave(bytes, sizeof(bytes), AUDIO_BUS_RATE, 2, 64, 0, 0);

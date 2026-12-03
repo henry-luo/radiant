@@ -146,6 +146,24 @@ RdtAudio* rdt_audio_adopt_pcm(float* samples, size_t frames) {
     for (size_t i = 0; i < frames * 2; i++) if (!isfinite(samples[i])) return nullptr;
     return audio_pcm_finish(pcm);
 }
+RdtAudio* rdt_audio_open_pcm16(const int16_t* samples, size_t frames, unsigned rate, size_t storage_budget) {
+    if (!samples || !frames || frames > RDT_AUDIO_SOURCE_LIMIT / (2 * sizeof(int16_t)) ||
+        rate < 8000 || rate > 192000) return nullptr;
+    const auto config = ma_decoder_config_init(ma_format_f32, 2, AUDIO_BUS_RATE);
+    auto converter = ma_data_converter_config_init(ma_format_s16, ma_format_f32, 2, 2, rate, AUDIO_BUS_RATE);
+    converter.resampling = config.resampling;
+    ma_uint64 expected = ma_convert_frames_ex(nullptr, 0, samples, frames, &converter);
+    const size_t bytes = rdt_audio_pcm_storage_bytes((size_t)expected);
+    if (!bytes || bytes > storage_budget) return nullptr;
+    auto* converted = rdt_audio_pcm_alloc((size_t)expected);
+    if (!converted) return nullptr;
+    const ma_uint64 produced = ma_convert_frames_ex(converted, expected, samples, frames, &converter);
+    if (produced != expected) {
+        mem_free(converted);
+        return nullptr;
+    }
+    return rdt_audio_adopt_pcm(converted, (size_t)produced);
+}
 RdtAudio* rdt_audio_open_bytes_limit(const void* bytes, size_t length, size_t storage_budget) {
     const size_t header = sizeof(RdtAudio) + sizeof(AudioPcm);
     if (!bytes || !length || length > RDT_AUDIO_SOURCE_LIMIT || storage_budget < header + 2 * sizeof(float))

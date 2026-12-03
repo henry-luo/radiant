@@ -32,6 +32,8 @@ extern "C" {
 RdtAudio* rdt_audio_open_bytes(const void* bytes, size_t length);
 // storage_budget includes the player and retained PCM; document owners share a finite budget.
 RdtAudio* rdt_audio_open_bytes_limit(const void* bytes, size_t length, size_t storage_budget);
+// Converts borrowed interleaved signed 16-bit stereo PCM to the audio bus format.
+RdtAudio* rdt_audio_open_pcm16(const int16_t* samples, size_t frames, unsigned rate, size_t storage_budget);
 // consumes an owned, exact-size stereo 48-kHz float allocation, including on failure.
 RdtAudio* rdt_audio_adopt_pcm(float* samples, size_t frames);
 size_t rdt_audio_pcm_storage_bytes(size_t frames);

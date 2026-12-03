@@ -291,6 +291,7 @@ struct Scene3dMesh {
     Scene3dMatrix local_instance;
     NativeGlResource instances, vertices, instance_data[SCENE_INSTANCE_DATA_LIMIT], particle_positions, particle_births;
     Scene3dInstanceData* retained_data;
+    uint64_t instance_stream_revision;
     unsigned retained_data_count, retained_data_capacity;
     uint32_t sampled_generation;
     bool sampled;
@@ -459,6 +460,15 @@ struct Scene3dDrivenPose {
 using Scene3dDrivenPoses = TypedHashMap<Scene3dDrivenPose, Scene3dDrivenPose>;
 static constexpr size_t SCENE3D_DRIVEN_LIMIT = 8192;
 
+struct Scene3dInstanceStream {
+    Scene3dInstanceStream* next;
+    DomNodeRef source;
+    uint64_t revision;
+    unsigned count, capacity, stride;
+    float* values;
+};
+static constexpr unsigned SCENE_INSTANCE_STREAM_LIMIT = 16;
+
 struct Scene3dBranch {
     Scene3dSourceFingerprint fingerprint;
     uint64_t source_weight;
@@ -614,6 +624,8 @@ struct Scene3dEntry {
     NativeGlResource skeleton_program, skeleton_buffer, skeleton_vertices;
     Scene3dProjection projection;
     Scene3dDrivenPoses driven_poses;
+    Scene3dInstanceStream* instance_streams;
+    unsigned instance_stream_count;
     uint64_t driven_revision, drawn_driven_revision;
     double drawn_uv_time;
     bool uv_animated;
@@ -950,6 +962,29 @@ static unsigned scene3d_instance_capacity(unsigned count) {
     while (capacity < count) capacity *= 2;
     return capacity;
 }
+static bool scene3d_instance_stream_capacity(DomElement* node, unsigned minimum, unsigned* capacity) {
+    if (!scene3d_present(node, "instance-capacity")) {
+        *capacity = scene3d_instance_capacity(minimum);
+        return true;
+    }
+    float value;
+    if (!scene3d_number(node, "instance-capacity", 0, &value) ||
+        value < minimum || value > SCENE3D_INSTANCE_LIMIT || floorf(value) != value) return false;
+    *capacity = (unsigned)value;
+    return true;
+}
+static Scene3dInstanceStream** scene3d_instance_stream_slot(Scene3dEntry* entry, DomNodeRef source) {
+    auto** slot = &entry->instance_streams;
+    while (*slot && dom_node_ref_identity_compare((*slot)->source, source)) slot = &(*slot)->next;
+    return slot;
+}
+static void scene3d_instance_stream_release(Scene3dEntry* entry, Scene3dInstanceStream** slot) {
+    auto* stream = *slot;
+    *slot = stream->next;
+    mem_free(stream->values);
+    mem_free(stream);
+    --entry->instance_stream_count;
+}
 static bool scene3d_has_instance_data(DomElement* node) {
     Scene3dObjectValue object(node, "instance-data");
     return object.value.isMap() && object.value.asMap().size() != 0;
@@ -1058,7 +1093,8 @@ static bool scene3d_hash_source(DomNode* node, uint64_t* hash, unsigned* count, 
                 float number;
                 if (!scene3d_number(element, key, 1, &number) || number < 1 ||
                     number > SCENE3D_INSTANCE_LIMIT || floorf(number) != number) return false;
-                unsigned count = (unsigned)number, capacity = scene3d_instance_capacity(count);
+                unsigned count = (unsigned)number, capacity;
+                if (!scene3d_instance_stream_capacity(element, count, &capacity)) return false;
                 *hash = hash_djb2_add_extend(*hash, key, strlen(key) + 1);
                 *hash = hash_djb2_add_extend(*hash, &capacity, sizeof(capacity));
                 if (!appearance_started) {
@@ -3906,7 +3942,9 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
         if (!mesh->retained_data) return false;
         memcpy(mesh->retained_data, data, data_count * sizeof(Scene3dInstanceData));
         mesh->retained_data_count = data_count;
-        mesh->retained_data_capacity = matrices ? count : scene3d_instance_capacity(count);
+        mesh->retained_data_capacity = count;
+        if (!matrices && !scene3d_instance_stream_capacity(build->mesh_source, count, &mesh->retained_data_capacity))
+            return scene3d_fail(build->entry, "instance-capacity must cover the instance count and fit the instance quota");
         for (unsigned i = 0; i < data_count; i++) {
             float* values = (float*)pool_calloc(pool, mesh->retained_data_capacity * data[i].components * sizeof(float));
             if (!values) return false;
@@ -5351,6 +5389,32 @@ static bool scene3d_refresh_instance_data(Scene3dEntry* entry, DomElement* node,
     mesh->instance_hash = hash;
     return true;
 }
+static bool scene3d_refresh_instance_stream(Scene3dEntry* entry, Scene3dMesh* mesh,
+                                             const Scene3dInstanceStream* stream) {
+    unsigned stride = 0;
+    for (unsigned i = 0; i < mesh->retained_data_count; i++) stride += mesh->retained_data[i].components;
+    if (mesh->instance_matrices || mesh->instance_color || stride != stream->stride ||
+        stream->count > mesh->retained_data_capacity)
+        return scene3d_fail(entry, "instance stream no longer matches the authored mesh");
+    unsigned offset = 0;
+    uint64_t hash = 0;
+    for (unsigned i = 0; i < mesh->retained_data_count; i++) {
+        const auto& data = mesh->retained_data[i];
+        float* values = const_cast<float*>(data.values);
+        for (unsigned row = 0; row < stream->count; row++)
+            memcpy(values + row * data.components, stream->values + row * stride + offset,
+                   data.components * sizeof(float));
+        const size_t bytes = stream->count * data.components * sizeof(float);
+        if (!native_gl_buffer_update(entry->graphics, mesh->instance_data[i], values, bytes)) return false;
+        entry->stats.pose_instance_uploads++;
+        hash = hashmap_xxhash3(values, bytes, hash, 0);
+        offset += data.components;
+    }
+    mesh->instance_count = stream->count;
+    mesh->instance_hash = hash;
+    mesh->instance_stream_revision = stream->revision;
+    return true;
+}
 static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool projected,
                                 bool trusted, bool animation_changed, bool refresh_bind) {
     // share the ownership index across the source and bone checks for this pose.
@@ -5435,8 +5499,16 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
             }
             scene3d_particle_bounds(mesh, particles);
             mesh->visible = mesh->visible && particles.count != 0;
-        } else if (!projected && authored_changed && !scene3d_refresh_instance_data(entry, element, mesh)) {
-            return false;
+        } else {
+            const auto* stream = mesh->retained_data_count && entry->instance_streams
+                ? *scene3d_instance_stream_slot(entry, pose.source) : nullptr;
+            if (stream) {
+                if (stream->revision != mesh->instance_stream_revision &&
+                    !scene3d_refresh_instance_stream(entry, mesh, stream)) return false;
+            } else if (!projected && (authored_changed || mesh->instance_stream_revision)) {
+                if (!scene3d_refresh_instance_data(entry, element, mesh)) return false;
+                mesh->instance_stream_revision = 0;
+            }
         }
         if (world_changed) {
             float determinant = scene3d_determinant(mesh->world.v);
@@ -5558,6 +5630,7 @@ static void scene3d_entry_destroy(Scene3dEntry* entry) {
     mem_free(entry->shader_programs);
     mem_free(entry->environment_path);
     entry->driven_poses.destroy();
+    while (entry->instance_streams) scene3d_instance_stream_release(entry, &entry->instance_streams);
     mem_free(entry);
 }
 static void scene3d_registry_destroy(DomDocumentResourceData* data) {
@@ -5723,6 +5796,17 @@ static void scene3d_note_source_epoch(DomDocument* document, uint32_t before, Do
         key.source = dom_node_ref(target);
         for (auto* entry = registry->entries; entry; entry = entry->next) {
             if (entry->driven_poses.erase(key)) ++entry->driven_revision;
+        }
+    }
+    if (attribute_write && attribute &&
+        (!strcmp(attribute, "instance-data") || !strcmp(attribute, "instance-count") ||
+         !strcmp(attribute, "instance-capacity") || !strcmp(attribute, "instances"))) {
+        for (auto* entry = registry->entries; entry; entry = entry->next) {
+            auto** slot = scene3d_instance_stream_slot(entry, dom_node_ref(target));
+            if (*slot) {
+                scene3d_instance_stream_release(entry, slot);
+                ++entry->driven_revision;
+            }
         }
     }
     // camera pose and lens attributes are excluded from every projection fingerprint.
@@ -5907,6 +5991,72 @@ static void scene3d_prune_driven_poses(Scene3dEntry* entry, DomElement* root) {
         // Deletion can relocate entries in the probe chain.
         cursor = 0;
     }
+}
+
+static void scene3d_prune_instance_streams(Scene3dEntry* entry, DomElement* root) {
+    DomNodeValidationScope owners(root->doc);
+    auto** slot = &entry->instance_streams;
+    while (*slot) {
+        if (scene3d_contains_pose_node(root, dom_node_ref_validate(root->doc, (*slot)->source)))
+            slot = &(*slot)->next;
+        else
+            scene3d_instance_stream_release(entry, slot);
+    }
+}
+
+bool scene3d_control_instance_stream(Scene3dEntry* entry, DomElement* root, DomElement* node,
+                                     unsigned count, const float* values, size_t length) {
+    if (!node || node->doc != root->doc || !scene3d_tag(node, "mesh") || !dom_node_is_connected(root) ||
+        !scene3d_contains_pose_node(root, node) || !count || !values ||
+        !scene3d_present(node, "instance-capacity") || scene3d_present(node, "instances")) return false;
+    auto** slot = scene3d_instance_stream_slot(entry, dom_node_ref(node));
+    auto* stream = *slot;
+    unsigned stride = stream ? stream->stride : 0;
+    unsigned capacity = stream ? stream->capacity : 0;
+    if (!stream) {
+        float initial;
+        if (!scene3d_number(node, "instance-count", 1, &initial) || initial < 1 ||
+            initial > SCENE3D_INSTANCE_LIMIT || floorf(initial) != initial ||
+            !scene3d_instance_stream_capacity(node, (unsigned)initial, &capacity)) return false;
+        Scene3dObjectValue object(node, "instance-data");
+        const auto map = object.value.asMap();
+        if (!map.size() || map.size() > SCENE_INSTANCE_DATA_LIMIT) return false;
+        auto entries = map.entries();
+        const char* name;
+        ItemReader value;
+        while (entries.next(&name, &value)) {
+            const auto length = value.asArray().length();
+            if (!scene3d_shader_name(name) || length < initial || length > 4 * initial ||
+                length % (unsigned)initial) return false;
+            stride += (unsigned)length / (unsigned)initial;
+        }
+    }
+    const size_t used = (size_t)count * stride;
+    if (count > capacity || length < used) return false;
+    for (size_t i = 0; i < used; i++) if (!isfinite(values[i])) return false;
+    if (!stream) {
+        if (entry->instance_stream_count >= SCENE_INSTANCE_STREAM_LIMIT) {
+            scene3d_prune_instance_streams(entry, root);
+            if (entry->instance_stream_count >= SCENE_INSTANCE_STREAM_LIMIT) return false;
+            slot = scene3d_instance_stream_slot(entry, dom_node_ref(node));
+        }
+        stream = (Scene3dInstanceStream*)mem_calloc(1, sizeof(Scene3dInstanceStream), MEM_CAT_RENDER);
+        if (!stream) return false;
+        stream->values = (float*)mem_alloc((size_t)capacity * stride * sizeof(float), MEM_CAT_RENDER);
+        if (!stream->values) {
+            mem_free(stream);
+            return false;
+        }
+        stream->source = dom_node_ref(node);
+        stream->capacity = capacity;
+        stream->stride = stride;
+        *slot = stream;
+        ++entry->instance_stream_count;
+    }
+    memcpy(stream->values, values, used * sizeof(float));
+    stream->count = count;
+    stream->revision = ++entry->driven_revision;
+    return true;
 }
 
 bool scene3d_control_pose_batch(Scene3dEntry* entry, DomElement* root, const Scene3dPoseUpdate* updates, size_t count) {
@@ -11754,6 +11904,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     Scene3dProjection* p = &entry->projection;
     if ((reproject || patched) && entry->driven_poses.count())
         scene3d_prune_driven_poses(entry, root);
+    if ((reproject || patched) && entry->instance_streams) scene3d_prune_instance_streams(entry, root);
     // a rejected frame may have updated only some draw records before the validation failed.
     bool appearance_changed = !reproject && (patch == SCENE_PATCH_APPLIED || !entry->snapshot ||
         (patch != SCENE_PATCH_ASSET && (keys.appearance != entry->appearance_key || keys.transforms != entry->transform_key)));
