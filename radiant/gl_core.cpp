@@ -1609,7 +1609,7 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
     if (restore_srgb) gl.Disable(GL_FRAMEBUFFER_SRGB);
     if (draw->transparent) { gl.Enable(GL_BLEND); gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
     else gl.Disable(GL_BLEND);
-    gl.DepthMask(draw->transparent ? GL_FALSE : GL_TRUE);
+    gl.DepthMask(draw->transparent && !draw->transparent_depth_write ? GL_FALSE : GL_TRUE);
     // A biased depth prepass hides rear wireframe edges without painting an artificial surface color.
     gl.ColorMask(!draw->depth_only,!draw->depth_only,!draw->depth_only,!draw->depth_only);
     if (draw->depth_only) { gl.Enable(GL_POLYGON_OFFSET_FILL);gl.PolygonOffset(1,1); }

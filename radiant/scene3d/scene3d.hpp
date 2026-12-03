@@ -73,6 +73,8 @@ bool scene3d_runtime_pause(Scene3dRuntime* runtime, bool paused);
 bool scene3d_runtime_time_scale(Scene3dRuntime* runtime, double scale);
 // timed native observers use the existing coordinator without adding a solver phase.
 bool scene3d_runtime_clock_work(Scene3dRuntime* runtime, bool enabled);
+// visual material animation and audio cues retain independent clock ownership.
+bool scene3d_runtime_visual_work(Scene3dRuntime* runtime, bool enabled);
 bool scene3d_runtime_advance(Scene3dRuntime* runtime, double elapsed);
 bool scene3d_runtime_step(Scene3dRuntime* runtime, size_t ticks);
 bool scene3d_runtime_reset_clock(Scene3dRuntime* runtime, uint64_t tick);

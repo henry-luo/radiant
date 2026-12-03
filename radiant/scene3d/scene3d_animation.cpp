@@ -416,7 +416,7 @@ static Scene3dAnimationBinding* scene3d_animation_resolve(Scene3dAnimationState*
 static bool scene3d_animation_numbers(Scene3dAnimationState* state, DomElement* node, const char* name,
                                       const double** values, unsigned* count) {
     float* source = nullptr;
-    if (!scene3d_numbers(node, name, state->pool, &source, count, 1048576))
+    if (!scene3d_numbers(node, name, state->pool, &source, count, SCENE3D_ANIMATION_STREAM_LIMIT))
         return false;
     if (!*count) {
         *values = nullptr;
@@ -440,7 +440,7 @@ static bool scene3d_animation_numbers(Scene3dAnimationState* state, DomElement* 
                 return true;
             }
         }
-    if (*count > 1048576 - state->number_count) {
+    if (*count > SCENE3D_ANIMATION_STREAM_LIMIT - state->number_count) {
         pool_free(state->pool, source);
         state->diagnostic = "animation key data quota exceeded";
         return false;

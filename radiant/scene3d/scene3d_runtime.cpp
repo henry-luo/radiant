@@ -41,7 +41,7 @@ struct Scene3dRuntime {
     double clock_anchor_ms, clock_anchor_scheduler;
     double animation_ahead;
     unsigned max_substeps;
-    bool sampling, admitting, clock_work, clock_anchor_valid, clock_anchor_virtual;
+    bool sampling, admitting, clock_work, visual_work, clock_anchor_valid, clock_anchor_virtual;
     const char* diagnostic;
 };
 
@@ -58,7 +58,7 @@ static bool scene3d_runtime_commands_pending(const Scene3dRuntime* runtime) {
     return false;
 }
 static bool scene3d_runtime_needs_clock(Scene3dRuntime* runtime) {
-    return scene3d_runtime_active(runtime) || scene3d_runtime_commands_pending(runtime) || runtime->clock_work;
+    return scene3d_runtime_active(runtime) || scene3d_runtime_commands_pending(runtime) || runtime->clock_work || runtime->visual_work;
 }
 static void scene3d_runtime_command_finish(Scene3dRuntime* runtime, const Scene3dCommandBatch& batch,
                                            const char* diagnostic) {
@@ -531,6 +531,12 @@ bool scene3d_runtime_clock_work(Scene3dRuntime* runtime, bool enabled) {
     if (!runtime) return false;
     if (runtime->clock_work == enabled) return true;
     runtime->clock_work = enabled;
+    return scene3d_runtime_schedule(runtime);
+}
+bool scene3d_runtime_visual_work(Scene3dRuntime* runtime, bool enabled) {
+    if (!runtime) return false;
+    if (runtime->visual_work == enabled) return true;
+    runtime->visual_work = enabled;
     return scene3d_runtime_schedule(runtime);
 }
 bool scene3d_runtime_step(Scene3dRuntime* runtime, size_t ticks) {

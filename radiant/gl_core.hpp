@@ -50,6 +50,7 @@ struct NativeGlDraw {
     bool depth_test = true;
     bool display_blend = false; // blend encoded sRGB output against the encoded color target
     NativeGlDrawMode mode = NATIVE_GL_DRAW_FILL;
+    bool transparent_depth_write = false; // MToon may write depth while blending
 };
 struct NativeGlUniform { NativeGlResource program; int location; uint64_t generation; };
 // Holds the context current across a run of calls (one scene frame): each call then skips
