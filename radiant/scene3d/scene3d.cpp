@@ -165,7 +165,8 @@ struct Scene3dMaterial {
     uint32_t sampled_generation;
     bool branch_local, sampled, animated;
     float color[4], emissive[3], fresnel_rim[3]; // colors are linear
-    float mtoon_shade[3], mtoon_shading[3]; // shade color, shift, boundary width and shift-map scale
+    float mtoon_colors[SCENE_TOON_COLOR_COUNT][3], mtoon_values[SCENE_TOON_VALUE_COUNT];
+    float mtoon_uv_motion[3];
     float pbr[2];                // standard materials: metalness, roughness
     // standard materials' maps (metalness in B and roughness in G; occlusion in R) and their strengths
     NativeGlResource maps[SCENE_MAP_COUNT];
@@ -174,8 +175,10 @@ struct Scene3dMaterial {
     float outdoor[SCENE_OUTDOOR_COUNT], foliage_color[3], wind_gust[3];
     float alpha_cutoff; // alpha-mode 'mask': fragments below it are discarded; 0 otherwise
     bool source_transparent, authored_transparent;
-    bool lambert, standard, physical, mtoon, transparent, force_opaque, depth_only, display_blend, transparent_depth_write, opaque_no_depth_write;
-    int side;
+    bool lambert, standard, physical, mtoon, transparent, force_opaque, alpha_mask, depth_only, display_blend;
+    bool mtoon_zwrite;
+    int side, mtoon_queue, mtoon_outline_mode;
+    bool transparent_depth_write, opaque_no_depth_write;
     float physical_values[SCENE_PHYSICAL_COUNT], physical_colors[SCENE_PHYSICAL_COLORS][3], dielectric;
     bool transmission; // declared factor/map/track; numeric playback does not change the program key
     float uv_rows[SCENE_MAP_COUNT][6], uv_sets[SCENE_MAP_COUNT]; // base, metal-rough, normal, occlusion, emission
@@ -376,6 +379,7 @@ struct Scene3dObjectPose {
     Scene3dMatrix world, local;
     Scene3dObjectPose* parent;
     uint32_t local_generation;
+    uint64_t driven_revision;
     bool visible, local_visible, local_valid;
     bool world_changed, animated, animation_dirty;
 };
@@ -441,6 +445,20 @@ struct Scene3dSourceIndex {
 
 using Scene3dSourceMap = TypedHashMap<Scene3dSourceIndex, Scene3dSourceIndex>;
 
+struct Scene3dDrivenPose {
+    DomNodeRef source;
+    uint64_t revision;
+    float values[8];
+    static uint64_t hash(const Scene3dDrivenPose& value, uint64_t seed0, uint64_t seed1) {
+        return dom_node_ref_identity_hash(value.source, seed0, seed1);
+    }
+    static bool equals(const Scene3dDrivenPose& left, const Scene3dDrivenPose& right) {
+        return dom_node_ref_identity_compare(left.source, right.source) == 0;
+    }
+};
+using Scene3dDrivenPoses = TypedHashMap<Scene3dDrivenPose, Scene3dDrivenPose>;
+static constexpr size_t SCENE3D_DRIVEN_LIMIT = 8192;
+
 struct Scene3dBranch {
     Scene3dSourceFingerprint fingerprint;
     uint64_t source_weight;
@@ -479,7 +497,7 @@ struct Scene3dAssetBatch {
     Scene3dDrawStorage storage;
     Scene3dAssetBatch *next, **previous;
 };
-enum Scene3dPoseBinding { SCENE_POSE_NONE, SCENE_POSE_ENVIRONMENT, SCENE_POSE_SERVICES };
+enum Scene3dPoseBinding { SCENE_POSE_NONE, SCENE_POSE_SKIN, SCENE_POSE_ENVIRONMENT, SCENE_POSE_SERVICES };
 struct Scene3dProjection {
     Pool* pool;
     uint64_t pose_version;
@@ -584,7 +602,7 @@ struct Scene3dEntry {
     uint64_t environment_image_hash;
     // one depth map per casting light, re-rendered only when `shadow_keys` changes; the depth programs
     // (plain and alpha-masked); and a cleared map bound to the samplers of unused shadow slots
-    NativeGlResource shadow_maps[SCENE_SHADOW_LIMIT], shadow_programs[6], shadow_blank;
+    NativeGlResource shadow_maps[SCENE_SHADOW_LIMIT], shadow_programs[12], shadow_blank;
     unsigned shadow_sizes[SCENE_SHADOW_LIMIT];
     bool shadow_cubes[SCENE_SHADOW_LIMIT];
     uint64_t shadow_keys[SCENE_SHADOW_LIMIT], shadow_frame_keys[SCENE_SHADOW_LIMIT];
@@ -596,6 +614,10 @@ struct Scene3dEntry {
     NativeGlResource fullscreen_buffer, fullscreen_triangle; // one full-screen triangle for every pass
     NativeGlResource skeleton_program, skeleton_buffer, skeleton_vertices;
     Scene3dProjection projection;
+    Scene3dDrivenPoses driven_poses;
+    uint64_t driven_revision, drawn_driven_revision;
+    double drawn_uv_time;
+    bool uv_animated;
     Scene3dRuntime* runtime;
     Scene3dAnimationState* animation;
     uint64_t animated_generation;
@@ -1297,7 +1319,17 @@ bool scene3d_vector(DomElement* node, const char* key, Scene3dVec fallback, Scen
     *result = present ? Scene3dVec{data[0], data[1], data[2]} : fallback;
     return true;
 }
-static bool scene3d_local(DomElement* node, Scene3dMatrix* matrix, Scene3dAnimationState* animation = nullptr) {
+static Scene3dEntry* scene3d_entry(DomElement* root, bool create);
+
+static const Scene3dDrivenPose* scene3d_driven_pose(const Scene3dEntry* entry, DomElement* node) {
+    if (!entry || !entry->driven_poses.initialized()) return nullptr;
+    Scene3dDrivenPose key = {};
+    key.source = dom_node_ref(node);
+    return entry->driven_poses.get(key);
+}
+
+static bool scene3d_local(DomElement* node, Scene3dMatrix* matrix, Scene3dAnimationState* animation = nullptr,
+                          const Scene3dDrivenPose* driven = nullptr) {
     bool authored_matrix;
     if (!scene3d_components(node, "matrix", matrix->v, 16, &authored_matrix))
         return false;
@@ -1309,8 +1341,16 @@ static bool scene3d_local(DomElement* node, Scene3dMatrix* matrix, Scene3dAnimat
         return scene3d_inverse_affine(*matrix, &inverse);
     }
     Scene3dVec position, rotation, scale;
-    if (!scene3d_vector(node, "position", {}, &position) || !scene3d_vector(node, "rotation", {}, &rotation) ||
-        !scene3d_vector(node, "scale", {1, 1, 1}, &scale) || scale.x == 0 || scale.y == 0 || scale.z == 0)
+    if (driven && driven->values[7] != 0) {
+        const float* numbers = driven->values;
+        position = {numbers[4], numbers[5], numbers[6]};
+        scale = {numbers[7], numbers[7], numbers[7]};
+    } else if (!scene3d_vector(node, "position", {}, &position) ||
+               !scene3d_vector(node, "scale", {1, 1, 1}, &scale)) {
+        return false;
+    }
+    if ((!driven && !scene3d_vector(node, "rotation", {}, &rotation)) ||
+        scale.x == 0 || scale.y == 0 || scale.z == 0)
         return false;
     AnimationValue value = {};
     if (scene3d_animation_value(animation, node, "position", &value))
@@ -1321,8 +1361,12 @@ static bool scene3d_local(DomElement* node, Scene3dMatrix* matrix, Scene3dAnimat
         return false;
     bool quaternion;
     float q[4];
-    if (!scene3d_components(node, "quaternion", q, 4, &quaternion))
+    if (driven) {
+        memcpy(q, driven->values, sizeof(q));
+        quaternion = true;
+    } else if (!scene3d_components(node, "quaternion", q, 4, &quaternion)) {
         return false;
+    }
     bool animated_quaternion = scene3d_animation_value(animation, node, "quaternion", &value);
     if (quaternion || animated_quaternion) {
         if (!animated_quaternion)
@@ -1621,17 +1665,20 @@ static bool scene3d_collect_definitions(Scene3dBuild* build, DomElement* node, u
     Scene3dDefinition* d = &build->definitions[build->definition_count++];
     d->source = node;
     d->hidden = hidden || scene3d_audio_tag(node) || scene3d_navigation_tag(node);
-    // Bind matrices, simulation sources and captures can depend on authored ancestor transforms.
+    // Direct audio declarations sample the scene root through the audio service.
+    // Nested audio and simulations can depend on authored branch transforms.
     auto& pose_binding = build->entry->projection.pose_binding;
     if (pose_binding != SCENE_POSE_SERVICES) {
-        if (scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone") ||
-            scene3d_tag(node, "motion-controller") || scene3d_tag(node, "physics") ||
+        if (scene3d_tag(node, "motion-controller") || scene3d_tag(node, "physics") ||
             scene3d_tag(node, "rigid-body") || scene3d_tag(node, "particle-emitter") ||
-            scene3d_audio_tag(node) || scene3d_present(node, "physics") ||
+            (scene3d_audio_tag(node) && node->parent != build->root) || scene3d_present(node, "physics") ||
             scene3d_present(node, "physics-body"))
             pose_binding = SCENE_POSE_SERVICES;
         else if (scene3d_tag(node, "environment"))
             pose_binding = SCENE_POSE_ENVIRONMENT;
+        else if (pose_binding == SCENE_POSE_NONE &&
+                 (scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone")))
+            pose_binding = SCENE_POSE_SKIN;
     }
     if (!scene3d_read_definition_id(build->entry, node, d->id))
         return false;
@@ -2559,15 +2606,33 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
 // projection and retained pose refresh must read the same animated material values.
 static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene3dMaterial* material) {
     if (material->mtoon) {
-        float shade[4];
-        if (!scene3d_animated_color(entry, node, shade, "mtoon-shade", "#000000") ||
-            !scene3d_animated_number(entry, node, "mtoon-shift", 0, &material->mtoon_shading[0]) ||
-            !scene3d_animated_number(entry, node, "mtoon-toony", .9f, &material->mtoon_shading[1]) ||
-            !scene3d_animated_number(entry, node, "mtoon-shift-scale", 1, &material->mtoon_shading[2]) ||
-            !isfinite(material->mtoon_shading[0]) || !isfinite(material->mtoon_shading[2]) ||
-            !(material->mtoon_shading[1] >= 0 && material->mtoon_shading[1] <= 1))
-            return scene3d_fail(entry, "invalid MToon shading factors");
-        memcpy(material->mtoon_shade, shade, 3 * sizeof(float));
+        float queue;
+        const char* outline = scene3d_text(node, "mtoon-outline-mode");
+        if (scene3d_present(node, "mtoon-outline-mode") && (!outline ||
+            (strcmp(outline, "none") && strcmp(outline, "world") && strcmp(outline, "screen"))))
+            return scene3d_fail(entry, "invalid MToon outline mode");
+        material->mtoon_outline_mode = !outline || !strcmp(outline, "none") ? 0 : !strcmp(outline, "world") ? 1 : 2;
+        if (!scene3d_flag(node, "mtoon-zwrite", false, &material->mtoon_zwrite) ||
+            !scene3d_number(node, "mtoon-queue", 0, &queue) || !isfinite(queue) ||
+            queue < -9 || queue > 9 || floorf(queue) != queue ||
+            !scene3d_mtoon_queue_valid((int)queue, material->authored_transparent && !material->force_opaque,
+                                      material->mtoon_zwrite))
+            return scene3d_fail(entry, "invalid MToon render queue or depth-write flag");
+        material->mtoon_queue = (int)queue;
+        for (unsigned i = 0; i < SCENE_TOON_COLOR_COUNT; i++) {
+            const auto& spec = scene3d_mtoon_colors[i];
+            float color[4];
+            if (!scene3d_animated_color(entry, node, color, spec.attribute, spec.fallback))
+                return scene3d_fail(entry, "invalid MToon color");
+            memcpy(material->mtoon_colors[i], color, 3 * sizeof(float));
+        }
+        for (unsigned i = 0; i < SCENE_TOON_VALUE_COUNT; i++) {
+            const auto& spec = scene3d_mtoon_specs[i];
+            float* value = &material->mtoon_values[i];
+            if (!scene3d_animated_number(entry, node, spec.attribute, spec.fallback, value) ||
+                !isfinite(*value) || !scene3d_range_valid(spec.range, *value, true))
+                return scene3d_fail(entry, "invalid MToon shading factors");
+        }
     }
     if (scene3d_present(node, "fresnel-rim") && !material->physical)
         return scene3d_fail(entry, "fresnel rim requires a physical material");
@@ -2670,7 +2735,8 @@ static bool scene3d_map_coordinates(Scene3dEntry* entry, DomElement* source, Sce
 static void scene3d_set_map_coordinates(Scene3dMaterial* material, unsigned slot, const Scene3dTextureCoordinates& uv) {
     memcpy(material->uv_rows[slot], uv.rows, sizeof(uv.rows));
     material->uv_sets[slot] = uv.set;
-    material->required_uvs |= uv.requirement;
+    if (slot != SCENE_MAP_MTOON_MATCAP)
+        material->required_uvs |= uv.requirement;
 }
 
 static bool scene3d_material_map(Scene3dBuild* build, Scene3dMaterial* material, Scene3dDefinition* definition,
@@ -2685,7 +2751,7 @@ static bool scene3d_material_map(Scene3dBuild* build, Scene3dMaterial* material,
     if (!use)
         return false;
     use->slot = slot;
-    use->uv_requirement = uv.requirement;
+    use->uv_requirement = slot == SCENE_MAP_MTOON_MATCAP ? 0 : uv.requirement;
     *inputs = use;
     inputs = &use->next_input;
     scene3d_set_map_coordinates(material, slot, uv);
@@ -2738,10 +2804,22 @@ static Scene3dMaterial* scene3d_build_material(Scene3dBuild* build, Scene3dDefin
         scene3d_fail(build->entry, "MToon requires a standard material");
         return nullptr;
     }
-    if (!material->mtoon && (scene3d_present(node, "mtoon-shade") || scene3d_present(node, "mtoon-shift") ||
-                             scene3d_present(node, "mtoon-toony") || scene3d_present(node, "mtoon-shift-scale"))) {
-        scene3d_fail(build->entry, "MToon factors require an MToon material");
-        return nullptr;
+    if (!material->mtoon) {
+        if (scene3d_present(node, "mtoon-zwrite") || scene3d_present(node, "mtoon-queue") ||
+            scene3d_present(node, "mtoon-outline-mode")) {
+            scene3d_fail(build->entry, "MToon factors require an MToon material");
+            return nullptr;
+        }
+        for (const auto& spec : scene3d_mtoon_specs)
+            if (scene3d_present(node, spec.attribute)) {
+                scene3d_fail(build->entry, "MToon factors require an MToon material");
+                return nullptr;
+            }
+        for (const auto& spec : scene3d_mtoon_colors)
+            if (scene3d_present(node, spec.attribute)) {
+                scene3d_fail(build->entry, "MToon factors require an MToon material");
+                return nullptr;
+            }
     }
     material->source = dom_node_ref(node);
     material->transmission =
@@ -2793,6 +2871,7 @@ static Scene3dMaterial* scene3d_build_material(Scene3dBuild* build, Scene3dDefin
         return nullptr;
     }
     material->alpha_cutoff = mask ? cutoff : 0;
+    material->alpha_mask = mask;
     material->force_opaque = alpha_mode && (!strcmp(alpha_mode, "opaque") || mask);
     material->authored_transparent = material->transparent || (alpha_mode && !strcmp(alpha_mode, "blend"));
     material->source_transparent = material->authored_transparent;
@@ -4772,11 +4851,14 @@ static bool scene3d_read_object_pose(Scene3dEntry* entry, DomElement* node, Scen
         ? scene3d_animation_targets(entry->animation, pose->source) : pose->animated;
     pose->animation_dirty = animation_changed && (animated || pose->animated);
     pose->animated = animated;
+    const auto* driven = scene3d_driven_pose(entry, node);
+    const uint64_t revision = driven ? driven->revision : 0;
     bool local_changed = !pose->local_valid;
-    if (!trusted || local_changed || pose->local_generation != node->layer_generation || pose->animation_dirty) {
+    if (!trusted || local_changed || pose->local_generation != node->layer_generation ||
+        pose->animation_dirty || pose->driven_revision != revision) {
         Scene3dMatrix local;
         bool visible;
-        if (!scene3d_local(node, &local, entry->animation) ||
+        if (!scene3d_local(node, &local, entry->animation, driven) ||
             !scene3d_animated_flag(entry->animation, node, &visible)) {
             pose->local_valid = false;
             return scene3d_fail(entry, "invalid object transform or visibility");
@@ -4786,6 +4868,7 @@ static bool scene3d_read_object_pose(Scene3dEntry* entry, DomElement* node, Scen
         pose->local = local;
         pose->local_visible = visible;
         pose->local_generation = node->layer_generation;
+        pose->driven_revision = revision;
         pose->local_valid = true;
     }
     const auto* parent = pose->parent;
@@ -5111,11 +5194,13 @@ bool scene3d_world_pose(DomElement* root, DomElement* node, Scene3dAnimationStat
         return false;
     *world = scene3d_identity();
     *visible = true;
+    const auto* entry = authored ? nullptr : scene3d_entry(root, false);
     while (count) {
         DomElement* ancestor = ancestors[--count];
         Scene3dMatrix local;
         bool shown;
-        if (!scene3d_local(ancestor, &local, authored ? nullptr : animation) ||
+        if (!scene3d_local(ancestor, &local, authored ? nullptr : animation,
+                           scene3d_driven_pose(entry, ancestor)) ||
             !scene3d_animated_flag(animation, ancestor, &shown))
             return false;
         *world = scene3d_multiply(*world, local);
@@ -5291,7 +5376,7 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
     // share the ownership index across the source and bone checks for this pose.
     DomNodeValidationScope owners(root->doc);
     Scene3dProjection* p = &entry->projection;
-    const bool reuse = trusted && p->pose_binding != SCENE_POSE_SERVICES;
+    const bool reuse = trusted && p->pose_binding != SCENE_POSE_SERVICES && p->pose_binding != SCENE_POSE_SKIN;
     // Atmosphere tracks update render uniforms without recompiling the scene.
     if (!scene3d_animated_color(entry, root, p->background, "background", "transparent") ||
         !scene3d_animated_number(entry, root, "environment-intensity", 1, &p->environment_intensity) ||
@@ -5492,6 +5577,7 @@ static void scene3d_entry_destroy(Scene3dEntry* entry) {
     mem_free(entry->mapped_programs);
     mem_free(entry->shader_programs);
     mem_free(entry->environment_path);
+    entry->driven_poses.destroy();
     mem_free(entry);
 }
 static void scene3d_registry_destroy(DomDocumentResourceData* data) {
@@ -5649,6 +5735,15 @@ static void scene3d_note_source_epoch(DomDocument* document, uint32_t before, Do
         if (registry->source_epoch_end != before)
             registry->attribute_epoch_start = before;
         registry->attribute_writes[after % SCENE3D_SOURCE_WRITES] = dom_node_ref(target);
+    }
+    // An authored transform write releases the runtime override for that node.
+    if (attribute_write && attribute && strcmp(attribute, "visible") &&
+        (scene3d_pose_attribute(attribute) || !strcmp(attribute, "matrix"))) {
+        Scene3dDrivenPose key = {};
+        key.source = dom_node_ref(target);
+        for (auto* entry = registry->entries; entry; entry = entry->next) {
+            if (entry->driven_poses.erase(key)) ++entry->driven_revision;
+        }
     }
     // camera pose and lens attributes are excluded from every projection fingerprint.
     bool camera_only = attribute_write && scene3d_tag(target->as_element(), "camera") && attribute &&
@@ -5813,6 +5908,64 @@ static const char* scene3d_admit_services(void* owner) {
     return nullptr;
 }
 Scene3dEntry* scene3d_control_open(DomElement* root) { return scene3d_entry(root, true); }
+
+static bool scene3d_contains_pose_node(DomElement* root, DomNode* node) {
+    for (auto* parent = node ? node->parent.get() : nullptr; parent; parent = parent->parent)
+        if (parent == root) return true;
+    return false;
+}
+
+static void scene3d_prune_driven_poses(Scene3dEntry* entry, DomElement* root) {
+    auto& poses = entry->driven_poses;
+    DomNodeValidationScope owners(root->doc);
+    size_t cursor = 0;
+    Scene3dDrivenPose* pose;
+    while (poses.next(&cursor, &pose)) {
+        if (scene3d_contains_pose_node(root, dom_node_ref_validate(root->doc, pose->source))) continue;
+        auto removed = *pose;
+        poses.erase(removed);
+        // Deletion can relocate entries in the probe chain.
+        cursor = 0;
+    }
+}
+
+bool scene3d_control_pose_batch(Scene3dEntry* entry, DomElement* root, const Scene3dPoseUpdate* updates, size_t count) {
+    if (count == 0) return true;
+    if (count > SCENE3D_DRIVEN_LIMIT || !dom_node_is_connected(root)) return false;
+    auto& poses = entry->driven_poses;
+    size_t added = 0;
+    for (size_t i = 0; i < count; i++) {
+        const auto& update = updates[i];
+        auto* node = update.node;
+        if (!node || node->doc != root->doc || !scene3d_tag(update.node, "group") ||
+            !scene3d_contains_pose_node(root, update.node) || node->has_attribute("matrix"))
+            return false;
+        for (float value : update.values)
+            if (!isfinite(value)) return false;
+        if (update.values[0] == 0 && update.values[1] == 0 && update.values[2] == 0 && update.values[3] == 0)
+            return false;
+        added += !scene3d_driven_pose(entry, update.node);
+    }
+    if (poses.count() + added > SCENE3D_DRIVEN_LIMIT) {
+        scene3d_prune_driven_poses(entry, root);
+        if (poses.count() + added > SCENE3D_DRIVEN_LIMIT) return false;
+    }
+    // Reserve for the bounded table before publishing any part of the batch.
+    if (!poses.initialized() && !poses.init(SCENE3D_DRIVEN_LIMIT * 2)) return false;
+    const uint64_t revision = entry->driven_revision + 1;
+    for (size_t i = 0; i < count; i++) {
+        const auto& update = updates[i];
+        auto* previous = scene3d_driven_pose(entry, update.node);
+        if (previous && !memcmp(previous->values, update.values, sizeof(update.values))) continue;
+        Scene3dDrivenPose pose = {};
+        pose.source = dom_node_ref(update.node);
+        pose.revision = revision;
+        memcpy(pose.values, update.values, sizeof(pose.values));
+        poses.set(pose);
+        entry->driven_revision = revision;
+    }
+    return true;
+}
 bool scene3d_control_prepare_services(Scene3dEntry* entry, DomElement* root) {
     return scene3d_prepare_services(entry, root);
 }
@@ -6005,6 +6158,19 @@ layout(location=13) in vec3 morph_normal1;
 layout(location=14) in vec4 tangent;
 layout(location=15) in vec2 uv1;
 uniform mat4 model, projection;
+#ifdef STANDARD
+uniform float mtoon_outline, mtoon_outline_mode, mtoon_outline_width;
+uniform vec3 mtoon_uv_motion;
+uniform float mtoon_uv_active;
+#if HAS_mtoon_uv_mask_map
+uniform sampler2D mtoon_uv_mask_map;
+#endif
+uniform vec3 uv_rows[MAP_COUNT*2];
+uniform float uv_sets[MAP_COUNT];
+#if HAS_mtoon_outline_map
+uniform sampler2D mtoon_outline_map;
+#endif
+#endif
 uniform sampler2D palette;
 #ifdef PARTICLES
 uniform sampler2D particle_positions, particle_births, particle_order;
@@ -6175,6 +6341,34 @@ void main() {
     for (int i=0; i<4; i++) shadow_coords[i] = shadow_matrices[i] * vec4(placed.xyz + shadow_normal*shadow_params[i].z, 1.0);
 #endif
     gl_Position = projection * placed;
+#ifdef STANDARD
+    if (mtoon_outline > 0.5) {
+        // Extrude the deformed normal before projection, as in the MToon reference.
+        vec3 object_normal = normalize(posed_normal);
+        float width = mtoon_outline_width * length(transpose(inverse(mat3(world))) * object_normal);
+#if HAS_mtoon_outline_map
+        vec2 outline_source = uv_sets[UV_mtoon_outline_map] > 0.5 ? uv1 : uv;
+        if (mtoon_uv_active > 0.5) {
+            float mask = 1.0;
+#if HAS_mtoon_uv_mask_map
+            vec3 mask_uv = vec3(uv_sets[UV_mtoon_uv_mask_map] > 0.5 ? uv1 : uv, 1.0);
+            vec2 mask_map = vec2(dot(uv_rows[UV_mtoon_uv_mask_map*2],mask_uv),dot(uv_rows[UV_mtoon_uv_mask_map*2+1],mask_uv));
+            mask = textureLod(mtoon_uv_mask_map,mask_map,0.0).b;
+#endif
+            outline_source = scene3d_uv_animate(outline_source,mtoon_uv_motion,mask);
+        }
+        vec3 outline_uv = vec3(outline_source, 1.0);
+        vec2 mapped = vec2(dot(uv_rows[UV_mtoon_outline_map*2], outline_uv), dot(uv_rows[UV_mtoon_outline_map*2+1], outline_uv));
+        width *= textureLod(mtoon_outline_map, mapped, 0.0).g;
+#endif
+        if (mtoon_outline_mode > 1.5) {
+            float projection_y = length(vec3(projection[0][1], projection[1][1], projection[2][1]));
+            width *= -(view * placed).z / projection_y;
+        }
+        gl_Position = projection * world * vec4(vertex + object_normal * width, 1.0);
+        gl_Position.z += 1e-6 * gl_Position.w;
+    }
+#endif
 #endif
 }
 )GLSL";
@@ -6188,9 +6382,21 @@ static void scene3d_append_particle_defines(StrBuf *source, unsigned mode) {
     strbuf_append_str(source, mode == 1 ? "#define GPU_PARTICLES\n" :
                               mode == 3 ? "#define PARTICLE_TRAILS\n" : "#define CPU_PARTICLES\n");
 }
-static void scene3d_append_vertex_source(StrBuf* source, unsigned kind = 0) {
+// Shared by fragment texture sampling and vertex-stage outline width sampling.
+static const char* scene3d_uv_animation = R"GLSL(
+vec2 scene3d_uv_animate(vec2 uv, vec3 motion, float mask) {
+    float c=cos(motion.z*mask), s=sin(motion.z*mask);
+    return mat2(c,-s,s,c)*(uv-0.5)+0.5+motion.xy*mask;
+}
+)GLSL";
+static void scene3d_append_vertex_source(StrBuf* source, unsigned kind = 0, unsigned mapped = 0) {
     scene3d_append_drawable_defines(source, kind);
+    strbuf_append_format(source, "#define MAP_COUNT %u\n#define UV_mtoon_outline_map %u\n#define UV_mtoon_uv_mask_map %u\n#define HAS_mtoon_outline_map %u\n#define HAS_mtoon_uv_mask_map %u\n",
+        (unsigned)SCENE_MAP_COUNT, (unsigned)SCENE_MAP_MTOON_OUTLINE, (unsigned)SCENE_MAP_MTOON_UV_MASK,
+        (mapped & (1u << (SCENE_MAP_MTOON_OUTLINE - SCENE_MAP_CLEARCOAT))) ? 1u : 0u,
+        (mapped & (1u << (SCENE_MAP_MTOON_UV_MASK - SCENE_MAP_CLEARCOAT))) ? 1u : 0u);
     strbuf_append_str(source, scene3d_vertex_body);
+    strbuf_append_str(source, scene3d_uv_animation);
     strbuf_append_str(source, scene3d_drawable_vertex);
     strbuf_append_str(source, scene3d_outdoor_vertex);
     strbuf_append_str(source, scene3d_vertex_main);
@@ -6209,12 +6415,25 @@ in vec2 texture_uv,texture_uv1;
 #endif
 uniform vec3 uv_rows[MAP_COUNT*2];
 uniform float uv_sets[MAP_COUNT];
+uniform vec3 mtoon_uv_motion;
+uniform float mtoon_uv_active;
 #ifdef PARTICLES
 flat in float particle_frame;
 uniform vec3 particle_sheet_grid;
 #endif
 vec2 map_uv(int slot) {
-    vec3 uv=vec3(uv_sets[slot]>0.5?texture_uv1:texture_uv,1.0);
+    vec2 source=uv_sets[slot]>0.5?texture_uv1:texture_uv;
+    if (mtoon_uv_active>0.5 && (slot==UV_image || slot==UV_normal_map || slot==UV_emissive_map ||
+        slot==UV_mtoon_shade_map || slot==UV_mtoon_shift_map || slot==UV_mtoon_rim_map || slot==UV_mtoon_outline_map)) {
+        float mask=1.0;
+#if HAS_mtoon_uv_mask_map
+        vec3 original=vec3(uv_sets[UV_mtoon_uv_mask_map]>0.5?texture_uv1:texture_uv,1.0);
+        vec2 mask_uv=vec2(dot(uv_rows[UV_mtoon_uv_mask_map*2],original),dot(uv_rows[UV_mtoon_uv_mask_map*2+1],original));
+        mask=texture(mtoon_uv_mask_map,mask_uv).b;
+#endif
+        source=scene3d_uv_animate(source,mtoon_uv_motion,mask);
+    }
+    vec3 uv=vec3(source,1.0);
     vec2 mapped = vec2(dot(uv_rows[slot*2],uv),dot(uv_rows[slot*2+1],uv));
 #ifdef PARTICLES
     vec2 cell = vec2(mod(particle_frame, particle_sheet_grid.x),
@@ -6236,6 +6455,7 @@ static void scene3d_append_uv_source(StrBuf* source, unsigned mapped = 0) {
         if (present)
             strbuf_append_format(source, "uniform sampler2D %s;\n", sampler);
     }
+    strbuf_append_str(source, scene3d_uv_animation);
     strbuf_append_str(source, scene3d_uv_fragment);
 }
 static const char* scene3d_fragment_body = R"GLSL(
@@ -6406,6 +6626,9 @@ uniform vec2 pbr;   // metalness, roughness
 uniform float mtoon;
 uniform vec3 mtoon_shade;
 uniform vec3 mtoon_shading; // shift, toony boundary and shift-map scale
+uniform vec3 mtoon_rim_color, mtoon_rim_factors, mtoon_matcap_color; // mix, power and lift
+uniform float mtoon_outline, mtoon_outline_mix;
+uniform vec3 mtoon_outline_color;
 // maps: metalness in B and roughness in G, occlusion in R, emission; an absent map is white
 uniform sampler2D metal_rough, occlusion, emissive_map, normal_map;
 uniform vec4 maps;  // a normal map (x), its scale (y), occlusion strength (z), vertex tangents (w)
@@ -6433,7 +6656,8 @@ vec3 mtoon_light(vec3 base,vec3 emission) {
     float face=gl_FrontFacing?1.0:-1.0;
     vec3 n=normalize(world_normal)*face;
     if(maps.x>0.5) n=mapped_normal(normal_map,UV_normal_map,maps.y,n,face,maps.w>0.5);
-    vec3 result=base*(ambient+hemisphere_light(n));
+    vec3 incident=ambient+hemisphere_light(n);
+    vec3 result=base*incident;
 #ifdef ENVIRONMENT
     result+=base*textureCubeUV(environment,n,1.0).rgb*environment_intensity;
 #endif
@@ -6448,11 +6672,33 @@ vec3 mtoon_light(vec3 base,vec3 emission) {
     float width=1.0-mtoon_shading.y;
     for(int i=0;i<int(light_count);i++) {
         vec3 l;float falloff=light_falloff(i,l);
+        incident+=light_texel(i,1).xyz*falloff;
         float value=dot(n,l)+shift;
         float blend=(width<=0.0?step(0.0,value):clamp((value+width)/(2.0*width),0.0,1.0))*light_shadow(i);
         result+=mix(shade,base,blend)*light_texel(i,1).xyz*falloff;
     }
-    return result/PI+emission;
+    // The parametric rim is view dependent and can mix with scene illumination.
+    // three-vrm evaluates the rim in view space for both camera projections.
+    vec3 v=normalize(-(view*vec4(world_position,1.0)).xyz);
+    vec3 view_n=normalize(mat3(view)*n);
+    float rim_base=clamp(1.0-dot(view_n,v)+mtoon_rim_factors.z,0.0,1.0);
+    float fresnel=mtoon_rim_factors.y==0.0?1.0:pow(rim_base,mtoon_rim_factors.y);
+    vec3 rim=mtoon_rim_color*fresnel;
+#if HAS_mtoon_matcap_map
+    // MatCap coordinates depend on the view-space normal, not mesh UVs.
+    vec3 axis=vec3(v.z,0.0,-v.x);
+    axis=length(axis)>0.0?normalize(axis):vec3(1.0,0.0,0.0);
+    vec3 up=cross(v,axis);
+    vec3 uv=vec3(0.5+0.5*vec2(dot(axis,view_n),-dot(up,view_n)),1.0);
+    // Imported maps use flipped image coordinates; generated MatCap UVs must follow them too.
+    uv.y=1.0-uv.y;
+    vec2 matcap_uv=vec2(dot(uv_rows[UV_mtoon_matcap_map*2],uv),dot(uv_rows[UV_mtoon_matcap_map*2+1],uv));
+    rim+=mtoon_matcap_color*texture(mtoon_matcap_map,matcap_uv).rgb;
+#endif
+#if HAS_mtoon_rim_map
+    rim*=texture(mtoon_rim_map,map_uv(UV_mtoon_rim_map)).rgb;
+#endif
+    return result/PI+emission+rim*mix(vec3(1.0),incident/PI,mtoon_rim_factors.x);
 }
 float specular_occlusion(float dotNV,float occlusion,float roughness) {
     return clamp(pow(dotNV+occlusion,exp2(-16.0*roughness-1.0))-1.0+occlusion,0.0,1.0);
@@ -6627,6 +6873,7 @@ void main() {
 #ifdef STANDARD
     vec3 emission=emissive*texture(emissive_map,map_uv(UV_emissive_map)).rgb;
     vec3 color = mtoon>0.5?mtoon_light(base.rgb,emission):standard_light(base.rgb,emission);
+    if (mtoon_outline > 0.5) color = mtoon_outline_color * mix(vec3(1.0), color, mtoon_outline_mix);
 #else
     vec3 irradiance = vec3(1.0);
     if (lambert > 0.5) {
@@ -6953,7 +7200,7 @@ static NativeGlResource scene3d_program(Scene3dEntry* entry, unsigned variant, u
     unsigned particle_mode = mapped & SCENE_PARTICLE_TRAIL_FEATURE ? 3 :
                              mapped & SCENE_GPU_PARTICLE_FEATURE ? 1 : mapped & SCENE_CPU_PARTICLE_FEATURE ? 2 : 0;
     scene3d_append_particle_defines(vertex, particle_mode);
-    scene3d_append_vertex_source(vertex, kind);
+    scene3d_append_vertex_source(vertex, kind, mapped);
     StrBuf* source = strbuf_new();
     strbuf_append_str(source, header);
     scene3d_append_particle_defines(source, particle_mode);
@@ -7384,7 +7631,7 @@ struct Scene3dSourceScan {
 static bool scene3d_index_branches(Scene3dBuild* build, const Scene3dSourceScan* scan) {
     auto& projection = build->entry->projection;
     if (!scan || scan->epoch != build->root->doc->mutation_epoch || projection.fit_model ||
-        projection.pose_binding == SCENE_POSE_SERVICES)
+        projection.pose_binding == SCENE_POSE_SERVICES || projection.pose_binding == SCENE_POSE_SKIN)
         return true;
     auto* branches = (Scene3dBranch*)pool_calloc(projection.pool, (scan->count + 1) * sizeof(Scene3dBranch));
     if (!branches)
@@ -8852,7 +9099,7 @@ struct Scene3dTexturePatch {
                 if (input->uniform)
                     input->uniform->texture = bound;
                 else
-                    input->uv_requirement = texture.uv.requirement;
+                    input->uv_requirement = input->slot == SCENE_MAP_MTOON_MATCAP ? 0 : texture.uv.requirement;
                 entry->stats.patch_texture_bindings++;
             }
         }
@@ -9603,6 +9850,19 @@ static int scene3d_draw_compare(const void* a, const void* b) {
                                                  : 0;
     if (l != r)
         return l < r ? -1 : 1;
+    // MToon queues put masks after opaque draws, then depth-writing blends before ordinary blends.
+    if (l == 0 && left->material->alpha_mask != right->material->alpha_mask)
+        return left->material->alpha_mask ? 1 : -1;
+    if (l == 2) {
+        const bool left_write = left->material->mtoon && left->material->mtoon_zwrite;
+        const bool right_write = right->material->mtoon && right->material->mtoon_zwrite;
+        if (left_write != right_write)
+            return left_write ? -1 : 1;
+        const int left_queue = left->material->mtoon ? left->material->mtoon_queue : 0;
+        const int right_queue = right->material->mtoon ? right->material->mtoon_queue : 0;
+        if (left_queue != right_queue)
+            return left_queue < right_queue ? -1 : 1;
+    }
     bool left_blended = scene3d_transparent(left), right_blended = scene3d_transparent(right);
     // In the transmission pass opaque coverage must establish depth before sorted blended glass.
     if (l == 1 && left_blended != right_blended)
@@ -9622,9 +9882,13 @@ static bool scene3d_uniform(Scene3dEntry* entry, NativeGlResource program, const
 }
 static bool scene3d_bind_uv(Scene3dEntry* entry, NativeGlResource program, const Scene3dMaterial* material,
                             bool base_only = false) {
+    float active = material->mtoon && (material->mtoon_values[SCENE_TOON_UV_SCROLL_X] != 0 ||
+        material->mtoon_values[SCENE_TOON_UV_SCROLL_Y] != 0 || material->mtoon_values[SCENE_TOON_UV_ROTATION] != 0) ? 1.f : 0.f;
     return scene3d_uniform(entry, program, "uv_rows[0]", material->uv_rows[0], 3,
                            base_only ? 2 : SCENE_MAP_COUNT * 2) &&
-           scene3d_uniform(entry, program, "uv_sets[0]", material->uv_sets, 1, base_only ? 1 : SCENE_MAP_COUNT);
+           scene3d_uniform(entry, program, "uv_sets[0]", material->uv_sets, 1, base_only ? 1 : SCENE_MAP_COUNT) &&
+           scene3d_uniform(entry, program, "mtoon_uv_motion", material->mtoon_uv_motion, 3) &&
+           scene3d_uniform(entry, program, "mtoon_uv_active", &active, 1);
 }
 static bool scene3d_particle_sort(Scene3dEntry *entry, Scene3dMesh *mesh, const Scene3dMatrix &view) {
     mesh->particle_sorted = false;
@@ -9856,8 +10120,14 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
         !scene3d_uniform(entry, program, "emissive", material->emissive, 3) ||
         !scene3d_uniform(entry, program, "pbr", material->pbr, 2) ||
         !scene3d_uniform(entry, program, "mtoon", &toon, 1) ||
-        !scene3d_uniform(entry, program, "mtoon_shade", material->mtoon_shade, 3) ||
-        !scene3d_uniform(entry, program, "mtoon_shading", material->mtoon_shading, 3) ||
+        !scene3d_uniform(entry, program, "mtoon_shade", material->mtoon_colors[SCENE_TOON_SHADE], 3) ||
+        !scene3d_uniform(entry, program, "mtoon_shading", material->mtoon_values, 3) ||
+        !scene3d_uniform(entry, program, "mtoon_rim_color", material->mtoon_colors[SCENE_TOON_RIM], 3) ||
+        !scene3d_uniform(entry, program, "mtoon_rim_factors", material->mtoon_values + SCENE_TOON_RIM_MIX, 3) ||
+        !scene3d_uniform(entry, program, "mtoon_matcap_color", material->mtoon_colors[SCENE_TOON_MATCAP], 3) ||
+        !scene3d_uniform(entry, program, "mtoon_outline_color", material->mtoon_colors[SCENE_TOON_OUTLINE], 3) ||
+        !scene3d_uniform(entry, program, "mtoon_outline_width", material->mtoon_values + SCENE_TOON_OUTLINE_WIDTH, 1) ||
+        !scene3d_uniform(entry, program, "mtoon_outline_mix", material->mtoon_values + SCENE_TOON_OUTLINE_MIX, 1) ||
         !scene3d_uniform(entry, program, "alpha_cutoff", &material->alpha_cutoff, 1) ||
         !scene3d_uniform(entry, program, "maps", maps, 4))
         return false;
@@ -9990,12 +10260,15 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
         *state = {pass.frame, material, normal_tangent, coat_tangent};
     }
     float skinned = mesh->bone_count ? 1 : 0, colored = mesh->geometry->has_colors ? 1 : 0,
-          instance_colored = mesh->instance_color ? 1 : 0, receive = mesh->receive_shadow ? 1 : 0;
+          receive = mesh->receive_shadow ? 1 : 0, outline = 0, outline_mode = (float)material->mtoon_outline_mode,
+          instance_colored = mesh->instance_color ? 1 : 0;
     if (!scene3d_prepare_wide_morph(entry, mesh) ||
         !scene3d_uniform(entry, program, "model", mesh->world.v, 16) ||
         !scene3d_uniform(entry, program, "receive", &receive, 1) ||
         !scene3d_uniform(entry, program, "skinned", &skinned, 1) ||
         !scene3d_uniform(entry, program, "colored", &colored, 1) ||
+        !scene3d_uniform(entry, program, "mtoon_outline", &outline, 1) ||
+        !scene3d_uniform(entry, program, "mtoon_outline_mode", &outline_mode, 1) ||
         !scene3d_uniform(entry, program, "instance_colored", &instance_colored, 1) ||
         !scene3d_uniform(entry, program, "morph_weights", scene3d_morph_uniform(mesh), 2))
         return false;
@@ -10019,7 +10292,7 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
                          material->side,
                          mesh->clockwise};
     draw.depth_only = material->depth_only;
-    draw.transparent_depth_write = material->transparent_depth_write;
+    draw.transparent_depth_write = material->transparent_depth_write || (material->mtoon && material->mtoon_zwrite);
     draw.opaque_no_depth_write = material->opaque_no_depth_write;
     draw.display_blend = pass.display_output && material->display_blend && draw.transparent;
     if (pass.wireframe && mesh->geometry->topology == SCENE_TRIANGLES && !mesh->particle_trail && !draw.depth_only)
@@ -10040,6 +10313,8 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
         for (unsigned slot = 1; slot < SCENE_MAP_COUNT; slot++) {
             if (slot >= SCENE_MAP_CLEARCOAT && (slot >= SCENE_MAP_MTOON_SHADE ? !material->mtoon : !material->physical))
                 continue;
+            // Optional extension samplers exist only in variants that use their map.
+            if (slot >= SCENE_MAP_CLEARCOAT && !material->maps[slot].id) continue;
             draw.bindings[draw.binding_count++] = {scene3d_map_specs[slot].sampler,
                                                    material->maps[slot].id ? material->maps[slot] : entry->white,
                                                    NATIVE_GL_BIND_TEXTURE};
@@ -10054,7 +10329,16 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
                 samplers[s], s < pass.shadows->count ? entry->shadow_maps[s] : entry->shadow_blank,
                 NATIVE_GL_BIND_SHADOW};
     }
-    return native_gl_draw(entry->graphics, &draw);
+    if (!native_gl_draw(entry->graphics, &draw)) return false;
+    if (material->mtoon && material->mtoon_outline_mode && material->mtoon_values[SCENE_TOON_OUTLINE_WIDTH] > 0 &&
+        mesh->geometry->topology == SCENE_TRIANGLES && !mesh->particle_trail && !draw.depth_only) {
+        // Draw the expanded back faces after the surface without changing its depth policy.
+        outline = 1;
+        draw.side = 1;
+        if (!scene3d_uniform(entry, program, "mtoon_outline", &outline, 1) || !native_gl_draw(entry->graphics, &draw))
+            return false;
+    }
+    return true;
 }
 
 // Everything a capture depends on and no GPU resource identity, so a re-projection that leaves
@@ -10093,9 +10377,14 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     add(m->emissive, sizeof(m->emissive));
     add(m->fresnel_rim, sizeof(m->fresnel_rim));
     add(m->pbr, sizeof(m->pbr));
-    add(m->mtoon_shade, sizeof(m->mtoon_shade));
-    add(m->mtoon_shading, sizeof(m->mtoon_shading));
+    add(m->mtoon_colors, sizeof(m->mtoon_colors));
+    add(m->mtoon_values, sizeof(m->mtoon_values));
+    add(m->mtoon_uv_motion, sizeof(m->mtoon_uv_motion));
     add(&m->mtoon, sizeof(m->mtoon));
+    add(&m->mtoon_zwrite, sizeof(m->mtoon_zwrite));
+    add(&m->mtoon_queue, sizeof(m->mtoon_queue));
+    add(&m->mtoon_outline_mode, sizeof(m->mtoon_outline_mode));
+    add(&m->alpha_mask, sizeof(m->alpha_mask));
     add(&m->normal_scale, sizeof(float));
     add(&m->occlusion_strength, sizeof(float));
     add(&m->alpha_cutoff, sizeof(float));
@@ -10580,6 +10869,36 @@ static bool scene3d_mesh_in_view(Scene3dEntry* entry, const Scene3dMesh* mesh, c
     bool needs_scale = kind != SCENE_TRIANGLES && !mesh->screen_size;
     if (!scene3d_mesh_bounds(mesh, view, &lo, &hi, needs_scale ? &scale : nullptr))
         return true;
+    if (kind == SCENE_TRIANGLES && mesh->material->mtoon && mesh->material->mtoon_outline_mode &&
+        mesh->material->mtoon_values[SCENE_TOON_OUTLINE_WIDTH] > 0) {
+        // Bound |A n| |A^-T n| with Frobenius norms for every instance, including nonuniform scale.
+        float condition = 0;
+        unsigned instances = mesh->instance_matrices ? mesh->instance_count : 1;
+        for (unsigned i = 0; i < instances; i++) {
+            Scene3dMatrix world = mesh->world, inverse;
+            if (mesh->instance_matrices) {
+                Scene3dMatrix instance;
+                memcpy(instance.v, mesh->instance_matrices + i * 16, sizeof(instance.v));
+                world = scene3d_multiply(world, instance);
+            }
+            if (!scene3d_inverse_affine(world, &inverse)) return true;
+            float forward = 0, backward = 0;
+            for (unsigned column = 0; column < 3; column++) for (unsigned row = 0; row < 3; row++) {
+                unsigned index = column * 4 + row;
+                forward += world.v[index] * world.v[index];
+                backward += inverse.v[index] * inverse.v[index];
+            }
+            condition = fmaxf(condition, sqrtf(forward) * sqrtf(backward));
+        }
+        float reach = mesh->material->mtoon_values[SCENE_TOON_OUTLINE_WIDTH] * condition;
+        if (mesh->material->mtoon_outline_mode == 2) {
+            if (!isfinite(lens.v[5]) || lens.v[5] == 0) return true;
+            reach *= fmaxf(fabsf(lo.z), fabsf(hi.z)) / fabsf(lens.v[5]);
+        }
+        if (!isfinite(reach)) return true;
+        lo = scene3d_sub(lo, {reach, reach, reach});
+        hi = scene3d_add(hi, {reach, reach, reach});
+    }
     if (kind != SCENE_TRIANGLES) {
         bool line = kind == SCENE_LINE || kind == SCENE_SEGMENTS;
         float x = line ? mesh->drawable_size[0] * .5f
@@ -10812,11 +11131,11 @@ static NativeGlResource scene3d_shadow_program(Scene3dEntry* entry, unsigned var
     if (program.id)
         return program;
     StrBuf* vertex = strbuf_create("#version 330 core\n");
-    scene3d_append_particle_defines(vertex, variant / 2);
+    scene3d_append_particle_defines(vertex, (variant % 6) / 2);
     scene3d_append_vertex_source(vertex);
     StrBuf* fragment = strbuf_create((variant & 1) ? "#version 330 core\n#define MASK\n" : "#version 330 core\n");
-    scene3d_append_particle_defines(fragment, variant / 2);
-    scene3d_append_uv_source(fragment);
+    scene3d_append_particle_defines(fragment, (variant % 6) / 2);
+    scene3d_append_uv_source(fragment, variant >= 6 ? 1u << (SCENE_MAP_MTOON_UV_MASK - SCENE_MAP_CLEARCOAT) : 0);
     strbuf_append_str(fragment, scene3d_shadow_fragment);
     program = native_gl_program(entry->graphics, vertex->str, fragment->str);
     strbuf_free(vertex);
@@ -10886,7 +11205,7 @@ static bool scene3d_shadow_passes(Scene3dEntry* entry, const Scene3dMatrix& view
             Scene3dPass depth_pass = {};
             depth_pass.view = view;
             depth_pass.clip = scene3d_multiply(clip, camera_world);
-            const Scene3dMaterial* bound_materials[6] = {};
+            const Scene3dMaterial* bound_materials[12] = {};
             for (int i = 0; i < p->mesh_count; i++) {
                 Scene3dMesh* mesh = p->meshes[i];
                 if (!scene3d_casts_near(mesh, camera_eye) || !scene3d_mesh_in_view(entry, mesh, clip, scene3d_identity(), viewport))
@@ -10899,6 +11218,7 @@ static bool scene3d_shadow_passes(Scene3dEntry* entry, const Scene3dMatrix& view
                 }
                 unsigned variant = (material->alpha_cutoff > 0 ? 1u : 0u) |
                     (mesh->gpu_particles ? 2u : mesh->cpu_particles ? 4u : 0u);
+                if (material->mtoon && material->maps[SCENE_MAP_MTOON_UV_MASK].id) variant += 6;
                 NativeGlResource program = scene3d_shadow_program(entry, variant);
                 // all casters in this face share the light frame. Consecutive
                 // draws using the same program and material share its inputs.
@@ -10910,7 +11230,7 @@ static bool scene3d_shadow_passes(Scene3dEntry* entry, const Scene3dMatrix& view
                 if (material != bound) {
                     float textured = material->maps[SCENE_MAP_BASE].id ? 1 : 0;
                     if (!scene3d_bind_outdoor(entry, program, material) ||
-                        !scene3d_bind_uv(entry, program, material, true) ||
+                        !scene3d_bind_uv(entry, program, material, !material->mtoon) ||
                         !scene3d_uniform(entry, program, "material", material->color, 4) ||
                         !scene3d_uniform(entry, program, "textured", &textured, 1) ||
                         !scene3d_uniform(entry, program, "alpha_cutoff", &material->alpha_cutoff, 1))
@@ -10940,6 +11260,8 @@ static bool scene3d_shadow_passes(Scene3dEntry* entry, const Scene3dMatrix& view
                 draw.bindings[draw.binding_count++] = {
                     "image", material->maps[SCENE_MAP_BASE].id ? material->maps[SCENE_MAP_BASE] : entry->white,
                     NATIVE_GL_BIND_TEXTURE};
+                if (variant >= 6) draw.bindings[draw.binding_count++] = {"mtoon_uv_mask_map",
+                    material->maps[SCENE_MAP_MTOON_UV_MASK], NATIVE_GL_BIND_TEXTURE};
                 draw.bindings[draw.binding_count++] = {"palette", mesh->bone_count ? mesh->palette : entry->white,
                                                        NATIVE_GL_BIND_TEXTURE};
                 if (!scene3d_bind_particles(entry, mesh, &draw, false)) return false;
@@ -11445,7 +11767,10 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         return nullptr;
     }
     scene3d_source_unchanged(root, &entry->mutation_epoch, entry->source_generation);
-    bool changed = entry->mutation_epoch != root->doc->mutation_epoch || entry->width != width ||
+    const bool driven_changed = entry->driven_revision != entry->drawn_driven_revision;
+    const double uv_time = scene3d_runtime_sampled_time(entry->runtime);
+    const bool uv_changed = entry->uv_animated && uv_time != entry->drawn_uv_time;
+    bool changed = driven_changed || uv_changed || entry->mutation_epoch != root->doc->mutation_epoch || entry->width != width ||
                    entry->height != height || entry->scale != raster_scale ||
                    entry->animated_generation != scene3d_animation_generation(entry->animation) ||
                    entry->physical_generation != scene3d_physics_generation(entry->physics) ||
@@ -11498,7 +11823,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
             keys = scan.aggregate.keys;
             reproject = !source_valid || !entry->projection.pool ||
                         entry->mutation_epoch == DOM_MUTATION_EPOCH_UNSTAMPED || source_key != entry->source_key ||
-                        (entry->projection.pose_binding != SCENE_POSE_NONE && keys.transforms != entry->transform_key);
+                        (entry->projection.pose_binding >= SCENE_POSE_ENVIRONMENT && keys.transforms != entry->transform_key);
         }
     }
     auto patch = SCENE_PATCH_FALLBACK;
@@ -11525,6 +11850,8 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         return nullptr;
     }
     Scene3dProjection* p = &entry->projection;
+    if ((reproject || patched) && entry->driven_poses.count())
+        scene3d_prune_driven_poses(entry, root);
     // a rejected frame may have updated only some draw records before the validation failed.
     bool appearance_changed = !reproject && (patch == SCENE_PATCH_APPLIED || !entry->snapshot ||
         (patch != SCENE_PATCH_ASSET && (keys.appearance != entry->appearance_key || keys.transforms != entry->transform_key)));
@@ -11536,7 +11863,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         return nullptr;
     }
     const bool animation_changed = entry->animated_generation != scene3d_animation_generation(entry->animation);
-    bool pose_changed = reproject || appearance_changed || animation_changed ||
+    bool pose_changed = driven_changed || uv_changed || reproject || appearance_changed || animation_changed ||
                         entry->physical_generation != scene3d_physics_generation(entry->physics) ||
                         entry->particle_generation != scene3d_particles_generation(entry->particles);
     const bool trusted_pose = !reproject && entry->snapshot &&
@@ -11554,6 +11881,28 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         scene3d_retire_snapshot(entry);
         return nullptr;
     }
+    bool uv_active = false;
+    for (int i = 0; i < p->mesh_count; i++) {
+        Scene3dMaterial* material = p->meshes[i]->material;
+        for (unsigned axis = 0; axis < 3; axis++) {
+            float speed = material->mtoon ? material->mtoon_values[SCENE_TOON_UV_SCROLL_X + axis] : 0.f;
+            double motion = speed * uv_time;
+            if (!isfinite(motion) || fabs(motion) > FLT_MAX) {
+                scene3d_fail(entry, "MToon UV animation exceeds finite range");
+                scene3d_retire_snapshot(entry);
+                return nullptr;
+            }
+            material->mtoon_uv_motion[axis] = (float)motion;
+            uv_active |= speed != 0;
+        }
+    }
+    entry->uv_animated = uv_active;
+    if (!scene3d_runtime_visual_work(entry->runtime, uv_active && !ui->export_native_graphics)) {
+        scene3d_fail(entry, "MToon UV animation clock could not start");
+        scene3d_retire_snapshot(entry);
+        return nullptr;
+    }
+    entry->drawn_driven_revision = entry->driven_revision;
     // SH5: GPU simulations catch up with their (just refreshed) time before anything samples them
     if (!scene3d_simulations_advance(entry)) {
         scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
@@ -11810,6 +12159,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     entry->appearance_key = keys.appearance;
     entry->transform_key = keys.transforms;
     entry->animated_generation = scene3d_animation_generation(entry->animation);
+    entry->drawn_uv_time = uv_time;
     entry->physical_generation = scene3d_physics_generation(entry->physics);
     entry->particle_generation = scene3d_particles_generation(entry->particles);
     entry->stats.projection_generation = entry->projection_generation;

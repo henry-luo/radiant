@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stddef.h>
+
 struct DomElement;
 struct Scene3dEntry;
 struct Scene3dRuntime;
@@ -17,6 +19,14 @@ struct Scene3dControlServices {
     Scene3dAudio* audio;
     Scene3dParticles* particles;
 };
+
+// Packed quaternion (xyzw), position (xyz), and uniform scale. A zero scale
+// submits quaternion only. Node handles are borrowed for the duration of the call.
+struct Scene3dPoseUpdate {
+    DomElement* node;
+    float values[8];
+};
+bool scene3d_control_pose_batch(Scene3dEntry* entry, DomElement* root, const Scene3dPoseUpdate* updates, size_t count);
 
 Scene3dEntry* scene3d_control_open(DomElement* root);
 bool scene3d_control_prepare_services(Scene3dEntry* entry, DomElement* root);
