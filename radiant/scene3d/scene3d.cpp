@@ -1026,6 +1026,16 @@ struct Scene3dSourceAttributeHash {
 
     ~Scene3dSourceAttributeHash() { if (number_text) stringbuf_free(number_text); }
 
+    static uint64_t add_text(uint64_t hash, const char* text) {
+        size_t bytes = strlen(text) + 1;
+        // embedded images and serialized geometry are bulk payloads, even in a single attribute.
+        if (bytes >= 256) {
+            uint64_t digest = hashmap_xxhash3(text, bytes, bytes, 0);
+            return hash_djb2_add_extend(hash, &digest, sizeof(digest));
+        }
+        return hash_djb2_add_extend(hash, text, bytes);
+    }
+
     uint64_t add(uint64_t hash, DomElement* element, const char* key) {
         Element* backing = dom_element_backing(element);
         if (backing && !element->has_recorded_attributes() && !dom_attribute_is_internal(key)) {
@@ -1033,7 +1043,7 @@ struct Scene3dSourceAttributeHash {
             if (field && !field->ns) {
                 Item value = map_shape_field_to_item(backing->data, field);
                 if (const String* text = value.get_safe_string())
-                    return hash_djb2_add_extend(hash, text->chars, strlen(text->chars) + 1);
+                    return add_text(hash, text->chars);
                 ItemReader scalar(value.to_const());
                 if (!scalar.isNumber() || scalar.getType() == LMD_TYPE_COMPLEX) {
                     // keep Mark lookup semantics for compound values, including spread attributes.
@@ -1051,13 +1061,13 @@ struct Scene3dSourceAttributeHash {
                     if (number_text) {
                         stringbuf_reset(number_text);
                         format_number(number_text, value);
-                        return hash_djb2_add_extend(hash, number_text->str->chars, number_text->length + 1);
+                        return add_text(hash, number_text->str->chars);
                     }
                 }
             }
         }
         const char* text = element->get_attribute(key);
-        if (text) return hash_djb2_add_extend(hash, text, strlen(text) + 1);
+        if (text) return add_text(hash, text);
         Item value = scene3d_value(element, key).item();
         return hash_djb2_add_extend(hash, &value.item, sizeof(value.item));
     }
@@ -2375,10 +2385,9 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
     // what an environment capture's key records of the texture: its source and sampling, in either color space
     NativeGlSampler key = sampler;
     key.srgb = false;
-    definition->texture_hash =
-        hash_fnv1a_64_extend(hash_fnv1a_64_extend_cstr(HASH_FNV1A_64_OFFSET_BASIS, source), &key, sizeof(key));
+    definition->texture_hash = hash_fnv1a_64_extend(Scene3dSourceAttributeHash::add_text(5381, source), &key, sizeof(key));
     for (unsigned i = 0; i < mip_count; i++)
-        definition->texture_hash = hash_fnv1a_64_extend_cstr(definition->texture_hash, mip_value.asArray().get(i).cstring());
+        definition->texture_hash = Scene3dSourceAttributeHash::add_text(definition->texture_hash, mip_value.asArray().get(i).cstring());
     // SVG raster dimensions change its sampled content even when the source URL is unchanged.
     unsigned extent[] = {(unsigned)image->width, (unsigned)image->height};
     definition->texture_hash = hash_fnv1a_64_extend(definition->texture_hash, extent, sizeof(extent));
