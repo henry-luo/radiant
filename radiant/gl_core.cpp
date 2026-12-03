@@ -1110,7 +1110,8 @@ bool native_gl_uniform_set(NativeGlContext* context, NativeGlUniform uniform,
 #endif
 }
 
-NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface* image, const NativeGlSampler& sampler) {
+NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface* image, const NativeGlSampler& sampler,
+    const ImageSurface* const* levels, unsigned level_count) {
 #ifdef NATIVE_GL_ENABLED
     NativeGlScope scope(context);
     if (!scope.valid || !image || !image->pixels || image->alpha_mode!=IMAGE_ALPHA_STRAIGHT || image->width <= 0 || image->height <= 0 ||
@@ -1125,8 +1126,27 @@ NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface*
     if (!isfinite(sampler.anisotropy) || sampler.anisotropy < 0.0f ||
         (sampler.anisotropy > 0.0f && sampler.anisotropy < 1.0f))
         { native_gl_error(context,"invalid texture anisotropy"); return {}; }
-    unsigned step=1;
-    while(((unsigned)image->width+step-1)/step>sampler.max_size||((unsigned)image->height+step-1)/step>sampler.max_size) step*=2;
+    // Supplied levels must form a complete chain; incomplete GL mipmaps sample black.
+    if (levels || level_count) {
+        unsigned width = image->width, height = image->height, expected = 0;
+        while (width > 1 || height > 1) {
+            width = width > 1 ? width / 2 : 1; height = height > 1 ? height / 2 : 1;
+            if (!levels || expected >= level_count || !levels[expected] || !levels[expected]->pixels ||
+                levels[expected]->alpha_mode != IMAGE_ALPHA_STRAIGHT ||
+                levels[expected]->width != (int)width || levels[expected]->height != (int)height ||
+                levels[expected]->pitch < (int)(width * 4)) {
+                native_gl_error(context, "invalid texture mip chain"); return {};
+            }
+            expected++;
+        }
+        if (!mipmaps || expected != level_count) { native_gl_error(context, "invalid texture mip chain"); return {}; }
+    }
+    unsigned step=1, first_level=0;
+    if (level_count) {
+        while ((unsigned)image->width > sampler.max_size || (unsigned)image->height > sampler.max_size)
+            image = levels[first_level++];
+    } else while(((unsigned)image->width+step-1)/step>sampler.max_size||((unsigned)image->height+step-1)/step>sampler.max_size) step*=2;
+
     unsigned upload_width=((unsigned)image->width+step-1)/step,upload_height=((unsigned)image->height+step-1)/step;
     size_t bytes = (size_t)upload_width * upload_height * 4;
     size_t allocated=bytes;
@@ -1163,7 +1183,18 @@ NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface*
         float requested = sampler.anisotropy == 0.0f ? context->max_texture_anisotropy : sampler.anisotropy;
         gl.TexParameterf(GL_TEXTURE_2D, 0x84FE, fminf(requested, context->max_texture_anisotropy)); // GL_TEXTURE_MAX_ANISOTROPY
     }
-    if(mipmaps) gl.GenerateMipmap(GL_TEXTURE_2D);
+    if (level_count) {
+        // Match the base upload's top-down to bottom-up conversion at every level.
+        for (unsigned level = first_level + 1; level <= level_count; level++) {
+            const ImageSurface* mip = levels[level - 1];
+            unsigned width = mip->width, height = mip->height;
+            for (unsigned y = 0; y < height; y++)
+                memcpy(pixels + (size_t)(height - 1 - y) * width * 4,
+                    (const uint8_t*)mip->pixels + (size_t)y * mip->pitch, (size_t)width * 4);
+            gl.TexImage2D(GL_TEXTURE_2D, level - first_level, sampler.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
+                width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        }
+    } else if (mipmaps) gl.GenerateMipmap(GL_TEXTURE_2D);
     mem_free(pixels);
     if (native_gl_check(context, "texture upload")) return {slot->id};
     native_gl_release(context, {slot->id});

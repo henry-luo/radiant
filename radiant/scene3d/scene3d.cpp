@@ -2123,7 +2123,7 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
 static uint64_t scene3d_texture_upload_key(DomElement* source) {
     Scene3dSourceAttributeHash attributes;
     uint64_t key = 5381;
-    for (const char* field : {"src", "wrap-s", "wrap-t", "min-filter", "mag-filter", "max-size", "anisotropy", "width", "height"})
+    for (const char* field : {"src", "wrap-s", "wrap-t", "min-filter", "mag-filter", "max-size", "anisotropy", "mipmaps", "width", "height"})
         key = attributes.add(key, source, field);
     return key;
 }
@@ -2247,6 +2247,7 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         return {};
     }
     sampler.srgb = srgb;
+    ItemReader mip_value = scene3d_value(definition->source, "mipmaps");
     unsigned raster_limit = 0;
     if (build->entry->projection.fit_model && build->ui->preview_still_images && build->ui->surface) {
         unsigned width = build->ui->surface->width, height = build->ui->surface->height;
@@ -2254,6 +2255,7 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         raster_limit = edge < sampler.max_size ? edge : sampler.max_size;
         sampler.max_size = raster_limit;
     }
+    if (!mip_value.isNull()) raster_limit = 0; // preserve the authored base dimensions for chain validation
     // embedded pixels can be shared across maps during upload, then released with the build.
     // the projection retains the GPU textures and has no borrow of the decoded image.
     ImageSurface* image = !strncmp(source, "data:", 5)
@@ -2304,11 +2306,43 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         scene3d_fail(build->entry, "texture acquisition or format failed");
         return {};
     }
+    // Decode explicit mip levels through the same document image cache as the base.
+    const ImageSurface* mip_images[12] = {};
+    unsigned mip_count = 0;
+    if (!mip_value.isNull()) {
+        if (raster.pixels) { scene3d_fail(build->entry, "SVG textures cannot use explicit mipmaps"); return {}; }
+        if (!mip_value.isArray() || mip_value.asArray().length() > 12 || mip_value.asArray().length() < 1) {
+            scene3d_fail(build->entry, "texture mipmaps require a nonempty array of image sources"); return {};
+        }
+        ArrayReader mip_array = mip_value.asArray();
+        mip_count = (unsigned)mip_array.length();
+        for (unsigned i = 0; i < mip_count; i++) {
+            ItemReader value = mip_array.get(i);
+            if (!value.isString() || !value.cstring() || !*value.cstring()) {
+                scene3d_fail(build->entry, "texture mipmaps require image sources"); return {};
+            }
+            const char* mip_source = value.cstring();
+            ImageSurface* mip = !strncmp(mip_source, "data:", 5)
+                ? load_document_image_resource(build->root->doc, &build->inline_texture_images, mip_source, 0)
+                : load_document_image(build->root->doc, build->ui, mip_source, 0);
+            if (!mip || mip->format == IMAGE_FORMAT_SVG || mip->width <= 0 || mip->height <= 0 ||
+                mip->width > 4096 || mip->height > 4096) {
+                scene3d_fail(build->entry, "texture mip acquisition or format failed"); return {};
+            }
+            image_surface_ensure_decoded(mip, mip->width, mip->height);
+            if (!mip->pixels || mip->alpha_mode != IMAGE_ALPHA_STRAIGHT) {
+                scene3d_fail(build->entry, "texture mip acquisition or format failed"); return {};
+            }
+            mip_images[i] = mip;
+        }
+    }
     // what an environment capture's key records of the texture: its source and sampling, in either color space
     NativeGlSampler key = sampler;
     key.srgb = false;
     definition->texture_hash =
         hash_fnv1a_64_extend(hash_fnv1a_64_extend_cstr(HASH_FNV1A_64_OFFSET_BASIS, source), &key, sizeof(key));
+    for (unsigned i = 0; i < mip_count; i++)
+        definition->texture_hash = hash_fnv1a_64_extend_cstr(definition->texture_hash, mip_value.asArray().get(i).cstring());
     // SVG raster dimensions change its sampled content even when the source URL is unchanged.
     unsigned extent[] = {(unsigned)image->width, (unsigned)image->height};
     definition->texture_hash = hash_fnv1a_64_extend(definition->texture_hash, extent, sizeof(extent));
@@ -2322,7 +2356,7 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         definition->texture_state->upload_key = scene3d_texture_upload_key(definition->source);
         scene3d_link_named_texture(projection, definition->texture_state);
     }
-    NativeGlResource texture = native_gl_texture(build->entry->graphics, image, sampler);
+    NativeGlResource texture = native_gl_texture(build->entry->graphics, image, sampler, mip_count ? mip_images : nullptr, mip_count);
     if (!texture.id) {
         scene3d_fail(build->entry, native_gl_diagnostic(build->entry->graphics));
         return {};

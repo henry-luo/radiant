@@ -152,7 +152,7 @@ struct NativeGlSampler {
     bool srgb=true; // false for data maps (normals, roughness, occlusion), sampled without sRGB decoding
 };
 NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface* image,
-    const NativeGlSampler& sampler = {});
+    const NativeGlSampler& sampler = {}, const ImageSurface* const* levels = nullptr, unsigned level_count = 0);
 // A float data texture a shader reads with texelFetch: `height` records of
 // `width` RGBA32F texels, nearest-sampled and clamped, or linearly filtered
 // when `filtered` (a lookup table read with texture()). Contents arrive through
