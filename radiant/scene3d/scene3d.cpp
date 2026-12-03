@@ -223,7 +223,7 @@ struct Scene3dSimulation {
     unsigned uniform_count;
 };
 struct Scene3dShader {
-    const char *vertex, *fragment; // borrowed from the material element during projection only
+    const char *vertex, *fragment, *shadow_fragment; // material sources retained by the projection
     Scene3dShaderUniform* uniforms;
     unsigned uniform_count;
     NativeGlResource* validated_programs;
@@ -2481,13 +2481,19 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         return nullptr;
     shader->vertex = scene3d_text(node, "vertex");
     shader->fragment = scene3d_text(node, "fragment");
+    shader->shadow_fragment = scene3d_text(node, "shadow-fragment");
+    if (scene3d_present(node, "shadow-fragment") && (!shader->shadow_fragment || !*shader->shadow_fragment)) {
+        scene3d_fail(build->entry, "invalid shader shadow fragment");
+        return nullptr;
+    }
     if (!shader->vertex || !shader->fragment || !*shader->vertex || !*shader->fragment) {
         scene3d_fail(build->entry, "shader material requires vertex and fragment sources");
         return nullptr;
     }
     shader->vertex = pool_strdup(pool, shader->vertex);
     shader->fragment = pool_strdup(pool, shader->fragment);
-    if (!shader->vertex || !shader->fragment)
+    if (shader->shadow_fragment) shader->shadow_fragment = pool_strdup(pool, shader->shadow_fragment);
+    if (!shader->vertex || !shader->fragment || (scene3d_present(node, "shadow-fragment") && !shader->shadow_fragment))
         return nullptr;
     material->shader = shader;
     material->source = dom_node_ref(node);
@@ -2516,6 +2522,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
     shader->additive = blend && !strcmp(blend, "additive");
     if (shader->additive && !material->source_transparent) {
         scene3d_fail(build->entry, "shader additive blending requires transparency");
+        return nullptr;
+    }
+    if (shader->shadow_fragment && !shader->shadow_caster) {
+        scene3d_fail(build->entry, "shader shadow fragment requires shadow caster");
         return nullptr;
     }
     if (shader->shadow_caster && shader->additive) {
@@ -3203,7 +3213,8 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
     StrBuf* fragment = strbuf_new();
     strbuf_append_str(fragment, scene3d_shader_common);
     strbuf_append_str(fragment, "out vec4 fragment_color;\n#line 1\n");
-    strbuf_append_str(fragment, shadow_depth ? "void main(){fragment_color=vec4(1.0);}" : shader->fragment);
+    strbuf_append_str(fragment, shadow_depth ? (shader->shadow_fragment ? shader->shadow_fragment :
+                                               "void main(){fragment_color=vec4(1.0);}") : shader->fragment);
     NativeGlResource program = scene3d_cached_program(entry, vertex->str, fragment->str,
                                                        shadow_depth ? "shader shadow caster" : "shader material",
                                                         build->patching,
@@ -10100,6 +10111,7 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     add(&m->side, sizeof(int));
     if (m->shader) {
         add(&mesh->program.id, sizeof(uint64_t));
+        add(&mesh->shader_shadow_program.id, sizeof(uint64_t));
         for (unsigned i = 0; i < m->shader->uniform_count; i++) {
             const Scene3dShaderUniform& uniform = m->shader->uniforms[i];
             if (uniform.values) add(uniform.values, uniform.length * sizeof(float));
