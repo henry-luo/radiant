@@ -309,7 +309,7 @@ struct Scene3dMesh {
     uint64_t instance_hash;
     const float* instance_matrices; // a batch's matrices (pool-owned), for its shadow bounds; null for one instance
     bool cast_shadow, receive_shadow;
-    float shadow_cull_distance, depth;
+    float shadow_cull_distance, depth, render_order;
     float drawable_size[2], drawable_center[2];
     bool screen_size;
     bool frustum_culling, authored_bounds, view_visible;
@@ -3845,6 +3845,8 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
     mesh->pose = build->pose;
     mesh->local_instance = local_instance;
     mesh->visible = true;
+    if (!scene3d_number(build->mesh_source, "render-order", 0, &mesh->render_order))
+        return scene3d_fail(build->entry, "invalid mesh render order");
     mesh->lod = build->lod;
     if (!scene3d_flag(build->mesh_source, "frustum-culling", true, &mesh->frustum_culling))
         return scene3d_fail(build->entry, "invalid frustum-culling flag");
@@ -9594,6 +9596,9 @@ static int scene3d_draw_compare(const void* a, const void* b) {
     // In the transmission pass opaque coverage must establish depth before sorted blended glass.
     if (l == 1 && left_blended != right_blended)
         return left_blended ? 1 : -1;
+    // explicit render order precedes depth within each rendering pass.
+    if (left->render_order != right->render_order)
+        return left->render_order < right->render_order ? -1 : 1;
     if (left_blended && right_blended && left->depth != right->depth)
         return left->depth < right->depth ? -1 : 1;
     return left->order < right->order ? -1 : left->order > right->order ? 1 : 0;
