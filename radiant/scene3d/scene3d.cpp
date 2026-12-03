@@ -231,7 +231,7 @@ struct Scene3dShader {
     unsigned uniform_count;
     NativeGlResource* validated_programs;
     size_t validated_program_count, validated_program_capacity;
-    bool alpha_to_coverage, shadow_input, shadow_caster, skin_input, additive;
+    bool alpha_to_coverage, shadow_input, shadow_caster, skin_input, additive, double_sided_pass;
 };
 enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHADER };
 struct Scene3dEffect {
@@ -2589,6 +2589,7 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
     if ((side && strcmp(side, "front") && strcmp(side, "back") && strcmp(side, "double")) ||
         !scene3d_flag(node, "transparent", false, &material->source_transparent) ||
         !scene3d_flag(node, "alpha-to-coverage", false, &shader->alpha_to_coverage) ||
+        !scene3d_flag(node, "double-sided-pass", false, &shader->double_sided_pass) ||
         !scene3d_flag(node, "shadow-input", false, &shader->shadow_input) ||
         !scene3d_flag(node, "shadow-caster", false, &shader->shadow_caster) ||
         !scene3d_flag(node, "skin-input", false, &shader->skin_input) || node->first_child) {
@@ -2620,6 +2621,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
     }
     material->side = side && !strcmp(side, "double") ? 2 : side && !strcmp(side, "back") ? 1 : 0;
     material->transparent = material->source_transparent;
+    if (shader->double_sided_pass && (!material->transparent || material->side != 2)) {
+        scene3d_fail(build->entry, "double-sided pass requires transparent double-sided shader material");
+        return nullptr;
+    }
     if (!scene3d_shader_uniforms(build, node, true, &shader->uniforms, &shader->uniform_count, material))
         return nullptr;
     for (unsigned i = 0; i < shader->uniform_count; i++) {
@@ -10093,6 +10098,12 @@ static bool scene3d_draw_shader(Scene3dEntry* entry, const Scene3dPass& pass, Sc
         draw.bindings[draw.binding_count++] = {"scene_shadow_map", shadow ? entry->shadow_maps[index] : entry->shadow_blank,
                                               NATIVE_GL_BIND_SHADOW};
     }
+    // Match transparent double-sided materials that composite back faces first.
+    if (!shadow_depth && shader->double_sided_pass) {
+        draw.side = 1;
+        if (!native_gl_draw(entry->graphics, &draw)) return false;
+        draw.side = 0;
+    }
     return native_gl_draw(entry->graphics, &draw);
 }
 static bool scene3d_bind_outdoor(Scene3dEntry* entry, NativeGlResource program, const Scene3dMaterial* material) {
@@ -10438,6 +10449,7 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     add(&m->texture_hash, sizeof(uint64_t));
     add(&m->side, sizeof(int));
     if (m->shader) {
+        add(&m->shader->double_sided_pass, sizeof(m->shader->double_sided_pass));
         add(&mesh->program.id, sizeof(uint64_t));
         add(&mesh->shader_shadow_program.id, sizeof(uint64_t));
         for (unsigned i = 0; i < m->shader->uniform_count; i++) {
