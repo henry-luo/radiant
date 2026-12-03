@@ -226,18 +226,18 @@ struct Scene3dSimulation {
     unsigned uniform_count;
 };
 struct Scene3dShader {
-    const char *vertex, *fragment; // borrowed from the material element during projection only
+    const char *vertex, *fragment, *shadow_fragment; // material sources retained by the projection
     Scene3dShaderUniform* uniforms;
     unsigned uniform_count;
     NativeGlResource* validated_programs;
     size_t validated_program_count, validated_program_capacity;
-    bool alpha_to_coverage, shadow_input, shadow_caster, skin_input, additive;
+    bool alpha_to_coverage, shadow_input, shadow_caster, skin_input, additive, double_sided_pass;
 };
 enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHADER };
 struct Scene3dEffect {
     DomNodeRef source;
     Scene3dEffectKind kind;
-    bool display;
+    bool display, unreal_bloom;
     bool depth_input, shadow_input, half_input[2];
     int half_target; // -1 is the main chain; 0/1 are independent half-size outputs
     NativeGlResource program;
@@ -313,7 +313,7 @@ struct Scene3dMesh {
     uint64_t instance_hash;
     const float* instance_matrices; // a batch's matrices (pool-owned), for its shadow bounds; null for one instance
     bool cast_shadow, receive_shadow;
-    float shadow_cull_distance, depth;
+    float shadow_cull_distance, depth, render_order;
     float drawable_size[2], drawable_center[2];
     bool screen_size;
     bool frustum_culling, authored_bounds, view_visible;
@@ -594,6 +594,7 @@ struct Scene3dEntry {
     Scene3dMappedProgram* mapped_programs;
     size_t mapped_count, mapped_capacity;
     NativeGlResource post_linear[2], post_blur[2], post_display[2], post_aux[2], post_programs[4];
+    NativeGlResource post_bloom_mips[5][2], post_bloom_programs[3];
     bool hdr_sampled_depth;
     unsigned post_width, post_height, post_needs;
     bool direct_color_target;
@@ -2158,7 +2159,7 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
 static uint64_t scene3d_texture_upload_key(DomElement* source) {
     Scene3dSourceAttributeHash attributes;
     uint64_t key = 5381;
-    for (const char* field : {"src", "wrap-s", "wrap-t", "min-filter", "mag-filter", "max-size", "width", "height"})
+    for (const char* field : {"src", "wrap-s", "wrap-t", "min-filter", "mag-filter", "max-size", "anisotropy", "mipmaps", "width", "height"})
         key = attributes.add(key, source, field);
     return key;
 }
@@ -2276,7 +2277,13 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         return {};
     }
     sampler.max_size = (unsigned)max_size;
+    if (!scene3d_number(definition->source, "anisotropy", 1.0f, &sampler.anisotropy) ||
+        sampler.anisotropy < 0.0f || (sampler.anisotropy > 0.0f && sampler.anisotropy < 1.0f)) {
+        scene3d_fail(build->entry, "texture anisotropy must be zero (GPU maximum) or at least one");
+        return {};
+    }
     sampler.srgb = srgb;
+    ItemReader mip_value = scene3d_value(definition->source, "mipmaps");
     unsigned raster_limit = 0;
     if (build->entry->projection.fit_model && build->ui->preview_still_images && build->ui->surface) {
         unsigned width = build->ui->surface->width, height = build->ui->surface->height;
@@ -2284,6 +2291,7 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         raster_limit = edge < sampler.max_size ? edge : sampler.max_size;
         sampler.max_size = raster_limit;
     }
+    if (!mip_value.isNull()) raster_limit = 0; // preserve the authored base dimensions for chain validation
     // embedded pixels can be shared across maps during upload, then released with the build.
     // the projection retains the GPU textures and has no borrow of the decoded image.
     ImageSurface* image = !strncmp(source, "data:", 5)
@@ -2334,11 +2342,43 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         scene3d_fail(build->entry, "texture acquisition or format failed");
         return {};
     }
+    // Decode explicit mip levels through the same document image cache as the base.
+    const ImageSurface* mip_images[12] = {};
+    unsigned mip_count = 0;
+    if (!mip_value.isNull()) {
+        if (raster.pixels) { scene3d_fail(build->entry, "SVG textures cannot use explicit mipmaps"); return {}; }
+        if (!mip_value.isArray() || mip_value.asArray().length() > 12 || mip_value.asArray().length() < 1) {
+            scene3d_fail(build->entry, "texture mipmaps require a nonempty array of image sources"); return {};
+        }
+        ArrayReader mip_array = mip_value.asArray();
+        mip_count = (unsigned)mip_array.length();
+        for (unsigned i = 0; i < mip_count; i++) {
+            ItemReader value = mip_array.get(i);
+            if (!value.isString() || !value.cstring() || !*value.cstring()) {
+                scene3d_fail(build->entry, "texture mipmaps require image sources"); return {};
+            }
+            const char* mip_source = value.cstring();
+            ImageSurface* mip = !strncmp(mip_source, "data:", 5)
+                ? load_document_image_resource(build->root->doc, &build->inline_texture_images, mip_source, 0)
+                : load_document_image(build->root->doc, build->ui, mip_source, 0);
+            if (!mip || mip->format == IMAGE_FORMAT_SVG || mip->width <= 0 || mip->height <= 0 ||
+                mip->width > 4096 || mip->height > 4096) {
+                scene3d_fail(build->entry, "texture mip acquisition or format failed"); return {};
+            }
+            image_surface_ensure_decoded(mip, mip->width, mip->height);
+            if (!mip->pixels || mip->alpha_mode != IMAGE_ALPHA_STRAIGHT) {
+                scene3d_fail(build->entry, "texture mip acquisition or format failed"); return {};
+            }
+            mip_images[i] = mip;
+        }
+    }
     // what an environment capture's key records of the texture: its source and sampling, in either color space
     NativeGlSampler key = sampler;
     key.srgb = false;
     definition->texture_hash =
         hash_fnv1a_64_extend(hash_fnv1a_64_extend_cstr(HASH_FNV1A_64_OFFSET_BASIS, source), &key, sizeof(key));
+    for (unsigned i = 0; i < mip_count; i++)
+        definition->texture_hash = hash_fnv1a_64_extend_cstr(definition->texture_hash, mip_value.asArray().get(i).cstring());
     // SVG raster dimensions change its sampled content even when the source URL is unchanged.
     unsigned extent[] = {(unsigned)image->width, (unsigned)image->height};
     definition->texture_hash = hash_fnv1a_64_extend(definition->texture_hash, extent, sizeof(extent));
@@ -2352,7 +2392,7 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         definition->texture_state->upload_key = scene3d_texture_upload_key(definition->source);
         scene3d_link_named_texture(projection, definition->texture_state);
     }
-    NativeGlResource texture = native_gl_texture(build->entry->graphics, image, sampler);
+    NativeGlResource texture = native_gl_texture(build->entry->graphics, image, sampler, mip_count ? mip_images : nullptr, mip_count);
     if (!texture.id) {
         scene3d_fail(build->entry, native_gl_diagnostic(build->entry->graphics));
         return {};
@@ -2563,13 +2603,19 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         return nullptr;
     shader->vertex = scene3d_text(node, "vertex");
     shader->fragment = scene3d_text(node, "fragment");
+    shader->shadow_fragment = scene3d_text(node, "shadow-fragment");
+    if (scene3d_present(node, "shadow-fragment") && (!shader->shadow_fragment || !*shader->shadow_fragment)) {
+        scene3d_fail(build->entry, "invalid shader shadow fragment");
+        return nullptr;
+    }
     if (!shader->vertex || !shader->fragment || !*shader->vertex || !*shader->fragment) {
         scene3d_fail(build->entry, "shader material requires vertex and fragment sources");
         return nullptr;
     }
     shader->vertex = pool_strdup(pool, shader->vertex);
     shader->fragment = pool_strdup(pool, shader->fragment);
-    if (!shader->vertex || !shader->fragment)
+    if (shader->shadow_fragment) shader->shadow_fragment = pool_strdup(pool, shader->shadow_fragment);
+    if (!shader->vertex || !shader->fragment || (scene3d_present(node, "shadow-fragment") && !shader->shadow_fragment))
         return nullptr;
     material->shader = shader;
     material->source = dom_node_ref(node);
@@ -2579,6 +2625,7 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
     if ((side && strcmp(side, "front") && strcmp(side, "back") && strcmp(side, "double")) ||
         !scene3d_flag(node, "transparent", false, &material->source_transparent) ||
         !scene3d_flag(node, "alpha-to-coverage", false, &shader->alpha_to_coverage) ||
+        !scene3d_flag(node, "double-sided-pass", false, &shader->double_sided_pass) ||
         !scene3d_flag(node, "shadow-input", false, &shader->shadow_input) ||
         !scene3d_flag(node, "shadow-caster", false, &shader->shadow_caster) ||
         !scene3d_flag(node, "skin-input", false, &shader->skin_input) || node->first_child) {
@@ -2600,12 +2647,20 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         scene3d_fail(build->entry, "shader additive blending requires transparency");
         return nullptr;
     }
+    if (shader->shadow_fragment && !shader->shadow_caster) {
+        scene3d_fail(build->entry, "shader shadow fragment requires shadow caster");
+        return nullptr;
+    }
     if (shader->shadow_caster && shader->additive) {
         scene3d_fail(build->entry, "additive shader shadow caster is unsupported");
         return nullptr;
     }
     material->side = side && !strcmp(side, "double") ? 2 : side && !strcmp(side, "back") ? 1 : 0;
     material->transparent = material->source_transparent;
+    if (shader->double_sided_pass && (!material->transparent || material->side != 2)) {
+        scene3d_fail(build->entry, "double-sided pass requires transparent double-sided shader material");
+        return nullptr;
+    }
     if (!scene3d_shader_uniforms(build, node, true, &shader->uniforms, &shader->uniform_count, material))
         return nullptr;
     for (unsigned i = 0; i < shader->uniform_count; i++) {
@@ -3317,7 +3372,8 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
     StrBuf* fragment = strbuf_new();
     strbuf_append_str(fragment, scene3d_shader_common);
     strbuf_append_str(fragment, "out vec4 fragment_color;\n#line 1\n");
-    strbuf_append_str(fragment, shadow_depth ? "void main(){fragment_color=vec4(1.0);}" : shader->fragment);
+    strbuf_append_str(fragment, shadow_depth ? (shader->shadow_fragment ? shader->shadow_fragment :
+                                               "void main(){fragment_color=vec4(1.0);}") : shader->fragment);
     NativeGlResource program = scene3d_cached_program(entry, vertex->str, fragment->str,
                                                        shadow_depth ? "shader shadow caster" : "shader material",
                                                         build->patching,
@@ -3403,10 +3459,12 @@ static NativeGlResource scene3d_fullscreen_program(Scene3dEntry* entry, const ch
 static bool scene3d_graphics_prepare(Scene3dEntry *entry, UiContext *ui, bool standalone = false) {
     if (entry->graphics)
         return true;
+    // a patch stages the incoming draws while the previous scene can still render.
+    constexpr unsigned scene_resource_slots = 8192;
     if (standalone && !ui->window) {
         // an offscreen model has no page compositor and needs only the scene's own context.
         if (!radiant_platform_init(true)) return scene3d_fail(entry, "native graphics host unavailable");
-        entry->graphics = native_gl_create(true, entry->diagnostic, sizeof(entry->diagnostic));
+        entry->graphics = native_gl_create(true, entry->diagnostic, sizeof(entry->diagnostic), nullptr, scene_resource_slots);
         return entry->graphics != nullptr;
     }
     if (ui && ui->export_native_graphics && !ui_context_enable_native_graphics(ui)) {
@@ -3415,7 +3473,7 @@ static bool scene3d_graphics_prepare(Scene3dEntry *entry, UiContext *ui, bool st
     }
     // the window presenter's share group lets it composite the scene's published target (Q7)
     entry->graphics = native_gl_create(ui && ui->window, entry->diagnostic, sizeof(entry->diagnostic),
-                                       ui ? ui->window : nullptr);
+                                       ui ? ui->window : nullptr, scene_resource_slots);
     return entry->graphics != nullptr;
 }
 // the particle owner can allocate/recover device state before the first scene projection.
@@ -3454,11 +3512,12 @@ static bool scene3d_bind_uniforms(Scene3dEntry* entry, NativeGlResource program,
     }
     return true;
 }
-static bool scene3d_effect_numbers(Scene3dEntry* entry, DomElement* node, float* strength, float* threshold,
-                                   float* radius) {
-    return (scene3d_animated_number(entry, node, "strength", 1, strength) && *strength >= 0 &&
-            scene3d_animated_number(entry, node, "threshold", 1, threshold) && *threshold >= 0 &&
-            scene3d_animated_number(entry, node, "radius", 2, radius) && *radius >= 0) ||
+static bool scene3d_effect_numbers(Scene3dEntry* entry, DomElement* node, bool unreal, float* strength,
+                                   float* threshold, float* radius) {
+    return (scene3d_animated_number(entry, node, "strength", unreal ? .32f : 1.f, strength) && *strength >= 0 &&
+            scene3d_animated_number(entry, node, "threshold", unreal ? .82f : 1.f, threshold) && *threshold >= 0 &&
+            scene3d_animated_number(entry, node, "radius", unreal ? .55f : 2.f, radius) && *radius >= 0 &&
+            (!unreal || *radius <= 1)) ||
            scene3d_fail(entry, "bloom strength, threshold and radius must be finite nonnegative numbers");
 }
 static bool scene3d_build_effects(Scene3dBuild* build) {
@@ -3490,6 +3549,11 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 effect->kind = SCENE_EFFECT_SHADER;
             else
                 return scene3d_fail(entry, "unknown postprocessing effect");
+            const char* profile = scene3d_text(node, "profile");
+            if (scene3d_present(node, "profile") && (effect->kind != SCENE_EFFECT_BLOOM || !profile ||
+                (strcmp(profile, "simple") && strcmp(profile, "unreal"))))
+                return scene3d_fail(entry, "invalid unreal bloom profile");
+            effect->unreal_bloom = profile && !strcmp(profile, "unreal");
             effect->display = domain ? !strcmp(domain, "display") : effect->kind == SCENE_EFFECT_FXAA;
             if ((domain && strcmp(domain, "linear") && strcmp(domain, "display")) ||
                 (effect->kind == SCENE_EFFECT_BLOOM && effect->display) ||
@@ -3522,7 +3586,7 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 float strength, threshold, radius;
                 if (p->background[3] != 1)
                     return scene3d_fail(entry, "bloom currently requires an opaque viewport background");
-                if (!scene3d_effect_numbers(entry, node, &strength, &threshold, &radius))
+                if (!scene3d_effect_numbers(entry, node, effect->unreal_bloom, &strength, &threshold, &radius))
                     return false;
             }
             if (effect->kind != SCENE_EFFECT_SHADER) {
@@ -3955,6 +4019,8 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
     mesh->pose = build->pose;
     mesh->local_instance = local_instance;
     mesh->visible = true;
+    if (!scene3d_number(build->mesh_source, "render-order", 0, &mesh->render_order))
+        return scene3d_fail(build->entry, "invalid mesh render order");
     mesh->lod = build->lod;
     if (!scene3d_flag(build->mesh_source, "frustum-culling", true, &mesh->frustum_culling))
         return scene3d_fail(build->entry, "invalid frustum-culling flag");
@@ -4494,8 +4560,9 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
     if (material->shader)
         return scene3d_mesh_record(build, geometry, material, world, authored_matrices ? matrices : nullptr, instances,
                                    scene3d_determinant(world.v) < 0, scene3d_identity(), data, data_count);
-    // an animated material may sample a different alpha before this branch is drawn.
-    if (build->patching && count > 16 && scene3d_animation_targets(build->entry->animation, material->source))
+    // only opacity tracks can change how built-in instances must be sorted.
+    if (build->patching && count > 16 && md &&
+        scene3d_animation_bound(build->entry->animation, md->source, "opacity"))
         return false;
     // transparent instances need individual world bounds for global back-to-front ordering.
     // mirrored opaque instances share each winding batch so culling stays correct.
@@ -4578,7 +4645,7 @@ static bool scene3d_project_dynamic(Scene3dBuild* build, DomElement* node, const
         }
     } else if (scene3d_tag(node, "light")) {
         const char* type = scene3d_text(node, "type");
-        float color[4], ground[4], intensity, distance, angle, penumbra;
+        float color[4], ground[4], intensity, distance, angle, penumbra, decay;
         unsigned kind = !type                          ? 3
                         : !strcmp(type, "directional") ? 0
                         : !strcmp(type, "point")       ? 1
@@ -4593,6 +4660,8 @@ static bool scene3d_project_dynamic(Scene3dBuild* build, DomElement* node, const
             angle > (float)M_PI / 2 || !scene3d_animated_number(build->entry, node, "penumbra", 0, &penumbra) ||
             penumbra < 0 || penumbra > 1)
             return scene3d_fail(build->entry, "invalid light");
+        if (!scene3d_animated_number(build->entry, node, "decay", 2, &decay) || decay < 0 || !isfinite(decay))
+            return scene3d_fail(build->entry, "invalid light decay");
         // shadows (SP3: lights opt in); point-light cube shadows arrive in M5
         bool cast;
         float size, shadow[4], extent, cascades, coverage, split, transition, update_interval;
@@ -4663,6 +4732,7 @@ static bool scene3d_project_dynamic(Scene3dBuild* build, DomElement* node, const
                 light->direction[1] = direction.y;
                 light->direction[2] = direction.z;
             }
+            light->direction[3] = decay;
             light->position[0] = origin.x;
             light->position[1] = origin.y;
             light->position[2] = origin.z;
@@ -4904,6 +4974,9 @@ static bool scene3d_read_object_pose(Scene3dEntry* entry, DomElement* node, Scen
 }
 
 static bool scene3d_patchable_branch(DomElement* root) {
+    // scene animation validates and reconciles these before staging new draws.
+    if (scene3d_tag(root, "animation-clip"))
+        return true;
     return scene3d_visit(root, [](DomElement* node, void*) {
         auto* parent = dom_parent_element(node);
         switch (scene3d_asset_kind(node->local_name())) {
@@ -5025,8 +5098,9 @@ struct Scene3dBranchCapture {
 };
 
 static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, Scene3dObjectPose* parent = nullptr) {
-    if (scene3d_navigation_tag(node) || scene3d_audio_tag(node))
-        return true; // asset placement/data were validated before projection
+    if (scene3d_navigation_tag(node) || scene3d_audio_tag(node) ||
+        (node->parent == build->root && scene3d_tag(node, "animation-clip")))
+        return true; // services validate these declarations before projection
     if (build->lod && !scene3d_lod_tag(node))
         return scene3d_fail(build->entry, "LOD levels accept geometric content only");
     if (scene3d_tag(node, "fog")) {
@@ -6252,6 +6326,8 @@ void scene3d_context_lost(DomElement* root) {
     for (auto* group : {e->post_linear, e->post_blur, e->post_display, e->post_aux, e->post_programs})
         for (unsigned i = 0; i < (group == e->post_programs ? 4u : 2u); i++)
             group[i] = {};
+    for (auto& level : e->post_bloom_mips) for (auto& resource : level) resource = {};
+    for (auto& resource : e->post_bloom_programs) resource = {};
     e->post_width = e->post_height = e->post_needs = 0;
     e->hdr_sampled_depth = false;
     e->transmission_target = {};
@@ -6739,9 +6815,9 @@ float light_falloff(int i, out vec3 l) {
     vec3 direction = light_texel(i,0).xyz;
     l = direction; float falloff = 1.0;
     if (params.x > 0.5) {
-        // point and spot lights: inverse-square falloff, smoothly cut off at `distance`
+        // point and spot attenuation uses the authored decay exponent.
         vec3 d = light_texel(i,2).xyz - world_position; float distance = max(length(d),1e-4);
-        l = d / distance; falloff = 1.0 / max(distance*distance,0.01);
+        l = d / distance; falloff = 1.0 / max(pow(distance,light_texel(i,0).w),0.01);
         if (params.y > 0.0) { float window = clamp(1.0 - pow(distance/params.y,4.0),0.0,1.0); falloff *= window*window; }
         if (params.x > 1.5) falloff *= smoothstep(params.z,params.w,dot(l,direction));
     }
@@ -7515,7 +7591,9 @@ struct Scene3dSourceScan {
                 const auto* match = index.members.get({identity, 0});
                 previous = match ? &cached->resources[match->index] : nullptr;
             }
-            if (previous && child->is_element() && child->as_element()->layer_generation == previous->generation) {
+            // untracked edits require a full digest but can still reuse identity-matched assets.
+            if (trust_layers && previous && child->is_element() &&
+                child->as_element()->layer_generation == previous->generation) {
                 part = *previous;
             } else {
                 if (!scene3d_read_resource_fingerprint(child, &part, values))
@@ -7622,7 +7700,7 @@ struct Scene3dSourceScan {
                 child->as_element()->layer_generation == cached->generation) {
                 part.fingerprint = *cached;
             } else if (child->is_element() && scene3d_tag(child->as_element(), "resources")) {
-                const auto* previous = trust_layers && cached ? &projection.branches[part.previous] : nullptr;
+                const auto* previous = cached ? &projection.branches[part.previous] : nullptr;
                 if (!read_resources(entry, child, part, previous, values))
                     return false;
             } else {
@@ -8521,7 +8599,7 @@ struct Scene3dSharedAssetEdits {
 
     bool read(const Scene3dProjection& projection, DomElement* root, Scene3dSourceScan& scan,
               bool with_branches) {
-        if (!scan.trust_layers || scan.epoch != root->doc->mutation_epoch ||
+        if (scan.epoch != root->doc->mutation_epoch ||
             scan.root.key != projection.root_key || (!with_branches && scan.count != projection.branch_count) ||
             !scene3d_same_source_keys(scan.root.keys, projection.root_keys))
             return false;
@@ -10001,6 +10079,9 @@ static int scene3d_draw_compare(const void* a, const void* b) {
     // In the transmission pass opaque coverage must establish depth before sorted blended glass.
     if (l == 1 && left_blended != right_blended)
         return left_blended ? 1 : -1;
+    // explicit render order precedes depth within each rendering pass.
+    if (left->render_order != right->render_order)
+        return left->render_order < right->render_order ? -1 : 1;
     if (left_blended && right_blended && left->depth != right->depth)
         return left->depth < right->depth ? -1 : 1;
     return left->order < right->order ? -1 : left->order > right->order ? 1 : 0;
@@ -10184,6 +10265,12 @@ static bool scene3d_draw_shader(Scene3dEntry* entry, const Scene3dPass& pass, Sc
             return scene3d_fail(entry, "shader sampler quota exceeded");
         draw.bindings[draw.binding_count++] = {"scene_shadow_map", shadow ? entry->shadow_maps[index] : entry->shadow_blank,
                                               NATIVE_GL_BIND_SHADOW};
+    }
+    // Match transparent double-sided materials that composite back faces first.
+    if (!shadow_depth && shader->double_sided_pass) {
+        draw.side = 1;
+        if (!native_gl_draw(entry->graphics, &draw)) return false;
+        draw.side = 0;
     }
     return native_gl_draw(entry->graphics, &draw);
 }
@@ -10531,7 +10618,9 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     add(&m->texture_hash, sizeof(uint64_t));
     add(&m->side, sizeof(int));
     if (m->shader) {
+        add(&m->shader->double_sided_pass, sizeof(m->shader->double_sided_pass));
         add(&mesh->program.id, sizeof(uint64_t));
+        add(&mesh->shader_shadow_program.id, sizeof(uint64_t));
         for (unsigned i = 0; i < m->shader->uniform_count; i++) {
             const Scene3dShaderUniform& uniform = m->shader->uniforms[i];
             if (uniform.values) add(uniform.values, uniform.length * sizeof(float));
@@ -11413,22 +11502,29 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
     unsigned needs = (p->linear_effects ? 1u : 0u) | (p->display_effects ? 4u : 0u);
     for (unsigned i = 0; i < p->effect_count; i++)
         if (p->effects[i].kind == SCENE_EFFECT_BLOOM)
-            needs |= 2;
+            needs |= p->effects[i].unreal_bloom ? 34u : 2u;
         else if (p->effects[i].half_target >= 0)
             needs |= 8u << p->effects[i].half_target;
-    unsigned programs = needs & 2 ? 7u : 0u;
-    for (unsigned i = 0; i < p->effect_count; i++)
-        if (p->effects[i].kind == SCENE_EFFECT_FXAA)
-            programs |= 8;
+    unsigned programs = 0;
+    for (unsigned i = 0; i < p->effect_count; i++) {
+        if (p->effects[i].kind == SCENE_EFFECT_BLOOM)
+            programs |= p->effects[i].unreal_bloom ? 4u : 7u;
+        else if (p->effects[i].kind == SCENE_EFFECT_FXAA)
+            programs |= 8u;
+    }
     for (unsigned i = 0; i < 4; i++)
         if (!(programs & (1u << i)) && entry->post_programs[i].id) {
             native_gl_release(entry->graphics, entry->post_programs[i]);
             entry->post_programs[i] = {};
         }
+    if (!(needs & 32u)) for (auto& program : entry->post_bloom_programs) {
+        native_gl_release(entry->graphics, program);
+        program = {};
+    }
     if (entry->post_width == width && entry->post_height == height && entry->post_needs == needs)
         return true;
     NativeGlResource staged[3][2] = {};
-    NativeGlResource aux[2] = {};
+    NativeGlResource aux[2] = {}, bloom[5][2] = {};
     bool valid = true;
     for (unsigned group = 0; group < 3 && valid; group++)
         if (needs & (1u << group))
@@ -11443,11 +11539,22 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
         aux[i] = native_gl_float_target(entry->graphics, (width + 1) / 2, (height + 1) / 2, false);
         valid = aux[i].id != 0;
     }
+    if (needs & 32u) {
+        unsigned w = (width + 1) / 2, h = (height + 1) / 2;
+        for (unsigned level = 0; level < 5 && valid; level++) {
+            for (unsigned i = 0; i < 2 && valid; i++) {
+                bloom[level][i] = native_gl_float_target(entry->graphics, w, h, false);
+                valid = bloom[level][i].id != 0;
+            }
+            w = (w + 1) / 2; h = (h + 1) / 2;
+        }
+    }
     if (!valid) {
         for (auto& group : staged)
             for (auto resource : group)
                 native_gl_release(entry->graphics, resource);
         for (auto resource : aux) native_gl_release(entry->graphics, resource);
+        for (auto& level : bloom) for (auto resource : level) native_gl_release(entry->graphics, resource);
         return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
     }
     NativeGlResource* groups[] = {entry->post_linear, entry->post_blur, entry->post_display};
@@ -11459,6 +11566,10 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
     for (unsigned i = 0; i < 2; i++) {
         native_gl_release(entry->graphics, entry->post_aux[i]);
         entry->post_aux[i] = aux[i];
+    }
+    for (unsigned level = 0; level < 5; level++) for (unsigned i = 0; i < 2; i++) {
+        native_gl_release(entry->graphics, entry->post_bloom_mips[level][i]);
+        entry->post_bloom_mips[level][i] = bloom[level][i];
     }
     entry->post_width = width;
     entry->post_height = height;
@@ -11478,10 +11589,22 @@ static NativeGlResource scene3d_post_program(Scene3dEntry* entry, unsigned kind)
         scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
     return *program;
 }
+static NativeGlResource scene3d_bloom_program(Scene3dEntry* entry, unsigned kind) {
+    auto* program = &entry->post_bloom_programs[kind];
+    if (program->id) return *program;
+    const char* bodies[] = {scene3d_unreal_threshold, scene3d_unreal_blur, scene3d_unreal_composite};
+    StrBuf* source = strbuf_create(scene3d_post_header);
+    strbuf_append_str(source, bodies[kind]);
+    *program = scene3d_fullscreen_program(entry, source->str, "#version 330 core\n");
+    strbuf_free(source);
+    if (!program->id) scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+    return *program;
+}
 static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, NativeGlResource input,
                               NativeGlBindingKind input_kind, NativeGlResource output, unsigned width, unsigned height,
                               bool display, Scene3dEffect* effect = nullptr, NativeGlResource glow = {},
-                              bool counted = true, const Scene3dPass* pass = nullptr) {
+                              bool counted = true, const Scene3dPass* pass = nullptr,
+                              const NativeGlResource (*bloom)[2] = nullptr) {
     const float clear[4] = {0, 0, 0, 0};
     float resolution[2] = {(float)width, (float)height};
     if (!program.id || !scene3d_fullscreen(entry) ||
@@ -11494,6 +11617,11 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
     draw.bindings[draw.binding_count++] = {"color_input", input, input_kind};
     if (glow.id)
         draw.bindings[draw.binding_count++] = {"glow_input", glow, NATIVE_GL_BIND_FLOAT};
+    if (bloom) {
+        static const char* names[] = {"bloom1", "bloom2", "bloom3", "bloom4"};
+        for (unsigned i = 1; i < 5; i++)
+            draw.bindings[draw.binding_count++] = {names[i - 1], bloom[i][1], NATIVE_GL_BIND_FLOAT};
+    }
     if (effect && !scene3d_bind_uniforms(entry, program, effect->uniforms, effect->uniform_count, &draw))
         return false;
     if (effect && effect->depth_input) {
@@ -11535,6 +11663,38 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
     if (counted)
         entry->stats.postprocess_passes++;
     return true;
+}
+static bool scene3d_unreal_bloom(Scene3dEntry* entry, NativeGlResource input, NativeGlBindingKind kind,
+                                 NativeGlResource output, float strength, float threshold, float radius) {
+    NativeGlResource extract = scene3d_bloom_program(entry, 0), blur = scene3d_bloom_program(entry, 1),
+                     composite = scene3d_bloom_program(entry, 2), merge = scene3d_post_program(entry, 2);
+    unsigned width = entry->post_width, height = entry->post_height;
+    unsigned w = (width + 1) / 2, h = (height + 1) / 2;
+    if (!scene3d_uniform(entry, extract, "threshold", &threshold, 1) ||
+        !scene3d_post_pass(entry, extract, input, kind, entry->post_blur[0], w, h, false)) return false;
+    NativeGlResource source = entry->post_blur[0];
+    static const float kernels[] = {6, 10, 14, 18, 22};
+    for (unsigned level = 0; level < 5; level++) {
+        float direction[] = {1, 0};
+        if (!scene3d_uniform(entry, blur, "kernel_size", &kernels[level], 1) ||
+            !scene3d_uniform(entry, blur, "direction", direction, 2) ||
+            !scene3d_post_pass(entry, blur, source, NATIVE_GL_BIND_FLOAT, entry->post_bloom_mips[level][0], w, h, false))
+            return false;
+        direction[0] = 0; direction[1] = 1;
+        if (!scene3d_uniform(entry, blur, "direction", direction, 2) ||
+            !scene3d_post_pass(entry, blur, entry->post_bloom_mips[level][0], NATIVE_GL_BIND_FLOAT,
+                               entry->post_bloom_mips[level][1], w, h, false)) return false;
+        source = entry->post_bloom_mips[level][1];
+        w = (w + 1) / 2; h = (h + 1) / 2;
+    }
+    w = (width + 1) / 2; h = (height + 1) / 2;
+    float one = 1;
+    return scene3d_uniform(entry, composite, "strength", &strength, 1) &&
+           scene3d_uniform(entry, composite, "radius", &radius, 1) &&
+           scene3d_post_pass(entry, composite, entry->post_bloom_mips[0][1], NATIVE_GL_BIND_FLOAT,
+                             entry->post_blur[1], w, h, false, nullptr, {}, true, nullptr, entry->post_bloom_mips) &&
+           scene3d_uniform(entry, merge, "strength", &one, 1) &&
+           scene3d_post_pass(entry, merge, input, kind, output, width, height, false, nullptr, entry->post_blur[1]);
 }
 // transmission and image effects share the checked full-screen color-copy path.
 static bool scene3d_transmission_prepare(Scene3dEntry* entry, unsigned width, unsigned height, bool needed) {
@@ -11587,10 +11747,18 @@ static bool scene3d_post_linear(Scene3dEntry* entry, DomElement* root, float sca
             DomNode* source = dom_node_ref_validate(root->doc, effect->source);
             float strength, threshold, radius;
             if (!source || !source->is_element() ||
-                !scene3d_effect_numbers(entry, source->as_element(), &strength, &threshold, &radius))
+                !scene3d_effect_numbers(entry, source->as_element(), effect->unreal_bloom, &strength, &threshold, &radius))
                 return false;
             if (strength == 0)
                 continue;
+            if (effect->unreal_bloom) {
+                if (!scene3d_unreal_bloom(entry, *result, kind, entry->post_linear[next], strength, threshold, radius))
+                    return false;
+                *result = entry->post_linear[next];
+                kind = NATIVE_GL_BIND_FLOAT;
+                next ^= 1;
+                continue;
+            }
             unsigned w = (width + 1) / 2, h = (height + 1) / 2;
             NativeGlResource extract = scene3d_post_program(entry, 0), blur = scene3d_post_program(entry, 1),
                              merge = scene3d_post_program(entry, 2);

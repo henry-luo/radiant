@@ -68,7 +68,8 @@ struct NativeGlCurrent {
 
 // share_window (a GLFWwindow*) joins the context to that window presenter's share group, so the
 // presenter can sample its published targets (Radiant_Design_GPU_Compositor Q7/C3).
-NativeGlContext* native_gl_create(bool enabled, char* diagnostic, size_t capacity, void* share_window = nullptr);
+NativeGlContext* native_gl_create(bool enabled, char* diagnostic, size_t capacity, void* share_window = nullptr,
+                                  unsigned resource_slots = 0);
 // true while `context` exists; a presenter checks producers it was handed in an earlier frame
 bool native_gl_alive(NativeGlContext* context);
 // Window presentation (vibe/radiant/Radiant_Design_GPU_Compositor.md, C5). Windows request the core
@@ -148,10 +149,11 @@ struct NativeGlSampler {
     unsigned wrap_s=0x812f,wrap_t=0x812f; // CLAMP_TO_EDGE
     unsigned min_filter=0x2601,mag_filter=0x2601; // LINEAR
     unsigned max_size=4096; // bound the uploaded resolution without changing the source image
+    float anisotropy=1.0f; // 0 uses the GPU maximum; unsupported devices use 1
     bool srgb=true; // false for data maps (normals, roughness, occlusion), sampled without sRGB decoding
 };
 NativeGlResource native_gl_texture(NativeGlContext* context, const ImageSurface* image,
-    const NativeGlSampler& sampler = {});
+    const NativeGlSampler& sampler = {}, const ImageSurface* const* levels = nullptr, unsigned level_count = 0);
 // A float data texture a shader reads with texelFetch: `height` records of
 // `width` RGBA32F texels, nearest-sampled and clamped, or linearly filtered
 // when `filtered` (a lookup table read with texture()). Contents arrive through

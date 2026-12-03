@@ -1,0 +1,142 @@
+{
+  "name": "Shader shadow fragments sample texture and gate depth",
+  "viewport": {
+    "width": 1280,
+    "height": 240
+  },
+  "events": [
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#masked-shadow",
+      "width": 320,
+      "height": 240,
+      "name": "masked"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#unmasked-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "masked",
+      "count": {
+        "min": 30
+      }
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#no-shadow",
+      "width": 320,
+      "height": 240,
+      "name": "none"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#disabled-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "none",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#masked-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "none",
+      "count": {
+        "min": 30
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById(\"masked-shadow-material\").setAttribute(\"uniforms\", JSON.stringify({mask_map:\"masked-shadow-mask\",gate:0}))"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#masked-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "none",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById(\"masked-shadow-material\").setAttribute(\"uniforms\", JSON.stringify({mask_map:\"masked-shadow-mask\",gate:1}))"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#masked-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "masked",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#unmasked-shadow",
+      "width": 320,
+      "height": 240,
+      "name": "solid"
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById(\"masked-shadow-material\").setAttribute(\"shadow-fragment\", \"void main(){fragment_color=vec4(1.0);}\")"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#masked-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "solid",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById(\"masked-shadow-material\").setAttribute(\"shadow-fragment\", \"uniform sampler2D mask_map;uniform float gate;in vec2 mask_uv;void main(){if(gate<0.5||texture(mask_map,mask_uv).a<0.5)discard;fragment_color=vec4(1.0);}\")"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#masked-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "masked",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "scene",
+      "target": "#masked-shadow",
+      "op": "lose_context"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#masked-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "masked",
+      "count": {
+        "max": 0
+      }
+    }
+  ]
+}

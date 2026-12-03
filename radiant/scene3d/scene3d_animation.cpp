@@ -362,8 +362,12 @@ static bool scene3d_animation_initial(DomElement* node, const char* property, An
                 return false;
             if (!strcmp(tag, "effect") && (!type || strcmp(type, "bloom")))
                 return false;
+            float fallback = field.fallback;
+            const char* profile = !strcmp(tag, "effect") ? scene3d_text(node, "profile") : nullptr;
+            if (profile && !strcmp(profile, "unreal"))
+                fallback = !strcmp(property, "strength") ? .32f : !strcmp(property, "threshold") ? .82f : .55f;
             float number;
-            if (!scene3d_number(node, property, field.fallback, &number))
+            if (!scene3d_number(node, property, fallback, &number))
                 return false;
             value->numbers[0] = number;
             return true;
