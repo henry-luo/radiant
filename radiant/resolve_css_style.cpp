@@ -5513,6 +5513,12 @@ static void resolve_css_inherited_properties(DomElement* dom_elem,
             if (all_initial && prop_id != CSS_PROPERTY_DIRECTION) {
                 continue;
             }
+            if (prop_id == CSS_PROPERTY_CURSOR) {
+                // inherit the parent's computed cursor, which may be a UA default (an <a>'s pointer) no
+                // declaration walk finds; again here, as an `all` reset cleared the default-style pass's copy.
+                layout_inherit_cursor(lycon, inheritance_span);
+                continue;
+            }
             if (font_phase && parent && inherit_computed_font_scalar(lycon, inheritance_span,
                     parent->font.get(), prop_id)) continue;
             if (prop_id == CSS_PROPERTY_COLOR) {

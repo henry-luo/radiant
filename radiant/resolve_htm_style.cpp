@@ -440,7 +440,7 @@ static constexpr float HTML_BODY_DEFAULT_MARGIN = 8.0f;
 bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result) {
     HtmlUaElementDefault value = {1.0f, false, false,
         CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF,
-        CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+        CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
     // heading sizes scale the inherited size; heading margins are relative to the heading's own size.
     static const float heading_scales[] = {2.0f, 1.5f, 1.17f, 1.0f, 0.83f, 0.67f};
     static const float heading_margins[] = {0.67f, 0.83f, 1.0f, 1.33f, 1.67f, 2.33f};
@@ -491,7 +491,9 @@ bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result) {
         break;
     case MARKUP_NAME_SUB: value.font_scale = 0.83f; value.vertical_align = CSS_VALUE_SUB; break;
     case MARKUP_NAME_SUP: value.font_scale = 0.83f; value.vertical_align = CSS_VALUE_SUPER; break;
-    case MARKUP_NAME_A: value.color = CSS_VALUE_BLUE; value.text_decoration = CSS_VALUE_UNDERLINE; break;
+    case MARKUP_NAME_A:
+        value.color = CSS_VALUE_BLUE; value.text_decoration = CSS_VALUE_UNDERLINE; value.cursor = CSS_VALUE_POINTER;
+        break;
     case MARKUP_NAME_TABLE: value.text_align = CSS_VALUE_START; break;
     case MARKUP_NAME_THEAD: case MARKUP_NAME_TBODY: case MARKUP_NAME_TFOOT:
         value.vertical_align = CSS_VALUE_MIDDLE; break;
@@ -516,6 +518,32 @@ CssEnum layout_html_ua_white_space(DomElement* element) {
     HtmlUaElementDefault ua;
     return layout_html_ua_element_default(element->tag(),&ua)
         ? ua.white_space : CSS_VALUE__UNDEF;
+}
+
+void layout_inherit_cursor(LayoutContext* lycon, ViewSpan* span) {
+    DomElement* element = span;
+    DomElement* parent = dom_parent_element(element);
+    // A UA default such as an <a>'s pointer is set here, not declared, so descendants must take the
+    // parent's computed value: an inline prop materialized for any other reason defaults to auto, and
+    // native hit testing lets the deepest element's cursor win.
+    const InlineProp* from = parent ? parent->inl() : &INLINE_PROP_DEFAULT;
+    CssEnum cursor = from->cursor;
+    CursorImageSpec* images = from->cursor_images;
+    HtmlUaElementDefault ua;
+    if (dom_element_is_html_tag(element, element->tag()) &&
+        layout_html_ua_element_default(element->tag(), &ua) && ua.cursor != CSS_VALUE__UNDEF) {
+        cursor = ua.cursor;
+        images = nullptr;
+    }
+    // the canonical auto stays unmaterialized on ordinary elements; a scratch-lived anonymous box owns no
+    // prop storage and is never a hit-test target, so it leaves the cursor to its element ancestors
+    const InlineProp* mine = element->inl();
+    if (mine->cursor == cursor && mine->cursor_images == images) return;
+    if (element->scratch_lived()) return;
+    InlineProp* own = span->ensure_inline(lycon);
+    if (!own) return;
+    own->cursor = cursor;
+    own->cursor_images = images;
 }
 
 bool layout_html_ua_list_nesting_ancestor(NameId tag) {
@@ -1432,6 +1460,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
                 apply_html_background_color(lycon, block, Color{.r=0, .g=0, .b=0, .a=26});
             return;
         }
+        layout_inherit_cursor(lycon, span);
         // embedded SVG viewports have hidden overflow; the document root keeps visible overflow.
         if (elmt_name == MARKUP_NAME_SVG && dom_element_is_svg(dom_elem) &&
             dom_parent_element(dom_elem)) {
@@ -1684,9 +1713,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         break;
     }
     case MARKUP_NAME_A: {
-        // anchor style
-        span->ensure_inline(lycon);
-        span->in_line->cursor = CSS_VALUE_POINTER;
+        // anchor style; its pointer cursor comes with layout_inherit_cursor above
         span->ensure_font(lycon)->text_deco = ua.text_decoration;
         break;
     }

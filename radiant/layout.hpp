@@ -3059,12 +3059,15 @@ struct HtmlUaElementDefault {
     bool keeps_medium;             // a scaled heading size keeps the inherited medium lineage
     bool monospace;
     CssEnum font_weight, font_style, text_decoration, vertical_align, white_space, line_height, text_align;
-    CssEnum list_style, color;
+    CssEnum list_style, color, cursor;
     float margin_px, margin_block_em, margin_inline_px, margin_inline_start_px;
     float padding_px, padding_inline_start_px;
 };
 bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result);
 CssEnum layout_html_ua_white_space(DomElement* element);
+// the cursor an element has before its own cursor declarations: its HTML UA default (an <a>'s pointer),
+// else its parent's computed cursor, as cursor inherits (CSS UI 4 §5.1)
+void layout_inherit_cursor(LayoutContext* lycon, ViewSpan* span);
 bool layout_apply_html_text_color(LayoutContext* context, ViewSpan* span);
 // nested lists drop their outer margins; unordered markers step disc, circle, square.
 bool layout_html_ua_list_nesting_ancestor(NameId tag);
