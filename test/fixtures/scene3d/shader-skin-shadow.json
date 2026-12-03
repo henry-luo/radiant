@@ -1,0 +1,124 @@
+{
+  "name": "Skinned shader shadows match native animated casters",
+  "viewport": {
+    "width": 960,
+    "height": 240
+  },
+  "events": [
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#native-shadow",
+      "seconds": 0
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#custom-shadow",
+      "seconds": 0
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#native-shadow",
+      "width": 320,
+      "height": 240,
+      "name": "native-rest"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#custom-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "native-rest",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#no-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "native-rest",
+      "count": {
+        "min": 50
+      }
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#native-shadow",
+      "seconds": 1
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#custom-shadow",
+      "seconds": 1
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#no-shadow",
+      "seconds": 1
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#native-shadow",
+      "width": 320,
+      "height": 240,
+      "name": "native-moved"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#custom-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "native-moved",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#no-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "native-moved",
+      "count": {
+        "min": 50
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#native-shadow",
+      "width": 320,
+      "height": 240,
+      "reference": "native-rest",
+      "count": {
+        "min": 100
+      },
+      "region": [
+        0,
+        110,
+        320,
+        25
+      ]
+    },
+    {
+      "type": "release_surface",
+      "name": "native-rest"
+    },
+    {
+      "type": "release_surface",
+      "name": "native-moved"
+    }
+  ]
+}

@@ -1,0 +1,146 @@
+{
+  "name": "Transparent objects participate in linear effects when requested",
+  "viewport": {
+    "width": 800,
+    "height": 200
+  },
+  "events": [
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#linear-custom",
+      "width": 200,
+      "height": 200,
+      "pixels": [
+        [
+          100,
+          100,
+          0,
+          0,
+          0,
+          255,
+          3
+        ]
+      ]
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#late-custom",
+      "width": 200,
+      "height": 200,
+      "region": [
+        90,
+        90,
+        20,
+        20
+      ],
+      "rgba": [
+        [
+          80,
+          255
+        ],
+        [
+          0,
+          10
+        ],
+        [
+          0,
+          10
+        ]
+      ],
+      "count": {
+        "min": 100
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#linear-built",
+      "width": 200,
+      "height": 200,
+      "pixels": [
+        [
+          100,
+          100,
+          0,
+          0,
+          0,
+          255,
+          3
+        ]
+      ]
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#late-built",
+      "width": 200,
+      "height": 200,
+      "region": [
+        90,
+        90,
+        20,
+        20
+      ],
+      "rgba": [
+        [
+          80,
+          255
+        ],
+        [
+          0,
+          10
+        ],
+        [
+          0,
+          10
+        ]
+      ],
+      "count": {
+        "min": 100
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.querySelector('#linear-custom').setAttribute('linear-transparency','false')"
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#linear-custom",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#linear-custom",
+      "width": 200,
+      "height": 200,
+      "region": [
+        90,
+        90,
+        20,
+        20
+      ],
+      "rgba": [
+        [
+          80,
+          255
+        ],
+        [
+          0,
+          10
+        ],
+        [
+          0,
+          10
+        ]
+      ],
+      "count": {
+        "min": 100
+      }
+    }
+  ]
+}

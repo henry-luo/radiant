@@ -1,0 +1,47 @@
+{
+  "name": "Distant shader caster is culled without hiding its mesh",
+  "viewport": {
+    "width": 600,
+    "height": 400
+  },
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "pixels": [
+        [
+          205,
+          200,
+          255,
+          255,
+          255
+        ],
+        [
+          250,
+          200,
+          255,
+          255,
+          255
+        ],
+        [
+          300,
+          180,
+          160,
+          48,
+          32
+        ]
+      ]
+    }
+  ]
+}

@@ -33,6 +33,7 @@ bool scene3d_animation_refresh(Scene3dAnimationState* state, DomElement* root, c
 // capture is native-only and can be installed solely on a quiet reconstruction owner.
 bool scene3d_animation_collect(Scene3dAnimationState* state, Scene3dAnimationEvents* events);
 uint64_t scene3d_animation_generation(Scene3dAnimationState* state);
+double scene3d_animation_time(Scene3dAnimationState* state);
 // a template re-render rebuilt the scene's DOM: retarget playback to the corresponding nodes
 void scene3d_animation_follow_rebuild(Scene3dAnimationState* state, struct DomNode* old_root, struct DomNode* new_root);
 // feature presence is stable even before a declared track starts playing.

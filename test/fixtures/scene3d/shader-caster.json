@@ -1,0 +1,151 @@
+{
+  "name": "Shader vertex deformation, shadow input and camera updates",
+  "viewport": {
+    "width": 600,
+    "height": 400
+  },
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "name": "start"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "pixels": [
+        [
+          205,
+          200,
+          0,
+          0,
+          0
+        ],
+        [
+          250,
+          200,
+          255,
+          255,
+          255
+        ],
+        [
+          300,
+          180,
+          160,
+          48,
+          32
+        ]
+      ]
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 1
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "pixels": [
+        [
+          205,
+          200,
+          255,
+          255,
+          255
+        ],
+        [
+          250,
+          200,
+          0,
+          0,
+          0
+        ]
+      ]
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "name": "before-camera"
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 1.5
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "fields": {
+        "shadow_passes": {
+          "baseline": "before-camera",
+          "min": 1
+        }
+      }
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "reference": "start",
+      "count": {
+        "eq": 0
+      }
+    },
+    {
+      "type": "scene",
+      "target": "#shadow-input-stage",
+      "op": "lose_context"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "reference": "start",
+      "count": {
+        "eq": 0
+      }
+    },
+    {
+      "type": "release_surface",
+      "name": "start"
+    }
+  ]
+}

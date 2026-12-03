@@ -1,0 +1,184 @@
+{
+  "name": "Built-in instance colors, winding, sorting and context recovery",
+  "viewport": {
+    "width": 600,
+    "height": 400
+  },
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#scene",
+      "seconds": 0
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#scene",
+      "width": 600,
+      "height": 400,
+      "name": "start"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#scene",
+      "width": 600,
+      "height": 400,
+      "pixels": [
+        [
+          100,
+          100,
+          255,
+          0,
+          0
+        ],
+        [
+          300,
+          100,
+          0,
+          255,
+          0
+        ],
+        [
+          500,
+          100,
+          0,
+          0,
+          255
+        ],
+        [
+          100,
+          300,
+          255,
+          255,
+          0
+        ],
+        [
+          300,
+          300,
+          255,
+          255,
+          255
+        ],
+        [
+          460,
+          300,
+          188,
+          0,
+          0
+        ],
+        [
+          540,
+          300,
+          0,
+          0,
+          188
+        ]
+      ]
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#scene",
+      "seconds": 1
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#scene",
+      "width": 600,
+      "height": 400,
+      "reference": "start",
+      "count": {
+        "min": 100
+      }
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#scene",
+      "seconds": 0
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#scene",
+      "width": 600,
+      "height": 400,
+      "reference": "start",
+      "count": {
+        "eq": 0
+      }
+    },
+    {
+      "type": "scene",
+      "op": "lose_context",
+      "target": "#scene"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#scene",
+      "width": 600,
+      "height": 400,
+      "pixels": [
+        [
+          100,
+          100,
+          255,
+          0,
+          0
+        ],
+        [
+          300,
+          100,
+          0,
+          255,
+          0
+        ],
+        [
+          500,
+          100,
+          0,
+          0,
+          255
+        ],
+        [
+          100,
+          300,
+          255,
+          255,
+          0
+        ],
+        [
+          300,
+          300,
+          255,
+          255,
+          255
+        ],
+        [
+          460,
+          300,
+          188,
+          0,
+          0
+        ],
+        [
+          540,
+          300,
+          0,
+          0,
+          188
+        ]
+      ]
+    },
+    {
+      "type": "release_surface",
+      "name": "start"
+    }
+  ]
+}

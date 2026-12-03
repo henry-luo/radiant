@@ -1,0 +1,27 @@
+{
+  "name": "Invalid physical Fresnel rims",
+  "viewport": {
+    "width": 320,
+    "height": 120
+  },
+  "events": [
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#negative",
+      "width": 160,
+      "height": 120,
+      "success": false,
+      "diagnostic": "invalid physical fresnel rim"
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#wrong-model",
+      "width": 160,
+      "height": 120,
+      "success": false,
+      "diagnostic": "fresnel rim requires a physical material"
+    }
+  ]
+}

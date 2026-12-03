@@ -1,6 +1,35 @@
 #pragma once
 #include "lib/scene3d_math.hpp"
 
+// Invert projection and viewbox matrices with partial pivoting in double precision.
+inline bool scene3d_inverse(const Scene3dMatrix& matrix, Scene3dMatrix* inverse) {
+    double rows[4][8] = {};
+    for (unsigned r = 0; r < 4; r++) {
+        for (unsigned c = 0; c < 4; c++) rows[r][c] = matrix.v[c * 4 + r];
+        rows[r][4 + r] = 1;
+    }
+    for (unsigned c = 0; c < 4; c++) {
+        unsigned pivot = c;
+        for (unsigned r = c + 1; r < 4; r++)
+            if (fabs(rows[r][c]) > fabs(rows[pivot][c])) pivot = r;
+        if (!isfinite(rows[pivot][c]) || fabs(rows[pivot][c]) < 1e-15) return false;
+        if (pivot != c) for (unsigned i = 0; i < 8; i++) {
+            double tmp = rows[c][i]; rows[c][i] = rows[pivot][i]; rows[pivot][i] = tmp;
+        }
+        double divisor = rows[c][c];
+        for (unsigned i = 0; i < 8; i++) rows[c][i] /= divisor;
+        for (unsigned r = 0; r < 4; r++) if (r != c) {
+            double factor = rows[r][c];
+            for (unsigned i = 0; i < 8; i++) rows[r][i] -= factor * rows[c][i];
+        }
+    }
+    for (unsigned r = 0; r < 4; r++) for (unsigned c = 0; c < 4; c++) {
+        inverse->v[c * 4 + r] = (float)rows[r][4 + c];
+        if (!isfinite(inverse->v[c * 4 + r])) return false;
+    }
+    return true;
+}
+
 inline float scene3d_point_component(const float* row, Scene3dVec p, float w) {
     return row[0] * p.x + row[4] * p.y + row[8] * p.z + row[12] * w;
 }

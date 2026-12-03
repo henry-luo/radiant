@@ -1,0 +1,100 @@
+{
+  "name": "Premultiplied additive shader blending and context recovery",
+  "viewport": {
+    "width": 600,
+    "height": 400
+  },
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#scene",
+      "width": 600,
+      "height": 400,
+      "pixels": [
+        [
+          100,
+          200,
+          32,
+          64,
+          96
+        ],
+        [
+          300,
+          200,
+          85,
+          70,
+          91
+        ],
+        [
+          450,
+          200,
+          87,
+          75,
+          100
+        ],
+        [
+          500,
+          200,
+          116,
+          85,
+          104
+        ]
+      ]
+    },
+    {
+      "type": "capture_surface",
+      "source": "scene",
+      "target": "#scene",
+      "width": 600,
+      "height": 400,
+      "file": "shader-additive.png",
+      "directory_env": "SCENE3D_TEST_CAPTURE",
+      "enabled_env": "SCENE3D_TEST_CAPTURE"
+    },
+    {
+      "type": "scene",
+      "target": "#scene",
+      "op": "lose_context"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#scene",
+      "width": 600,
+      "height": 400,
+      "pixels": [
+        [
+          100,
+          200,
+          32,
+          64,
+          96
+        ],
+        [
+          300,
+          200,
+          85,
+          70,
+          91
+        ],
+        [
+          450,
+          200,
+          87,
+          75,
+          100
+        ],
+        [
+          500,
+          200,
+          116,
+          85,
+          104
+        ]
+      ]
+    }
+  ]
+}

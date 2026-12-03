@@ -1,0 +1,27 @@
+{
+  "name": "Invalid opaque depth-write flags",
+  "viewport": {
+    "width": 320,
+    "height": 120
+  },
+  "events": [
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#custom",
+      "width": 160,
+      "height": 120,
+      "success": false,
+      "diagnostic": "invalid opaque or transparent depth-write flag"
+    },
+    {
+      "type": "scene",
+      "op": "snapshot",
+      "target": "#built",
+      "width": 160,
+      "height": 120,
+      "success": false,
+      "diagnostic": "invalid opaque or transparent depth-write flag"
+    }
+  ]
+}

@@ -190,6 +190,10 @@ test-navigation-cli: $(LAYOUT_EXE_DEP)
 test-scene3d-index-sharing:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 "$(LAMBDA_HOST)" view test/fixtures/scene3d/index-sharing.html --headless --event-file test/fixtures/scene3d/index-sharing.json
 
+.PHONY: test-scene3d-shader-cache
+test-scene3d-shader-cache:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-cache.ls --headless --event-file test/fixtures/scene3d/shader-cache.json
+
 .PHONY: test-scene3d-physics-audio
 test-scene3d-physics-audio:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/physics-audio-invalidation.html --headless --event-file test/fixtures/scene3d/physics-audio-invalidation.json
@@ -269,3 +273,83 @@ clean:
 	rm -rf build radiant.exe radiant.exe.dSYM
 
 -include $(addsuffix .d,$(NATIVE_OBJECTS))
+
+.PHONY: test-scene3d-animation-bindings
+test-scene3d-animation-bindings:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/animation-bindings-growth.ls --headless --event-file test/fixtures/scene3d/animation-bindings-growth.json
+
+.PHONY: test-scene3d-shader-skin
+test-scene3d-shader-skin:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-skin.ls --headless --event-file test/fixtures/scene3d/shader-skin.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-skin-shadow.ls --headless --event-file test/fixtures/scene3d/shader-skin-shadow.json
+	@for scenario in missing data collision invalid morph; do \
+	  LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_SKIN_TEST="$$scenario" "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-skin-invalid.ls --headless --event-file "test/fixtures/scene3d/shader-skin-$$scenario.json" || exit 1; \
+	done
+
+.PHONY: test-scene3d-shader-shadow
+test-scene3d-shader-shadow:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-shadow.ls --headless --event-file test/fixtures/scene3d/shader-shadow.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_SHADER_SHADOW_CONTROL=1 "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-shadow.ls --headless --event-file test/fixtures/scene3d/shader-shadow-inactive.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_SHADER_SHADOW_CONTROL=disabled "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-shadow.ls --headless --event-file test/fixtures/scene3d/shader-shadow-inactive.json
+	@mkdir -p temp
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_SHADER_SHADOW_CONTROL=invalid "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-shadow.ls --headless --event-file test/fixtures/scene3d/shader-shadow-inactive.json > temp/shader-shadow-invalid.log 2>&1; then cat temp/shader-shadow-invalid.log; exit 1; fi
+	@grep -F "shader shadow input scene_shadow_matrix has an invalid type" temp/shader-shadow-invalid.log > /dev/null
+
+.PHONY: test-scene3d-shader-additive
+test-scene3d-shader-additive:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-additive.ls --headless --event-file test/fixtures/scene3d/shader-additive.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_BLEND=opaque "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-additive.ls --headless --event-file test/fixtures/scene3d/shader-additive-opaque.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_BLEND=invalid "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-additive.ls --headless --event-file test/fixtures/scene3d/shader-additive-invalid.json
+
+.PHONY: test-scene3d-instance-colors
+test-scene3d-instance-colors:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/instance-colors.ls --headless --event-file test/fixtures/scene3d/instance-colors.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/instance-color-shadows.ls --headless --event-file test/fixtures/scene3d/instance-color-shadows.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_INSTANCE_COLORS=negative "$(LAMBDA_HOST)" view test/fixtures/scene3d/instance-colors.ls --headless --event-file test/fixtures/scene3d/instance-colors-negative.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_INSTANCE_COLORS=length "$(LAMBDA_HOST)" view test/fixtures/scene3d/instance-colors.ls --headless --event-file test/fixtures/scene3d/instance-colors-length.json
+
+.PHONY: test-scene3d-gust-wind
+test-scene3d-gust-wind:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/gust-wind.ls --headless --event-file test/fixtures/scene3d/gust-wind.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_GUST=invalid "$(LAMBDA_HOST)" view test/fixtures/scene3d/gust-wind.ls --headless --event-file test/fixtures/scene3d/gust-wind-invalid.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_GUST=negative "$(LAMBDA_HOST)" view test/fixtures/scene3d/gust-wind.ls --headless --event-file test/fixtures/scene3d/gust-wind-negative.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/gust-wind-shadow.ls --headless --event-file test/fixtures/scene3d/gust-wind-shadow.json
+
+.PHONY: test-scene3d-shader-caster
+test-scene3d-shader-caster:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=no-input "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=type "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster-type.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=transparent "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=additive "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster-additive.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=collision "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster-collision.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=cull "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster-cull.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=negative "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster-negative.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=cadence "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster-cadence.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=bad-interval "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster-bad-interval.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_TEST_CASTER=frame "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-caster.ls --headless --event-file test/fixtures/scene3d/shader-caster-frame.json
+
+.PHONY: test-scene3d-post-depth
+test-scene3d-post-depth:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-depth.ls --headless --event-file test/fixtures/scene3d/post-depth.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=perspective "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-depth.ls --headless --event-file test/fixtures/scene3d/post-depth.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=no-light "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-depth.ls --headless --event-file test/fixtures/scene3d/post-depth.json
+	@mkdir -p temp
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=invalid "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-depth.ls --headless --event-file test/fixtures/scene3d/post-depth.json > temp/post-depth-invalid.log 2>&1; then cat temp/post-depth-invalid.log; exit 1; fi
+	@grep -F "postprocessing input scene_depth has an invalid type" temp/post-depth-invalid.log > /dev/null
+
+.PHONY: test-scene3d-linear-transparency
+test-scene3d-linear-transparency:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/linear-transparency.ls --headless --event-file test/fixtures/scene3d/linear-transparency.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/transparent-depth-write.ls --headless --event-file test/fixtures/scene3d/transparent-depth-write.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/opaque-depth-write.ls --headless --event-file test/fixtures/scene3d/opaque-depth-write.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/opaque-depth-invalid.ls --headless --event-file test/fixtures/scene3d/opaque-depth-invalid.json
+
+.PHONY: test-scene3d-physical-fresnel
+test-scene3d-physical-fresnel:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/physical-fresnel.ls --headless --event-file test/fixtures/scene3d/physical-fresnel.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/physical-fresnel-invalid.ls --headless --event-file test/fixtures/scene3d/physical-fresnel-invalid.json
+
+.PHONY: test-scene3d-fog-distance
+test-scene3d-fog-distance:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/fog-distance-mode.ls --headless --event-file test/fixtures/scene3d/fog-distance-mode.json

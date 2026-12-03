@@ -26,7 +26,7 @@ struct NativeGlAttribute {
 // color cube of a cube target, the depth of a depth target read through a
 // comparison sampler (sampler2DShadow / samplerCubeShadow), or the color of a float target.
 enum NativeGlBindingKind { NATIVE_GL_BIND_TEXTURE, NATIVE_GL_BIND_CUBE, NATIVE_GL_BIND_SHADOW, NATIVE_GL_BIND_FLOAT,
-    NATIVE_GL_BIND_TARGET, NATIVE_GL_BIND_MULTISAMPLE }; // resolved or per-sample drawing-buffer color
+    NATIVE_GL_BIND_TARGET, NATIVE_GL_BIND_MULTISAMPLE, NATIVE_GL_BIND_DEPTH_MULTISAMPLE };
 struct NativeGlBinding {
     const char* sampler; // the shader's sampler uniform; a static string
     NativeGlResource resource;
@@ -50,7 +50,9 @@ struct NativeGlDraw {
     bool depth_test = true;
     bool display_blend = false; // blend encoded sRGB output against the encoded color target
     NativeGlDrawMode mode = NATIVE_GL_DRAW_FILL;
-    bool transparent_depth_write = false; // MToon may write depth while blending
+    bool additive = false; // premultiplied color adds to the existing scene
+    bool transparent_depth_write = false; // retain fragment depth during alpha blending
+    bool opaque_no_depth_write = false; // suppress depth writes for an opaque color draw
 };
 struct NativeGlUniform { NativeGlResource program; int location; uint64_t generation; };
 // Holds the context current across a run of calls (one scene frame): each call then skips
@@ -165,7 +167,7 @@ NativeGlUniform native_gl_uniform(NativeGlContext* context, NativeGlResource pro
 bool native_gl_uniform_set(NativeGlContext* context, NativeGlUniform uniform,
     const float* values, unsigned components, unsigned count = 1);
 NativeGlResource native_gl_target(NativeGlContext* context, unsigned width, unsigned height,
-    unsigned samples = 4, bool hdr = false);
+                                  unsigned samples = 4, bool hdr = false, bool sampled_depth = false);
 // draw display-encoded color directly into the sRGB texture that consumers sample.
 NativeGlResource native_gl_color_target(NativeGlContext* context, unsigned width, unsigned height);
 unsigned native_gl_target_samples(NativeGlContext* context, NativeGlResource target);

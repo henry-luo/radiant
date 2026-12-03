@@ -1,0 +1,115 @@
+{
+  "name": "Shader material directional shadow, movement and context recovery",
+  "viewport": {
+    "width": 600,
+    "height": 400
+  },
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "name": "start"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "pixels": [
+        [
+          140,
+          120,
+          255,
+          255,
+          255
+        ],
+        [
+          250,
+          200,
+          0,
+          0,
+          0
+        ],
+        [
+          300,
+          180,
+          160,
+          48,
+          32
+        ]
+      ]
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 1
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "reference": "start",
+      "region": [
+        200,
+        170,
+        65,
+        70
+      ],
+      "count": {
+        "min": 100
+      }
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#shadow-input-stage",
+      "seconds": 0
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "reference": "start",
+      "count": {
+        "eq": 0
+      }
+    },
+    {
+      "type": "scene",
+      "target": "#shadow-input-stage",
+      "op": "lose_context"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#shadow-input-stage",
+      "width": 600,
+      "height": 400,
+      "reference": "start",
+      "count": {
+        "eq": 0
+      }
+    },
+    {
+      "type": "release_surface",
+      "name": "start"
+    }
+  ]
+}

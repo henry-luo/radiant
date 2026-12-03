@@ -1,0 +1,123 @@
+{
+  "name": "Physical Fresnel rim follows animation without rebuilding",
+  "viewport": {
+    "width": 640,
+    "height": 240
+  },
+  "events": [
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#stage",
+      "seconds": 0
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 320,
+      "height": 240,
+      "name": "bright"
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#stage",
+      "name": "start"
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#stage",
+      "seconds": 1
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 320,
+      "height": 240,
+      "reference": "bright",
+      "count": {
+        "min": 500
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 320,
+      "height": 240,
+      "pixels": [
+        [
+          128,
+          48,
+          0,
+          0,
+          0,
+          255,
+          2
+        ]
+      ]
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#stage",
+      "fields": {
+        "projection_generation": {
+          "baseline": "start",
+          "eq": 0
+        }
+      }
+    },
+    {
+      "type": "scene",
+      "op": "seek",
+      "target": "#stage",
+      "seconds": 0
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 320,
+      "height": 240,
+      "reference": "bright",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "release_surface",
+      "name": "bright"
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#editable-stage",
+      "width": 320,
+      "height": 240,
+      "name": "unlit"
+    },
+    {
+      "type": "script",
+      "js": "document.querySelector('#editable-glass').setAttribute('fresnel-rim',JSON.stringify([0.63,0.54,0.36]))"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#editable-stage",
+      "width": 320,
+      "height": 240,
+      "reference": "unlit",
+      "count": {
+        "min": 500
+      }
+    },
+    {
+      "type": "release_surface",
+      "name": "unlit"
+    }
+  ]
+}
