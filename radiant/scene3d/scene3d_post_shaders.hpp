@@ -33,6 +33,32 @@ void main() {
     fragment_color=vec4(color.rgb+texture(glow_input,uv).rgb*strength,color.a);
 }
 )GLSL";
+// five-scale HDR bloom: soft high-pass, separable gaussian, and weighted composite.
+static const char* scene3d_unreal_threshold = R"GLSL(
+uniform float threshold;
+void main(){vec4 c=texture(color_input,gl_FragCoord.xy/resolution);
+ float l=dot(c.rgb,vec3(0.2126,0.7152,0.0722));
+ fragment_color=c*smoothstep(threshold,threshold+0.01,l);}
+)GLSL";
+static const char* scene3d_unreal_blur = R"GLSL(
+uniform vec2 direction;uniform float kernel_size;
+float weight(float x,float sigma){return 0.39894*exp(-0.5*x*x/(sigma*sigma))/sigma;}
+void main(){vec2 uv=gl_FragCoord.xy/resolution,step=direction/resolution;
+ float sigma=kernel_size/3.0;vec3 color=texture(color_input,uv).rgb*weight(0.0,sigma);
+ for(int i=1;i<22;i+=2){if(float(i)>=kernel_size)break;
+  float a=weight(float(i),sigma),b=float(i+1)<kernel_size?weight(float(i+1),sigma):0.0,w=a+b;
+  float offset=(float(i)*a+float(i+1)*b)/w;
+  color+=(texture(color_input,uv+step*offset).rgb+texture(color_input,uv-step*offset).rgb)*w;}
+ fragment_color=vec4(color,1.0);}
+)GLSL";
+static const char* scene3d_unreal_composite = R"GLSL(
+uniform sampler2D bloom1,bloom2,bloom3,bloom4;uniform float strength,radius;
+float factor(float x){return mix(x,1.2-x,radius);}
+void main(){vec2 uv=gl_FragCoord.xy/resolution;
+ vec3 c=texture(color_input,uv).rgb*factor(1.0)+texture(bloom1,uv).rgb*factor(0.8)+
+  texture(bloom2,uv).rgb*factor(0.6)+texture(bloom3,uv).rgb*factor(0.4)+texture(bloom4,uv).rgb*factor(0.2);
+ fragment_color=vec4(c*3.0*strength,1.0);}
+)GLSL";
 // directional FXAA: search the luminance edge and reject a sample that creates a new extremum.
 static const char* scene3d_post_fxaa = R"GLSL(
 float luminance(vec3 color) { return dot(color,vec3(0.299,0.587,0.114)); }

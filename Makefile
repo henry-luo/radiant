@@ -353,3 +353,8 @@ test-scene3d-physical-fresnel:
 .PHONY: test-scene3d-fog-distance
 test-scene3d-fog-distance:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/fog-distance-mode.ls --headless --event-file test/fixtures/scene3d/fog-distance-mode.json
+
+.PHONY: test-scene3d-unreal-bloom
+test-scene3d-unreal-bloom:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/unreal-bloom.ls --headless --event-file test/fixtures/scene3d/unreal-bloom.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/unreal-bloom-animation.ls --headless --event-file test/fixtures/scene3d/unreal-bloom-animation.json

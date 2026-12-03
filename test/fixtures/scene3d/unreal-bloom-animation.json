@@ -1,0 +1,105 @@
+{
+  "name": "Five-level bloom radius animation",
+  "viewport": {
+    "width": 512,
+    "height": 192
+  },
+  "events": [
+    {
+      "type": "scene",
+      "target": "#animated",
+      "op": "seek",
+      "seconds": 0
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#animated",
+      "width": 256,
+      "height": 192,
+      "name": "tight"
+    },
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#wide",
+      "width": 256,
+      "height": 192,
+      "name": "wide"
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#animated",
+      "name": "start"
+    },
+    {
+      "type": "scene",
+      "target": "#animated",
+      "op": "seek",
+      "seconds": 1
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#animated",
+      "width": 256,
+      "height": 192,
+      "reference": "wide",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#animated",
+      "width": 256,
+      "height": 192,
+      "reference": "tight",
+      "count": {
+        "min": 100
+      }
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#animated",
+      "fields": {
+        "projection_generation": {
+          "baseline": "start",
+          "eq": 0
+        },
+        "graphics.resources": {
+          "baseline": "start",
+          "eq": 0
+        }
+      }
+    },
+    {
+      "type": "scene",
+      "target": "#animated",
+      "op": "seek",
+      "seconds": 0
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#animated",
+      "width": 256,
+      "height": 192,
+      "reference": "tight",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "release_surface",
+      "name": "tight"
+    },
+    {
+      "type": "release_surface",
+      "name": "wide"
+    }
+  ]
+}

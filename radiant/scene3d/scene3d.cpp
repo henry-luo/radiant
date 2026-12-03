@@ -234,7 +234,7 @@ enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHA
 struct Scene3dEffect {
     DomNodeRef source;
     Scene3dEffectKind kind;
-    bool display;
+    bool display, unreal_bloom;
     bool depth_input, shadow_input, half_input[2];
     int half_target; // -1 is the main chain; 0/1 are independent half-size outputs
     NativeGlResource program;
@@ -566,6 +566,7 @@ struct Scene3dEntry {
     Scene3dMappedProgram* mapped_programs;
     size_t mapped_count, mapped_capacity;
     NativeGlResource post_linear[2], post_blur[2], post_display[2], post_aux[2], post_programs[4];
+    NativeGlResource post_bloom_mips[5][2], post_bloom_programs[3];
     bool hdr_sampled_depth;
     unsigned post_width, post_height, post_needs;
     bool direct_color_target;
@@ -3339,11 +3340,12 @@ static bool scene3d_bind_uniforms(Scene3dEntry* entry, NativeGlResource program,
     }
     return true;
 }
-static bool scene3d_effect_numbers(Scene3dEntry* entry, DomElement* node, float* strength, float* threshold,
-                                   float* radius) {
-    return (scene3d_animated_number(entry, node, "strength", 1, strength) && *strength >= 0 &&
-            scene3d_animated_number(entry, node, "threshold", 1, threshold) && *threshold >= 0 &&
-            scene3d_animated_number(entry, node, "radius", 2, radius) && *radius >= 0) ||
+static bool scene3d_effect_numbers(Scene3dEntry* entry, DomElement* node, bool unreal, float* strength,
+                                   float* threshold, float* radius) {
+    return (scene3d_animated_number(entry, node, "strength", unreal ? .32f : 1.f, strength) && *strength >= 0 &&
+            scene3d_animated_number(entry, node, "threshold", unreal ? .82f : 1.f, threshold) && *threshold >= 0 &&
+            scene3d_animated_number(entry, node, "radius", unreal ? .55f : 2.f, radius) && *radius >= 0 &&
+            (!unreal || *radius <= 1)) ||
            scene3d_fail(entry, "bloom strength, threshold and radius must be finite nonnegative numbers");
 }
 static bool scene3d_build_effects(Scene3dBuild* build) {
@@ -3375,6 +3377,11 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 effect->kind = SCENE_EFFECT_SHADER;
             else
                 return scene3d_fail(entry, "unknown postprocessing effect");
+            const char* profile = scene3d_text(node, "profile");
+            if (scene3d_present(node, "profile") && (effect->kind != SCENE_EFFECT_BLOOM || !profile ||
+                (strcmp(profile, "simple") && strcmp(profile, "unreal"))))
+                return scene3d_fail(entry, "invalid unreal bloom profile");
+            effect->unreal_bloom = profile && !strcmp(profile, "unreal");
             effect->display = domain ? !strcmp(domain, "display") : effect->kind == SCENE_EFFECT_FXAA;
             if ((domain && strcmp(domain, "linear") && strcmp(domain, "display")) ||
                 (effect->kind == SCENE_EFFECT_BLOOM && effect->display) ||
@@ -3407,7 +3414,7 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 float strength, threshold, radius;
                 if (p->background[3] != 1)
                     return scene3d_fail(entry, "bloom currently requires an opaque viewport background");
-                if (!scene3d_effect_numbers(entry, node, &strength, &threshold, &radius))
+                if (!scene3d_effect_numbers(entry, node, effect->unreal_bloom, &strength, &threshold, &radius))
                     return false;
             }
             if (effect->kind != SCENE_EFFECT_SHADER) {
@@ -5949,6 +5956,8 @@ void scene3d_context_lost(DomElement* root) {
     for (auto* group : {e->post_linear, e->post_blur, e->post_display, e->post_aux, e->post_programs})
         for (unsigned i = 0; i < (group == e->post_programs ? 4u : 2u); i++)
             group[i] = {};
+    for (auto& level : e->post_bloom_mips) for (auto& resource : level) resource = {};
+    for (auto& resource : e->post_bloom_programs) resource = {};
     e->post_width = e->post_height = e->post_needs = 0;
     e->hdr_sampled_depth = false;
     e->transmission_target = {};
@@ -10934,22 +10943,29 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
     unsigned needs = (p->linear_effects ? 1u : 0u) | (p->display_effects ? 4u : 0u);
     for (unsigned i = 0; i < p->effect_count; i++)
         if (p->effects[i].kind == SCENE_EFFECT_BLOOM)
-            needs |= 2;
+            needs |= p->effects[i].unreal_bloom ? 34u : 2u;
         else if (p->effects[i].half_target >= 0)
             needs |= 8u << p->effects[i].half_target;
-    unsigned programs = needs & 2 ? 7u : 0u;
-    for (unsigned i = 0; i < p->effect_count; i++)
-        if (p->effects[i].kind == SCENE_EFFECT_FXAA)
-            programs |= 8;
+    unsigned programs = 0;
+    for (unsigned i = 0; i < p->effect_count; i++) {
+        if (p->effects[i].kind == SCENE_EFFECT_BLOOM)
+            programs |= p->effects[i].unreal_bloom ? 4u : 7u;
+        else if (p->effects[i].kind == SCENE_EFFECT_FXAA)
+            programs |= 8u;
+    }
     for (unsigned i = 0; i < 4; i++)
         if (!(programs & (1u << i)) && entry->post_programs[i].id) {
             native_gl_release(entry->graphics, entry->post_programs[i]);
             entry->post_programs[i] = {};
         }
+    if (!(needs & 32u)) for (auto& program : entry->post_bloom_programs) {
+        native_gl_release(entry->graphics, program);
+        program = {};
+    }
     if (entry->post_width == width && entry->post_height == height && entry->post_needs == needs)
         return true;
     NativeGlResource staged[3][2] = {};
-    NativeGlResource aux[2] = {};
+    NativeGlResource aux[2] = {}, bloom[5][2] = {};
     bool valid = true;
     for (unsigned group = 0; group < 3 && valid; group++)
         if (needs & (1u << group))
@@ -10964,11 +10980,22 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
         aux[i] = native_gl_float_target(entry->graphics, (width + 1) / 2, (height + 1) / 2, false);
         valid = aux[i].id != 0;
     }
+    if (needs & 32u) {
+        unsigned w = (width + 1) / 2, h = (height + 1) / 2;
+        for (unsigned level = 0; level < 5 && valid; level++) {
+            for (unsigned i = 0; i < 2 && valid; i++) {
+                bloom[level][i] = native_gl_float_target(entry->graphics, w, h, false);
+                valid = bloom[level][i].id != 0;
+            }
+            w = (w + 1) / 2; h = (h + 1) / 2;
+        }
+    }
     if (!valid) {
         for (auto& group : staged)
             for (auto resource : group)
                 native_gl_release(entry->graphics, resource);
         for (auto resource : aux) native_gl_release(entry->graphics, resource);
+        for (auto& level : bloom) for (auto resource : level) native_gl_release(entry->graphics, resource);
         return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
     }
     NativeGlResource* groups[] = {entry->post_linear, entry->post_blur, entry->post_display};
@@ -10980,6 +11007,10 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
     for (unsigned i = 0; i < 2; i++) {
         native_gl_release(entry->graphics, entry->post_aux[i]);
         entry->post_aux[i] = aux[i];
+    }
+    for (unsigned level = 0; level < 5; level++) for (unsigned i = 0; i < 2; i++) {
+        native_gl_release(entry->graphics, entry->post_bloom_mips[level][i]);
+        entry->post_bloom_mips[level][i] = bloom[level][i];
     }
     entry->post_width = width;
     entry->post_height = height;
@@ -10999,10 +11030,22 @@ static NativeGlResource scene3d_post_program(Scene3dEntry* entry, unsigned kind)
         scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
     return *program;
 }
+static NativeGlResource scene3d_bloom_program(Scene3dEntry* entry, unsigned kind) {
+    auto* program = &entry->post_bloom_programs[kind];
+    if (program->id) return *program;
+    const char* bodies[] = {scene3d_unreal_threshold, scene3d_unreal_blur, scene3d_unreal_composite};
+    StrBuf* source = strbuf_create(scene3d_post_header);
+    strbuf_append_str(source, bodies[kind]);
+    *program = scene3d_fullscreen_program(entry, source->str, "#version 330 core\n");
+    strbuf_free(source);
+    if (!program->id) scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+    return *program;
+}
 static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, NativeGlResource input,
                               NativeGlBindingKind input_kind, NativeGlResource output, unsigned width, unsigned height,
                               bool display, Scene3dEffect* effect = nullptr, NativeGlResource glow = {},
-                              bool counted = true, const Scene3dPass* pass = nullptr) {
+                              bool counted = true, const Scene3dPass* pass = nullptr,
+                              const NativeGlResource (*bloom)[2] = nullptr) {
     const float clear[4] = {0, 0, 0, 0};
     float resolution[2] = {(float)width, (float)height};
     if (!program.id || !scene3d_fullscreen(entry) ||
@@ -11015,6 +11058,11 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
     draw.bindings[draw.binding_count++] = {"color_input", input, input_kind};
     if (glow.id)
         draw.bindings[draw.binding_count++] = {"glow_input", glow, NATIVE_GL_BIND_FLOAT};
+    if (bloom) {
+        static const char* names[] = {"bloom1", "bloom2", "bloom3", "bloom4"};
+        for (unsigned i = 1; i < 5; i++)
+            draw.bindings[draw.binding_count++] = {names[i - 1], bloom[i][1], NATIVE_GL_BIND_FLOAT};
+    }
     if (effect && !scene3d_bind_uniforms(entry, program, effect->uniforms, effect->uniform_count, &draw))
         return false;
     if (effect && effect->depth_input) {
@@ -11056,6 +11104,38 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
     if (counted)
         entry->stats.postprocess_passes++;
     return true;
+}
+static bool scene3d_unreal_bloom(Scene3dEntry* entry, NativeGlResource input, NativeGlBindingKind kind,
+                                 NativeGlResource output, float strength, float threshold, float radius) {
+    NativeGlResource extract = scene3d_bloom_program(entry, 0), blur = scene3d_bloom_program(entry, 1),
+                     composite = scene3d_bloom_program(entry, 2), merge = scene3d_post_program(entry, 2);
+    unsigned width = entry->post_width, height = entry->post_height;
+    unsigned w = (width + 1) / 2, h = (height + 1) / 2;
+    if (!scene3d_uniform(entry, extract, "threshold", &threshold, 1) ||
+        !scene3d_post_pass(entry, extract, input, kind, entry->post_blur[0], w, h, false)) return false;
+    NativeGlResource source = entry->post_blur[0];
+    static const float kernels[] = {6, 10, 14, 18, 22};
+    for (unsigned level = 0; level < 5; level++) {
+        float direction[] = {1, 0};
+        if (!scene3d_uniform(entry, blur, "kernel_size", &kernels[level], 1) ||
+            !scene3d_uniform(entry, blur, "direction", direction, 2) ||
+            !scene3d_post_pass(entry, blur, source, NATIVE_GL_BIND_FLOAT, entry->post_bloom_mips[level][0], w, h, false))
+            return false;
+        direction[0] = 0; direction[1] = 1;
+        if (!scene3d_uniform(entry, blur, "direction", direction, 2) ||
+            !scene3d_post_pass(entry, blur, entry->post_bloom_mips[level][0], NATIVE_GL_BIND_FLOAT,
+                               entry->post_bloom_mips[level][1], w, h, false)) return false;
+        source = entry->post_bloom_mips[level][1];
+        w = (w + 1) / 2; h = (h + 1) / 2;
+    }
+    w = (width + 1) / 2; h = (height + 1) / 2;
+    float one = 1;
+    return scene3d_uniform(entry, composite, "strength", &strength, 1) &&
+           scene3d_uniform(entry, composite, "radius", &radius, 1) &&
+           scene3d_post_pass(entry, composite, entry->post_bloom_mips[0][1], NATIVE_GL_BIND_FLOAT,
+                             entry->post_blur[1], w, h, false, nullptr, {}, true, nullptr, entry->post_bloom_mips) &&
+           scene3d_uniform(entry, merge, "strength", &one, 1) &&
+           scene3d_post_pass(entry, merge, input, kind, output, width, height, false, nullptr, entry->post_blur[1]);
 }
 // transmission and image effects share the checked full-screen color-copy path.
 static bool scene3d_transmission_prepare(Scene3dEntry* entry, unsigned width, unsigned height, bool needed) {
@@ -11108,10 +11188,18 @@ static bool scene3d_post_linear(Scene3dEntry* entry, DomElement* root, float sca
             DomNode* source = dom_node_ref_validate(root->doc, effect->source);
             float strength, threshold, radius;
             if (!source || !source->is_element() ||
-                !scene3d_effect_numbers(entry, source->as_element(), &strength, &threshold, &radius))
+                !scene3d_effect_numbers(entry, source->as_element(), effect->unreal_bloom, &strength, &threshold, &radius))
                 return false;
             if (strength == 0)
                 continue;
+            if (effect->unreal_bloom) {
+                if (!scene3d_unreal_bloom(entry, *result, kind, entry->post_linear[next], strength, threshold, radius))
+                    return false;
+                *result = entry->post_linear[next];
+                kind = NATIVE_GL_BIND_FLOAT;
+                next ^= 1;
+                continue;
+            }
             unsigned w = (width + 1) / 2, h = (height + 1) / 2;
             NativeGlResource extract = scene3d_post_program(entry, 0), blur = scene3d_post_program(entry, 1),
                              merge = scene3d_post_program(entry, 2);

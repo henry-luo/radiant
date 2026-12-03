@@ -1,0 +1,188 @@
+{
+  "name": "Five-level bloom lifecycle and validation",
+  "viewport": {
+    "width": 256,
+    "height": 192
+  },
+  "events": [
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "name": "original"
+    },
+    {
+      "type": "scene",
+      "target": "#stage",
+      "op": "lose_context"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "reference": "original",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "snapshot_render_stats",
+      "source": "scene",
+      "target": "#stage",
+      "name": "restored"
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById('glow').setAttribute('radius','0')"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "reference": "original",
+      "count": {
+        "min": 100
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById('glow').setAttribute('radius','0.55')"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "reference": "original",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById('glow').setAttribute('profile','simple')"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "reference": "original",
+      "count": {
+        "min": 100
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById('glow').setAttribute('profile','unreal')"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "reference": "original",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "scene",
+      "target": "#stage",
+      "op": "snapshot",
+      "width": 173,
+      "height": 131
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "reference": "original",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "assert_render_stats",
+      "source": "scene",
+      "target": "#stage",
+      "fields": {
+        "graphics.resources": {
+          "baseline": "restored",
+          "eq": 0
+        }
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById('glow').setAttribute('profile','bad')"
+    },
+    {
+      "type": "scene",
+      "target": "#stage",
+      "op": "snapshot",
+      "width": 256,
+      "height": 192,
+      "success": false,
+      "diagnostic": "invalid unreal bloom profile"
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById('glow').setAttribute('profile','unreal')"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "reference": "original",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById('glow').setAttribute('radius','1.1')"
+    },
+    {
+      "type": "scene",
+      "target": "#stage",
+      "op": "snapshot",
+      "width": 256,
+      "height": 192,
+      "success": false,
+      "diagnostic": "bloom strength, threshold and radius"
+    },
+    {
+      "type": "script",
+      "js": "document.getElementById('glow').setAttribute('radius','0.55')"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#stage",
+      "width": 256,
+      "height": 192,
+      "reference": "original",
+      "count": {
+        "max": 0
+      }
+    },
+    {
+      "type": "release_surface",
+      "name": "original"
+    }
+  ]
+}
