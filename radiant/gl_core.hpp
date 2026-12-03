@@ -68,7 +68,8 @@ struct NativeGlCurrent {
 
 // share_window (a GLFWwindow*) joins the context to that window presenter's share group, so the
 // presenter can sample its published targets (Radiant_Design_GPU_Compositor Q7/C3).
-NativeGlContext* native_gl_create(bool enabled, char* diagnostic, size_t capacity, void* share_window = nullptr);
+NativeGlContext* native_gl_create(bool enabled, char* diagnostic, size_t capacity, void* share_window = nullptr,
+                                  unsigned resource_slots = 0);
 // true while `context` exists; a presenter checks producers it was handed in an earlier frame
 bool native_gl_alive(NativeGlContext* context);
 // Window presentation (vibe/radiant/Radiant_Design_GPU_Compositor.md, C5). Windows request the core

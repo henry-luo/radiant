@@ -3423,10 +3423,12 @@ static NativeGlResource scene3d_fullscreen_program(Scene3dEntry* entry, const ch
 static bool scene3d_graphics_prepare(Scene3dEntry *entry, UiContext *ui, bool standalone = false) {
     if (entry->graphics)
         return true;
+    // a patch stages the incoming draws while the previous scene can still render.
+    constexpr unsigned scene_resource_slots = 8192;
     if (standalone && !ui->window) {
         // an offscreen model has no page compositor and needs only the scene's own context.
         if (!radiant_platform_init(true)) return scene3d_fail(entry, "native graphics host unavailable");
-        entry->graphics = native_gl_create(true, entry->diagnostic, sizeof(entry->diagnostic));
+        entry->graphics = native_gl_create(true, entry->diagnostic, sizeof(entry->diagnostic), nullptr, scene_resource_slots);
         return entry->graphics != nullptr;
     }
     if (ui && ui->export_native_graphics && !ui_context_enable_native_graphics(ui)) {
@@ -3435,7 +3437,7 @@ static bool scene3d_graphics_prepare(Scene3dEntry *entry, UiContext *ui, bool st
     }
     // the window presenter's share group lets it composite the scene's published target (Q7)
     entry->graphics = native_gl_create(ui && ui->window, entry->diagnostic, sizeof(entry->diagnostic),
-                                       ui ? ui->window : nullptr);
+                                       ui ? ui->window : nullptr, scene_resource_slots);
     return entry->graphics != nullptr;
 }
 // the particle owner can allocate/recover device state before the first scene projection.
@@ -4520,8 +4522,9 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
     if (material->shader)
         return scene3d_mesh_record(build, geometry, material, world, authored_matrices ? matrices : nullptr, instances,
                                    scene3d_determinant(world.v) < 0, scene3d_identity(), data, data_count);
-    // an animated material may sample a different alpha before this branch is drawn.
-    if (build->patching && count > 16 && scene3d_animation_targets(build->entry->animation, material->source))
+    // only opacity tracks can change how built-in instances must be sorted.
+    if (build->patching && count > 16 && md &&
+        scene3d_animation_bound(build->entry->animation, md->source, "opacity"))
         return false;
     // transparent instances need individual world bounds for global back-to-front ordering.
     // mirrored opaque instances share each winding batch so culling stays correct.
@@ -4933,6 +4936,9 @@ static bool scene3d_read_object_pose(Scene3dEntry* entry, DomElement* node, Scen
 }
 
 static bool scene3d_patchable_branch(DomElement* root) {
+    // scene animation validates and reconciles these before staging new draws.
+    if (scene3d_tag(root, "animation-clip"))
+        return true;
     return scene3d_visit(root, [](DomElement* node, void*) {
         auto* parent = dom_parent_element(node);
         switch (scene3d_asset_kind(node->local_name())) {
@@ -5054,8 +5060,9 @@ struct Scene3dBranchCapture {
 };
 
 static bool scene3d_project_node(Scene3dBuild* build, DomElement* node, Scene3dObjectPose* parent = nullptr) {
-    if (scene3d_navigation_tag(node) || scene3d_audio_tag(node))
-        return true; // asset placement/data were validated before projection
+    if (scene3d_navigation_tag(node) || scene3d_audio_tag(node) ||
+        (node->parent == build->root && scene3d_tag(node, "animation-clip")))
+        return true; // services validate these declarations before projection
     if (build->lod && !scene3d_lod_tag(node))
         return scene3d_fail(build->entry, "LOD levels accept geometric content only");
     if (scene3d_tag(node, "fog")) {
@@ -7428,7 +7435,9 @@ struct Scene3dSourceScan {
                 const auto* match = index.members.get({identity, 0});
                 previous = match ? &cached->resources[match->index] : nullptr;
             }
-            if (previous && child->is_element() && child->as_element()->layer_generation == previous->generation) {
+            // untracked edits require a full digest but can still reuse identity-matched assets.
+            if (trust_layers && previous && child->is_element() &&
+                child->as_element()->layer_generation == previous->generation) {
                 part = *previous;
             } else {
                 if (!scene3d_read_resource_fingerprint(child, &part, values))
@@ -7535,7 +7544,7 @@ struct Scene3dSourceScan {
                 child->as_element()->layer_generation == cached->generation) {
                 part.fingerprint = *cached;
             } else if (child->is_element() && scene3d_tag(child->as_element(), "resources")) {
-                const auto* previous = trust_layers && cached ? &projection.branches[part.previous] : nullptr;
+                const auto* previous = cached ? &projection.branches[part.previous] : nullptr;
                 if (!read_resources(entry, child, part, previous, values))
                     return false;
             } else {
@@ -8434,7 +8443,7 @@ struct Scene3dSharedAssetEdits {
 
     bool read(const Scene3dProjection& projection, DomElement* root, Scene3dSourceScan& scan,
               bool with_branches) {
-        if (!scan.trust_layers || scan.epoch != root->doc->mutation_epoch ||
+        if (scan.epoch != root->doc->mutation_epoch ||
             scan.root.key != projection.root_key || (!with_branches && scan.count != projection.branch_count) ||
             !scene3d_same_source_keys(scan.root.keys, projection.root_keys))
             return false;

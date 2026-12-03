@@ -257,12 +257,12 @@ struct NativeGlContext {
     pthread_t thread;
     NativeGlFunctions gl;
     unsigned texture_units;
-    NativeGlSlot slots[GL_RESOURCE_LIMIT];
-    unsigned next_free_slot;
+    NativeGlSlot* slots;
+    unsigned slot_count, next_free_slot;
     uint64_t active_program;
     // slot index by id modulo the table: a draw looks up a dozen resources, and ids never move or
     // repeat, so a verified hint replaces the table scan
-    uint16_t slot_hints[GL_RESOURCE_LIMIT];
+    uint16_t* slot_hints;
     // uniform locations by program, link and name: a scene sets about ten uniforms per mesh and pass
     struct { uint64_t name, program, link; GLint location; } uniform_hints[GL_UNIFORM_HINTS];
 #endif
@@ -290,10 +290,10 @@ struct NativeGlScope {
 
 static NativeGlSlot* native_gl_find_slot(NativeGlContext* context, NativeGlResource resource) {
     if (!context || context->lost || !resource.id) return nullptr;
-    uint16_t& hint = context->slot_hints[resource.id % GL_RESOURCE_LIMIT];
+    uint16_t& hint = context->slot_hints[resource.id % context->slot_count];
     // ids are unique, so a slot holding this id is the only candidate
     if (context->slots[hint].id == resource.id) return &context->slots[hint];
-    for (unsigned i = 0; i < GL_RESOURCE_LIMIT; i++) {
+    for (unsigned i = 0; i < context->slot_count; i++) {
         if (context->slots[i].id == resource.id) {
             hint = (uint16_t)i;
             return &context->slots[i];
@@ -323,13 +323,13 @@ static NativeGlSlot* native_gl_allocate(NativeGlContext* context, NativeGlKind k
         native_gl_error(context, "resource byte quota exceeded"); return nullptr;
     }
     // sequential scene uploads already fill the preceding slots; releases reopen the first gap.
-    while (context->next_free_slot < GL_RESOURCE_LIMIT && context->slots[context->next_free_slot].id)
+    while (context->next_free_slot < context->slot_count && context->slots[context->next_free_slot].id)
         context->next_free_slot++;
-    if (context->next_free_slot < GL_RESOURCE_LIMIT) {
+    if (context->next_free_slot < context->slot_count) {
         unsigned index = context->next_free_slot++;
         NativeGlSlot& slot = context->slots[index];
         slot = {}; slot.id = native_gl_id(); slot.kind = kind; slot.bytes = bytes;
-        context->slot_hints[slot.id % GL_RESOURCE_LIMIT] = (uint16_t)index;
+        context->slot_hints[slot.id % context->slot_count] = (uint16_t)index;
         context->stats.resources++; context->stats.allocated_bytes += bytes;
         return &slot;
     }
@@ -403,9 +403,24 @@ static void native_gl_track(NativeGlContext* context, bool live) {
     for (NativeGlContext*& slot : native_gl_live)
         if (slot == (live ? nullptr : context)) { slot = live ? context : nullptr; return; }
 }
-static NativeGlContext* native_gl_context_alloc() {
-    NativeGlContext* context = (NativeGlContext*)mem_calloc(1, sizeof(NativeGlContext), MEM_CAT_RENDER);
-    if (context) { context->thread = pthread_self(); context->stats.generation = native_gl_id(); native_gl_track(context, true); }
+static NativeGlContext* native_gl_context_alloc(unsigned slot_count = GL_RESOURCE_LIMIT) {
+    if (slot_count > UINT16_MAX)
+        return nullptr;
+    auto* context = (NativeGlContext*)mem_calloc(1, sizeof(NativeGlContext), MEM_CAT_RENDER);
+    if (!context)
+        return nullptr;
+    context->slots = (NativeGlSlot*)mem_calloc(slot_count, sizeof(NativeGlSlot), MEM_CAT_RENDER);
+    context->slot_hints = (uint16_t*)mem_calloc(slot_count, sizeof(uint16_t), MEM_CAT_RENDER);
+    if (!context->slots || !context->slot_hints) {
+        mem_free(context->slots);
+        mem_free(context->slot_hints);
+        mem_free(context);
+        return nullptr;
+    }
+    context->slot_count = slot_count;
+    context->thread = pthread_self();
+    context->stats.generation = native_gl_id();
+    native_gl_track(context, true);
     return context;
 }
 #endif
@@ -434,12 +449,13 @@ void native_gl_core_profile_hints(void) {
 #endif
 }
 
-NativeGlContext* native_gl_create(bool enabled, char* diagnostic, size_t capacity, void* share_window) {
+NativeGlContext* native_gl_create(bool enabled, char* diagnostic, size_t capacity, void* share_window,
+                                  unsigned resource_slots) {
     const char* failure = "native graphics unavailable: enable the full Radiant GLFW host";
     NativeGlContext* context = nullptr;
 #ifdef NATIVE_GL_ENABLED
     if (enabled && native_gl_context_count < 32) {
-        context = native_gl_context_alloc();
+        context = native_gl_context_alloc(resource_slots ? resource_slots : GL_RESOURCE_LIMIT);
         if (!context) return nullptr;
         glfwDefaultWindowHints();
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
@@ -456,7 +472,7 @@ NativeGlContext* native_gl_create(bool enabled, char* diagnostic, size_t capacit
     } else if (enabled) failure = "native graphics context quota exceeded";
     if (context) native_gl_destroy(context);
 #else
-    (void)share_window;
+    (void)share_window; (void)resource_slots;
 #endif
     native_gl_create_failed(failure, diagnostic, capacity); return nullptr;
 }
@@ -871,7 +887,10 @@ bool native_gl_stats(NativeGlContext* context, NativeGlStats* stats) {
     *stats = context->stats;stats->cpu_bytes=sizeof(*context);
 #ifdef NATIVE_GL_ENABLED
     // driver-private allocations are not observable; separate owned upload shadows from GPU storage.
-    for (const NativeGlSlot& slot:context->slots) if (slot.id) {
+    stats->cpu_bytes += context->slot_count * (sizeof(NativeGlSlot) + sizeof(uint16_t));
+    for (unsigned i = 0; i < context->slot_count; i++) {
+        const auto& slot = context->slots[i];
+        if (!slot.id) continue;
         // vertex uploads may record a length without retaining a CPU copy.
         size_t shadow=slot.kind==NATIVE_GL_BUFFER&&slot.data?slot.length:slot.kind==NATIVE_GL_SHADER?slot.bytes:0;
         stats->cpu_bytes+=shadow+(slot.kind==NATIVE_GL_TEXTURE&&slot.data?sizeof(WebGlTextureStorage):0);stats->gpu_bytes+=slot.bytes-shadow;
@@ -924,7 +943,8 @@ void native_gl_lose(NativeGlContext* context) {
 #ifdef NATIVE_GL_ENABLED
     {
         NativeGlCurrent current(context);
-        for (NativeGlSlot& slot : context->slots) if (slot.id) native_gl_release(context, {slot.id});
+        for (unsigned i = 0; i < context->slot_count; i++)
+            if (auto id = context->slots[i].id) native_gl_release(context, {id});
     }
 #endif
     context->lost = true; context->stats.generation = native_gl_id();
@@ -937,8 +957,8 @@ void native_gl_destroy(NativeGlContext* context) {
     {
         NativeGlScope scope(context);
         if (scope.valid) {
-            for (NativeGlSlot& slot : context->slots)
-                if (slot.id) native_gl_release(context, {slot.id});
+            for (unsigned i = 0; i < context->slot_count; i++)
+                if (auto id = context->slots[i].id) native_gl_release(context, {id});
             if (context->presenter) {
                 context->gl.DeleteTextures(1 + NATIVE_GL_PRESENT_LAYERS, context->present.textures);
                 context->gl.DeleteTextures(NATIVE_GL_PRESENT_LAYERS, context->present.masks);
@@ -949,6 +969,8 @@ void native_gl_destroy(NativeGlContext* context) {
     }
     if (!context->presenter && context->window) { glfwDestroyWindow(context->window); native_gl_context_count--; }
     native_gl_track(context, false);
+    mem_free(context->slots);
+    mem_free(context->slot_hints);
 #endif
     mem_free(context);
 }
@@ -1870,8 +1892,10 @@ static void webgl_collect_errors(NativeGlContext* context) {
         native_gl_webgl_error(context, error);
 }
 static NativeGlSlot* webgl_named_slot(NativeGlContext* context, GLuint name, NativeGlKind kind) {
-    if (name) for (NativeGlSlot& slot : context->slots)
+    if (name) for (unsigned i = 0; i < context->slot_count; i++) {
+        auto& slot = context->slots[i];
         if (slot.id && slot.kind == kind && slot.name == name) return &slot;
+    }
     return nullptr;
 }
 static NativeGlSlot* webgl_binding(NativeGlContext* context, GLenum pname, NativeGlKind kind) {
