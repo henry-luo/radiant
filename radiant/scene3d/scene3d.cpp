@@ -4604,7 +4604,7 @@ static bool scene3d_project_dynamic(Scene3dBuild* build, DomElement* node, const
         }
     } else if (scene3d_tag(node, "light")) {
         const char* type = scene3d_text(node, "type");
-        float color[4], ground[4], intensity, distance, angle, penumbra;
+        float color[4], ground[4], intensity, distance, angle, penumbra, decay;
         unsigned kind = !type                          ? 3
                         : !strcmp(type, "directional") ? 0
                         : !strcmp(type, "point")       ? 1
@@ -4619,6 +4619,8 @@ static bool scene3d_project_dynamic(Scene3dBuild* build, DomElement* node, const
             angle > (float)M_PI / 2 || !scene3d_animated_number(build->entry, node, "penumbra", 0, &penumbra) ||
             penumbra < 0 || penumbra > 1)
             return scene3d_fail(build->entry, "invalid light");
+        if (!scene3d_animated_number(build->entry, node, "decay", 2, &decay) || decay < 0 || !isfinite(decay))
+            return scene3d_fail(build->entry, "invalid light decay");
         // shadows (SP3: lights opt in); point-light cube shadows arrive in M5
         bool cast;
         float size, shadow[4], extent, cascades, coverage, split, transition, update_interval;
@@ -4689,6 +4691,7 @@ static bool scene3d_project_dynamic(Scene3dBuild* build, DomElement* node, const
                 light->direction[1] = direction.y;
                 light->direction[2] = direction.z;
             }
+            light->direction[3] = decay;
             light->position[0] = origin.x;
             light->position[1] = origin.y;
             light->position[2] = origin.z;
@@ -6655,9 +6658,9 @@ float light_falloff(int i, out vec3 l) {
     vec3 direction = light_texel(i,0).xyz;
     l = direction; float falloff = 1.0;
     if (params.x > 0.5) {
-        // point and spot lights: inverse-square falloff, smoothly cut off at `distance`
+        // point and spot attenuation uses the authored decay exponent.
         vec3 d = light_texel(i,2).xyz - world_position; float distance = max(length(d),1e-4);
-        l = d / distance; falloff = 1.0 / max(distance*distance,0.01);
+        l = d / distance; falloff = 1.0 / max(pow(distance,light_texel(i,0).w),0.01);
         if (params.y > 0.0) { float window = clamp(1.0 - pow(distance/params.y,4.0),0.0,1.0); falloff *= window*window; }
         if (params.x > 1.5) falloff *= smoothstep(params.z,params.w,dot(l,direction));
     }
