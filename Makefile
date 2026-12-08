@@ -348,6 +348,22 @@ test-scene3d-post-history:
 	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=writer "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-history.ls --headless --event-file test/fixtures/scene3d/post-history.json > temp/post-history-writer.log 2>&1; then cat temp/post-history-writer.log; exit 1; fi
 	@grep -F "postprocessing history target must have one writer" temp/post-history-writer.log > /dev/null
 
+.PHONY: test-scene3d-picture
+test-scene3d-picture:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=flat "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture-flat.json
+	@mkdir -p temp
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=self "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-self.log 2>&1; then cat temp/picture-self.log; exit 1; fi
+	@grep -F "a picture's content cannot sample its own picture" temp/picture-self.log > /dev/null
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=nested "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-nested.log 2>&1; then cat temp/picture-nested.log; exit 1; fi
+	@grep -F "pictures cannot sit inside environments, LODs or pictures" temp/picture-nested.log > /dev/null
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=camera "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-camera.log 2>&1; then cat temp/picture-camera.log; exit 1; fi
+	@grep -F "pictures hold groups and drawables only" temp/picture-camera.log > /dev/null
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=five "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-five.log 2>&1; then cat temp/picture-five.log; exit 1; fi
+	@grep -F "a scene holds at most four pictures" temp/picture-five.log > /dev/null
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=size "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-size.log 2>&1; then cat temp/picture-size.log; exit 1; fi
+	@grep -F "picture requires a unique ID without dots and integer width and height from 1 to 4096" temp/picture-size.log > /dev/null
+
 .PHONY: test-scene3d-linear-transparency
 test-scene3d-linear-transparency:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/linear-transparency.ls --headless --event-file test/fixtures/scene3d/linear-transparency.json

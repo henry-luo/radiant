@@ -194,9 +194,12 @@ NativeGlResource native_gl_cube_target(NativeGlContext* context, unsigned size, 
 bool native_gl_begin_layer(NativeGlContext* context, NativeGlResource target, unsigned face, unsigned level,
     const float background[4]);
 // An RGBA16F 2D texture drawn region by region and sampled linearly (an atlas such as
-// a prefiltered environment), with a depth buffer when `depth`.
+// a prefiltered environment), with a depth buffer when `depth`. With `mipmaps` it has a
+// full mip chain, sampled trilinearly once native_gl_float_target_mipmaps fills it.
 NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width, unsigned height, bool depth,
-    bool exact = false);
+    bool exact = false, bool mipmaps = false);
+// Rebuild a mipmapped float target's smaller levels from its first.
+bool native_gl_float_target_mipmaps(NativeGlContext* context, NativeGlResource target);
 // `exact` targets hold RGBA32F records sampled nearest (GPU simulation state); this replaces
 // the whole color image with `width` × `height` RGBA float records.
 bool native_gl_float_target_update(NativeGlContext* context, NativeGlResource target, const float* rgba);

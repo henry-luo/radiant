@@ -1434,20 +1434,31 @@ NativeGlResource native_gl_cube_target(NativeGlContext* context, unsigned size, 
     return {};
 }
 
-NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width, unsigned height, bool depth, bool exact) {
+NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width, unsigned height, bool depth, bool exact,
+                                        bool mipmaps) {
 #ifdef NATIVE_GL_ENABLED
     NativeGlScope scope(context);
-    if (!scope.valid || !width || !height || width > GL_DIMENSION_LIMIT || height > GL_DIMENSION_LIMIT) {
+    if (!scope.valid || !width || !height || width > GL_DIMENSION_LIMIT || height > GL_DIMENSION_LIMIT || (exact && mipmaps)) {
         native_gl_error(context, "invalid float target dimensions"); return {};
     }
-    NativeGlSlot* slot = native_gl_allocate(context, NATIVE_GL_TARGET, (size_t)width * height * ((exact ? 16u : 8u) + (depth ? 4u : 0u)));
+    unsigned levels = 1;
+    if (mipmaps) while ((width >> levels) || (height >> levels)) levels++;
+    // a mip chain adds a third to the first level
+    size_t texels = (size_t)width * height * (mipmaps ? 4 : 3) / 3;
+    NativeGlSlot* slot = native_gl_allocate(context, NATIVE_GL_TARGET, texels * (exact ? 16u : 8u) + (size_t)width * height * (depth ? 4u : 0u));
     if (!slot) return {};
-    slot->width = width; slot->height = height; slot->samples = 1; slot->levels = 1; slot->layered = NATIVE_GL_LAYERS_FLOAT;
+    slot->width = width; slot->height = height; slot->samples = 1; slot->levels = levels; slot->layered = NATIVE_GL_LAYERS_FLOAT;
     NativeGlFunctions& gl = context->gl;
     GLenum filter = exact ? GL_NEAREST : GL_LINEAR;
     gl.GenTextures(1, &slot->texture); gl.BindTexture(GL_TEXTURE_2D, slot->texture);
-    gl.TexImage2D(GL_TEXTURE_2D, 0, exact ? GL_RGBA32F : GL_RGBA16F, width, height, 0, GL_RGBA, GL_FLOAT, nullptr);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    for (unsigned level = 0; level < levels; level++) {
+        unsigned w = width >> level, h = height >> level;
+        gl.TexImage2D(GL_TEXTURE_2D, level, exact ? GL_RGBA32F : GL_RGBA16F, w ? w : 1, h ? h : 1, 0, GL_RGBA, GL_FLOAT,
+                      nullptr);
+    }
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mipmaps ? GL_LINEAR_MIPMAP_LINEAR : filter);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     gl.GenFramebuffers(1, &slot->name); gl.BindFramebuffer(GL_FRAMEBUFFER, slot->name);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, slot->texture, 0);
@@ -1461,6 +1472,22 @@ NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width
     native_gl_error(context, "float target framebuffer incomplete"); native_gl_release(context, {slot->id});
 #endif
     return {};
+}
+
+bool native_gl_float_target_mipmaps(NativeGlContext* context, NativeGlResource target) {
+#ifdef NATIVE_GL_ENABLED
+    NativeGlScope scope(context);
+    NativeGlSlot* slot = scope.valid ? native_gl_slot(context, target, NATIVE_GL_TARGET) : nullptr;
+    if (!slot || slot->layered != NATIVE_GL_LAYERS_FLOAT || slot->levels < 2) {
+        native_gl_error(context, "mipmaps need a mipmapped float target"); return false;
+    }
+    context->gl.BindTexture(GL_TEXTURE_2D, slot->texture);
+    context->gl.GenerateMipmap(GL_TEXTURE_2D);
+    return native_gl_check(context, "float target mipmaps");
+#else
+    (void)context; (void)target;
+    return false;
+#endif
 }
 
 #ifdef NATIVE_GL_ENABLED
