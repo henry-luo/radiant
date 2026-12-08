@@ -338,6 +338,16 @@ test-scene3d-post-depth:
 	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=invalid "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-depth.ls --headless --event-file test/fixtures/scene3d/post-depth.json > temp/post-depth-invalid.log 2>&1; then cat temp/post-depth-invalid.log; exit 1; fi
 	@grep -F "postprocessing input scene_depth has an invalid type" temp/post-depth-invalid.log > /dev/null
 
+.PHONY: test-scene3d-post-history
+test-scene3d-post-history:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-history.ls --headless --event-file test/fixtures/scene3d/post-history.json
+	@mkdir -p temp
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=twice "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-history.ls --headless --event-file test/fixtures/scene3d/post-history.json > temp/post-history-twice.log 2>&1; then cat temp/post-history-twice.log; exit 1; fi
+	@grep -F "postprocessing history input allows one shader effect per target" temp/post-history-twice.log > /dev/null
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=half "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-history.ls --headless --event-file test/fixtures/scene3d/post-history.json
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=writer "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-history.ls --headless --event-file test/fixtures/scene3d/post-history.json > temp/post-history-writer.log 2>&1; then cat temp/post-history-writer.log; exit 1; fi
+	@grep -F "postprocessing history target must have one writer" temp/post-history-writer.log > /dev/null
+
 .PHONY: test-scene3d-linear-transparency
 test-scene3d-linear-transparency:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/linear-transparency.ls --headless --event-file test/fixtures/scene3d/linear-transparency.json

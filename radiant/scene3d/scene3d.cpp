@@ -239,6 +239,7 @@ struct Scene3dEffect {
     Scene3dEffectKind kind;
     bool display, unreal_bloom;
     bool depth_input, shadow_input, half_input[2];
+    bool history_input; // reads its own previous output, the previous depth and camera (temporal filters)
     int half_target; // -1 is the main chain; 0/1 are independent half-size outputs
     NativeGlResource program;
     Scene3dShaderUniform* uniforms;
@@ -595,6 +596,18 @@ struct Scene3dEntry {
     size_t mapped_count, mapped_capacity;
     NativeGlResource post_linear[2], post_blur[2], post_display[2], post_aux[2], post_programs[4];
     NativeGlResource post_bloom_mips[5][2], post_bloom_programs[3];
+    // the main-chain history effect's last two outputs and the depth each frame drew with;
+    // `post_history_index` names the previous frame's, whose camera the matrices keep (valid once a frame
+    // with a history effect committed them at this size; the main output also needs `post_history_program`)
+    NativeGlResource post_history[2], post_history_depth[2], post_depth_copy;
+    unsigned post_history_index;
+    bool post_history_valid;
+    uint64_t post_history_program;
+    Scene3dMatrix post_history_clip, post_history_inv_clip, post_history_view, post_history_camera;
+    // a half target's spare, which its history effect draws into while `post_aux` holds its last output
+    NativeGlResource post_aux_history[2];
+    bool post_aux_history_valid[2];
+    uint64_t post_aux_history_program[2];
     bool hdr_sampled_depth;
     unsigned post_width, post_height, post_needs;
     bool direct_color_target;
@@ -1526,7 +1539,9 @@ static bool scene3d_shader_name(const char* name, unsigned space = 0) {
     static const char* post_names[] = {"color_input", "resolution", "fragment_color", "pass_color", "effect_main",
         "scene_depth", "scene_depth_size", "scene_projection", "scene_inv_projection", "scene_camera_world",
         "scene_camera_position", "scene_half_a", "scene_half_b", "scene_shadow_map", "scene_shadow_matrix",
-        "scene_shadow_params", "scene_shadow_size", "scene_shadow_active"};
+        "scene_shadow_params", "scene_shadow_size", "scene_shadow_active", "scene_view", "scene_history",
+        "scene_history_valid", "scene_previous_depth", "scene_previous_projection",
+        "scene_previous_inv_projection", "scene_previous_view", "scene_previous_camera_world"};
     size_t length = name ? strlen(name) : 0;
     if (!length || length >= SCENE_SHADER_NAME_LIMIT || !strncmp(name, "gl_", 3) || isdigit((unsigned char)name[0]))
         return false;
@@ -3206,7 +3221,9 @@ static bool scene3d_shader_validate(Scene3dBuild* build, Scene3dShaderUniform* u
             return scene3d_fail(build->entry, "shader shadow caster scene_shadow_pass has an invalid type");
         if (bound && post_host && !strncmp(name, "scene_", 6) && !scene3d_shader_shadow_name(name)) {
             unsigned expected = !strcmp(name, "scene_depth") ? 0x9108 :
-                                !strcmp(name, "scene_half_a") || !strcmp(name, "scene_half_b") ? SCENE_GL_SAMPLER_2D :
+                                !strcmp(name, "scene_half_a") || !strcmp(name, "scene_half_b") ||
+                                !strcmp(name, "scene_history") || !strcmp(name, "scene_previous_depth") ? SCENE_GL_SAMPLER_2D :
+                                !strcmp(name, "scene_history_valid") ? SCENE_GL_FLOAT :
                                 !strcmp(name, "scene_depth_size") ? SCENE_GL_VEC2 :
                                 !strcmp(name, "scene_camera_position") ? SCENE_GL_VEC3 : SCENE_GL_MAT4;
             if (type != expected || size != 1) {
@@ -3534,7 +3551,7 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
     Scene3dProjection* p = &entry->projection;
     DomElement* chain = nullptr;
     bool display = false;
-    unsigned half_written = 0;
+    unsigned half_written = 0, history = 0, half_history = 0;
     for (DomNode* child = build->root->first_child; child; child = child->next_sibling)
         if (child->is_element() && scene3d_tag(child->as_element(), "postprocessing")) {
             if (chain)
@@ -3582,15 +3599,28 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
             if (!scene3d_flag(node, "depth-input", false, &effect->depth_input) ||
                 !scene3d_flag(node, "shadow-input", false, &effect->shadow_input) ||
                 !scene3d_flag(node, "half-a-input", false, &effect->half_input[0]) ||
-                !scene3d_flag(node, "half-b-input", false, &effect->half_input[1]))
+                !scene3d_flag(node, "half-b-input", false, &effect->half_input[1]) ||
+                !scene3d_flag(node, "history-input", false, &effect->history_input))
                 return scene3d_fail(entry, "postprocessing inputs must be boolean");
             unsigned inputs = (effect->half_input[0] ? 1u : 0u) | (effect->half_input[1] ? 2u : 0u);
             if ((effect->kind != SCENE_EFFECT_SHADER || effect->display) &&
-                (effect->half_target >= 0 || effect->depth_input || effect->shadow_input || inputs))
+                (effect->half_target >= 0 || effect->depth_input || effect->shadow_input || effect->history_input || inputs))
                 return scene3d_fail(entry, "postprocessing inputs require a linear shader effect");
+            // one retained history per target: the main chain's color, or a half target that effect alone
+            // writes (so its previous content is its own last output)
+            unsigned slot = effect->half_target >= 0 ? 2u << effect->half_target : 1u,
+                     half = effect->half_target >= 0 ? 1u << effect->half_target : 0u;
+            if (effect->history_input && (history & slot))
+                return scene3d_fail(entry, "postprocessing history input allows one shader effect per target");
+            if ((half & half_history) || (effect->history_input && (half & half_written)))
+                return scene3d_fail(entry, "postprocessing history target must have one writer");
+            if (effect->history_input) {
+                history |= slot;
+                half_history |= half;
+            }
             if ((inputs & ~half_written) || (effect->half_target >= 0 && (inputs & (1u << effect->half_target))))
                 return scene3d_fail(entry, "postprocessing half inputs must name an earlier different target");
-            if (effect->half_target >= 0) half_written |= 1u << effect->half_target;
+            half_written |= half;
             if (effect->kind == SCENE_EFFECT_BLOOM) {
                 float strength, threshold, radius;
                 if (p->background[3] != 1)
@@ -3621,12 +3651,18 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
             effect->program = scene3d_cached_program(entry, vertex->str, fragment->str, "shader effect");
             strbuf_free(vertex);
             strbuf_free(fragment);
-            const char* host[16] = {"color_input", "resolution"};
+            const char* host[32] = {"color_input", "resolution"};
             unsigned host_count = 2;
             if (effect->depth_input) {
                 const char* depth[] = {"scene_depth", "scene_depth_size", "scene_projection", "scene_inv_projection",
-                                       "scene_camera_world", "scene_camera_position"};
+                                       "scene_camera_world", "scene_camera_position", "scene_view"};
                 for (const char* name : depth) host[host_count++] = name;
+            }
+            if (effect->history_input) {
+                const char* previous[] = {"scene_history", "scene_history_valid", "scene_previous_depth",
+                                          "scene_previous_projection", "scene_previous_inv_projection",
+                                          "scene_previous_view", "scene_previous_camera_world"};
+                for (const char* name : previous) host[host_count++] = name;
             }
             if (effect->shadow_input)
                 for (const char* name : scene3d_shader_shadow_names) host[host_count++] = name;
@@ -6337,6 +6373,12 @@ void scene3d_context_lost(DomElement* root) {
             group[i] = {};
     for (auto& level : e->post_bloom_mips) for (auto& resource : level) resource = {};
     for (auto& resource : e->post_bloom_programs) resource = {};
+    for (unsigned i = 0; i < 2; i++) {
+        e->post_history[i] = e->post_history_depth[i] = e->post_aux_history[i] = {};
+        e->post_aux_history_valid[i] = false;
+    }
+    e->post_depth_copy = {};
+    e->post_history_valid = false;
     e->post_width = e->post_height = e->post_needs = 0;
     e->hdr_sampled_depth = false;
     e->transmission_target = {};
@@ -11513,7 +11555,9 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
         if (p->effects[i].kind == SCENE_EFFECT_BLOOM)
             needs |= p->effects[i].unreal_bloom ? 34u : 2u;
         else if (p->effects[i].half_target >= 0)
-            needs |= 8u << p->effects[i].half_target;
+            needs |= (p->effects[i].history_input ? 136u : 8u) << p->effects[i].half_target;
+        else if (p->effects[i].history_input)
+            needs |= 64u;
     unsigned programs = 0;
     for (unsigned i = 0; i < p->effect_count; i++) {
         if (p->effects[i].kind == SCENE_EFFECT_BLOOM)
@@ -11530,10 +11574,14 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
         native_gl_release(entry->graphics, program);
         program = {};
     }
+    if (!(needs & 448u) && entry->post_depth_copy.id) {
+        native_gl_release(entry->graphics, entry->post_depth_copy);
+        entry->post_depth_copy = {};
+    }
     if (entry->post_width == width && entry->post_height == height && entry->post_needs == needs)
         return true;
     NativeGlResource staged[3][2] = {};
-    NativeGlResource aux[2] = {}, bloom[5][2] = {};
+    NativeGlResource aux[2] = {}, aux_history[2] = {}, bloom[5][2] = {}, history[2] = {}, history_depth[2] = {};
     bool valid = true;
     for (unsigned group = 0; group < 3 && valid; group++)
         if (needs & (1u << group))
@@ -11546,7 +11594,15 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
             }
     for (unsigned i = 0; i < 2 && valid; i++) if (needs & (8u << i)) {
         aux[i] = native_gl_float_target(entry->graphics, (width + 1) / 2, (height + 1) / 2, false);
-        valid = aux[i].id != 0;
+        if (valid && (needs & (128u << i)))
+            aux_history[i] = native_gl_float_target(entry->graphics, (width + 1) / 2, (height + 1) / 2, false);
+        valid = aux[i].id && (!(needs & (128u << i)) || aux_history[i].id);
+    }
+    // the previous depth keeps full float precision (exact) for disocclusion tests
+    for (unsigned i = 0; i < 2 && valid && (needs & 448u); i++) {
+        if (needs & 64u) history[i] = native_gl_float_target(entry->graphics, width, height, false);
+        history_depth[i] = native_gl_float_target(entry->graphics, width, height, false, true);
+        valid = (!(needs & 64u) || history[i].id) && history_depth[i].id;
     }
     if (needs & 32u) {
         unsigned w = (width + 1) / 2, h = (height + 1) / 2;
@@ -11563,7 +11619,12 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
             for (auto resource : group)
                 native_gl_release(entry->graphics, resource);
         for (auto resource : aux) native_gl_release(entry->graphics, resource);
+        for (auto resource : aux_history) native_gl_release(entry->graphics, resource);
         for (auto& level : bloom) for (auto resource : level) native_gl_release(entry->graphics, resource);
+        for (unsigned i = 0; i < 2; i++) {
+            native_gl_release(entry->graphics, history[i]);
+            native_gl_release(entry->graphics, history_depth[i]);
+        }
         return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
     }
     NativeGlResource* groups[] = {entry->post_linear, entry->post_blur, entry->post_display};
@@ -11575,7 +11636,16 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
     for (unsigned i = 0; i < 2; i++) {
         native_gl_release(entry->graphics, entry->post_aux[i]);
         entry->post_aux[i] = aux[i];
+        native_gl_release(entry->graphics, entry->post_aux_history[i]);
+        entry->post_aux_history[i] = aux_history[i];
+        entry->post_aux_history_valid[i] = false;
+        native_gl_release(entry->graphics, entry->post_history[i]);
+        entry->post_history[i] = history[i];
+        native_gl_release(entry->graphics, entry->post_history_depth[i]);
+        entry->post_history_depth[i] = history_depth[i];
     }
+    // new targets start without a previous frame
+    entry->post_history_valid = false;
     for (unsigned level = 0; level < 5; level++) for (unsigned i = 0; i < 2; i++) {
         native_gl_release(entry->graphics, entry->post_bloom_mips[level][i]);
         entry->post_bloom_mips[level][i] = bloom[level][i];
@@ -11641,7 +11711,8 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
             !scene3d_uniform(entry, program, "scene_projection", pass->clip.v, 16) ||
             !scene3d_uniform(entry, program, "scene_inv_projection", inverse.v, 16) ||
             !scene3d_uniform(entry, program, "scene_camera_world", camera.v, 16) ||
-            !scene3d_uniform(entry, program, "scene_camera_position", camera.v + 12, 3))
+            !scene3d_uniform(entry, program, "scene_camera_position", camera.v + 12, 3) ||
+            !scene3d_uniform(entry, program, "scene_view", pass->view.v, 16))
             return scene3d_fail(entry, "postprocessing cannot reconstruct camera depth");
         if (draw.binding_count >= NATIVE_GL_BINDING_LIMIT) return scene3d_fail(entry, "shader sampler quota exceeded");
         draw.bindings[draw.binding_count++] = {"scene_depth", entry->hdr_target, NATIVE_GL_BIND_DEPTH_MULTISAMPLE};
@@ -11666,6 +11737,26 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
     if (effect) for (unsigned i = 0; i < 2; i++) if (effect->half_input[i]) {
         if (draw.binding_count >= NATIVE_GL_BINDING_LIMIT) return scene3d_fail(entry, "shader sampler quota exceeded");
         draw.bindings[draw.binding_count++] = {i ? "scene_half_b" : "scene_half_a", entry->post_aux[i], NATIVE_GL_BIND_FLOAT};
+    }
+    if (effect && effect->history_input) {
+        // the previous frame's output (the main chain's, or the half target's) and depth; invalid after new
+        // targets, a new program or a lost context
+        unsigned previous = entry->post_history_index;
+        int half = effect->half_target;
+        NativeGlResource history = half >= 0 ? entry->post_aux[half] : entry->post_history[previous];
+        bool own = half >= 0 ? entry->post_aux_history_valid[half] && entry->post_aux_history_program[half] == program.id
+                             : entry->post_history_program == program.id;
+        float valid = entry->post_history_valid && own ? 1.f : 0.f;
+        if (!scene3d_uniform(entry, program, "scene_history_valid", &valid, 1) ||
+            !scene3d_uniform(entry, program, "scene_previous_projection", entry->post_history_clip.v, 16) ||
+            !scene3d_uniform(entry, program, "scene_previous_inv_projection", entry->post_history_inv_clip.v, 16) ||
+            !scene3d_uniform(entry, program, "scene_previous_view", entry->post_history_view.v, 16) ||
+            !scene3d_uniform(entry, program, "scene_previous_camera_world", entry->post_history_camera.v, 16))
+            return false;
+        if (draw.binding_count + 2 > NATIVE_GL_BINDING_LIMIT) return scene3d_fail(entry, "shader sampler quota exceeded");
+        draw.bindings[draw.binding_count++] = {"scene_history", history, NATIVE_GL_BIND_FLOAT};
+        draw.bindings[draw.binding_count++] = {"scene_previous_depth", entry->post_history_depth[previous],
+                                               NATIVE_GL_BIND_FLOAT};
     }
     if (!native_gl_draw(entry->graphics, &draw))
         return false;
@@ -11736,6 +11827,59 @@ static bool scene3d_transmission_prepare(Scene3dEntry* entry, unsigned width, un
     entry->transmission_height = height;
     return true;
 }
+// A main-chain temporal filter's pass: it draws into the history slot the previous frame did not write,
+// reading that frame's output, depth and camera (the slot becomes the previous one at the commit).
+static bool scene3d_post_history(Scene3dEntry* entry, Scene3dEffect* effect, NativeGlResource input,
+                                 NativeGlBindingKind kind, const Scene3dPass& pass) {
+    if (!scene3d_post_pass(entry, effect->program, input, kind, entry->post_history[entry->post_history_index ^ 1],
+                           entry->post_width, entry->post_height, false, effect, {}, true, &pass))
+        return false;
+    entry->post_history_program = effect->program.id;
+    return true;
+}
+// A half-target temporal filter's pass: it draws into the target's spare while the target still holds its
+// last output, then the two change places.
+static bool scene3d_post_half_history(Scene3dEntry* entry, Scene3dEffect* effect, NativeGlResource input,
+                                      NativeGlBindingKind kind, const Scene3dPass& pass) {
+    unsigned half = (unsigned)effect->half_target;
+    NativeGlResource output = entry->post_aux_history[half];
+    if (!scene3d_post_pass(entry, effect->program, input, kind, output, (entry->post_width + 1) / 2,
+                           (entry->post_height + 1) / 2, false, effect, {}, true, &pass))
+        return false;
+    entry->post_aux_history[half] = entry->post_aux[half];
+    entry->post_aux[half] = output;
+    entry->post_aux_history_valid[half] = true;
+    entry->post_aux_history_program[half] = effect->program.id;
+    return true;
+}
+// After a frame's history effects: the depth it drew with and its camera, kept for the next frame, whose
+// slot index this frame's becomes.
+static bool scene3d_post_history_commit(Scene3dEntry* entry, const Scene3dPass& pass) {
+    unsigned width = entry->post_width, height = entry->post_height, next = entry->post_history_index ^ 1;
+    if (!entry->post_depth_copy.id) {
+        entry->post_depth_copy = scene3d_fullscreen_program(entry,
+            "#version 330 core\nuniform sampler2DMS scene_depth;uniform vec2 resolution;out vec4 fragment;"
+            "void main(){fragment=vec4(texelFetch(scene_depth,ivec2(gl_FragCoord.xy),0).r,0.0,0.0,1.0);}",
+            "#version 330 core\n");
+        if (!entry->post_depth_copy.id) return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+    }
+    float resolution[2] = {(float)width, (float)height};
+    if (!scene3d_fullscreen(entry) ||
+        !native_gl_begin_region(entry->graphics, entry->post_history_depth[next], 0, 0, width, height, nullptr) ||
+        !scene3d_uniform(entry, entry->post_depth_copy, "resolution", resolution, 2))
+        return false;
+    NativeGlDraw draw = {entry->post_depth_copy, entry->fullscreen_triangle, 3, 1, false, false, 2, false};
+    draw.depth_test = false;
+    draw.bindings[draw.binding_count++] = {"scene_depth", entry->hdr_target, NATIVE_GL_BIND_DEPTH_MULTISAMPLE};
+    if (!native_gl_draw(entry->graphics, &draw) || !scene3d_inverse(pass.clip, &entry->post_history_inv_clip) ||
+        !scene3d_inverse_affine(pass.view, &entry->post_history_camera))
+        return false;
+    entry->post_history_clip = pass.clip;
+    entry->post_history_view = pass.view;
+    entry->post_history_index = next;
+    entry->post_history_valid = true;
+    return true;
+}
 static bool scene3d_post_linear(Scene3dEntry* entry, DomElement* root, float scale, const Scene3dPass& pass,
                                 NativeGlResource* result) {
     unsigned width = entry->post_width, height = entry->post_height, next = 0;
@@ -11746,9 +11890,18 @@ static bool scene3d_post_linear(Scene3dEntry* entry, DomElement* root, float sca
         if (effect->display)
             continue;
         if (effect->half_target >= 0) {
-            if (!scene3d_post_pass(entry, effect->program, *result, kind, entry->post_aux[effect->half_target],
-                                   (width + 1) / 2, (height + 1) / 2, false, effect, {}, true, &pass))
+            if (effect->history_input ? !scene3d_post_half_history(entry, effect, *result, kind, pass)
+                                      : !scene3d_post_pass(entry, effect->program, *result, kind,
+                                                           entry->post_aux[effect->half_target], (width + 1) / 2,
+                                                           (height + 1) / 2, false, effect, {}, true, &pass))
                 return false;
+            continue;
+        }
+        if (effect->history_input) {
+            if (!scene3d_post_history(entry, effect, *result, kind, pass))
+                return false;
+            *result = entry->post_history[entry->post_history_index ^ 1];
+            kind = NATIVE_GL_BIND_FLOAT;
             continue;
         }
         NativeGlResource glow = {};
@@ -11797,7 +11950,7 @@ static bool scene3d_post_linear(Scene3dEntry* entry, DomElement* root, float sca
         kind = NATIVE_GL_BIND_FLOAT;
         next ^= 1;
     }
-    return true;
+    return !(entry->post_needs & 448u) || scene3d_post_history_commit(entry, pass);
 }
 static bool scene3d_post_display(Scene3dEntry* entry, NativeGlResource* result) {
     unsigned next = 0;
@@ -12144,7 +12297,8 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     for (int i = 0; direct_color && i < p->mesh_count; i++)
         direct_color = !scene3d_transparent(p->meshes[i]);
     bool sampled_depth = false;
-    for (unsigned i = 0; i < p->effect_count; i++) sampled_depth |= p->effects[i].depth_input;
+    // the history effect's depth capture reads the scene's depth as a depth input does
+    for (unsigned i = 0; i < p->effect_count; i++) sampled_depth |= p->effects[i].depth_input || p->effects[i].history_input;
     if (!entry->target.id || entry->direct_color_target != direct_color ||
         entry->hdr_sampled_depth != sampled_depth ||
         entry->stats.raster_width != (unsigned)pixel_width ||

@@ -1,0 +1,17 @@
+{
+  "name": "A history effect reads its previous output, depth and camera; context loss restarts it",
+  "viewport": {"width": 160, "height": 120},
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {"type":"advance_time","ms":400,"steps":12},
+    {"type":"assert_surface","source":"scene","target":"#post-history-stage","width":160,"height":120,
+      "pixels":[[80,60,255,255,0]]},
+    {"type":"scene","target":"#post-history-stage","op":"lose_context"},
+    {"type":"assert_surface","source":"scene","target":"#post-history-stage","width":160,"height":120,
+      "pixels":[[80,60,99,0,0,255,6]]},
+    {"type":"advance_time","ms":400,"steps":12},
+    {"type":"assert_surface","source":"scene","target":"#post-history-stage","width":160,"height":120,
+      "pixels":[[80,60,255,255,0]]}
+  ]
+}
