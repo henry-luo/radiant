@@ -32,6 +32,12 @@ bool scene3d_control_pose_batch(Scene3dEntry* entry, DomElement* root, const Sce
 bool scene3d_control_instance_stream(Scene3dEntry* entry, DomElement* root, DomElement* mesh,
                                      unsigned count, const float* values, size_t length);
 
+
+bool scene3d_control_steps(Scene3dEntry* entry, const char* const* passes, unsigned pass_count,
+                           unsigned iterations, unsigned records);
+bool scene3d_control_records(Scene3dEntry* entry, const char* id, const char* field, unsigned first,
+                             unsigned count, float* values, bool write);
+
 Scene3dEntry* scene3d_control_open(DomElement* root);
 bool scene3d_control_prepare_services(Scene3dEntry* entry, DomElement* root);
 bool scene3d_control_prepare_audio(Scene3dEntry* entry, DomElement* root);

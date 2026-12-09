@@ -33,7 +33,9 @@ struct NativeGlBinding {
     NativeGlBindingKind kind;
 };
 static constexpr unsigned NATIVE_GL_BINDING_LIMIT = 24;
-enum NativeGlDrawMode { NATIVE_GL_DRAW_FILL, NATIVE_GL_DRAW_WIREFRAME, NATIVE_GL_DRAW_LINES };
+// SH12: one draw writes at most this many targets at once, fragment output k into the k-th
+static constexpr unsigned NATIVE_GL_DRAW_TARGETS = 4;
+enum NativeGlDrawMode { NATIVE_GL_DRAW_FILL, NATIVE_GL_DRAW_WIREFRAME, NATIVE_GL_DRAW_LINES, NATIVE_GL_DRAW_POINTS };
 struct NativeGlDraw {
     NativeGlResource program, vertices;
     unsigned count, instances;
@@ -212,6 +214,9 @@ bool native_gl_float_target_read(NativeGlContext *context, NativeGlResource targ
 // and with a `background` the region's color (and depth) is cleared to it.
 bool native_gl_begin_region(NativeGlContext* context, NativeGlResource target, unsigned x, unsigned y,
     unsigned width, unsigned height, const float* background);
+// Begin drawing into 1 to NATIVE_GL_DRAW_TARGETS float targets of one size at once, over the whole
+// of each: fragment output k writes targets[k]. A draw may sample none of them.
+bool native_gl_begin_records(NativeGlContext* context, const NativeGlResource* targets, unsigned count, unsigned rows = 0);
 bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw);
 ImageSurface* native_gl_snapshot(NativeGlContext* context, NativeGlResource target);
 

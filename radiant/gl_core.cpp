@@ -238,7 +238,7 @@ struct NativeGlContext {
     bool extension_checked, floating_targets;
     float max_texture_anisotropy;
     unsigned webgl_colorspace;
-    uint64_t drawing; // the target the last native begin bound; a draw may not sample it
+    uint64_t drawing[NATIVE_GL_DRAW_TARGETS]; // the targets the last native begin bound (0 past them); a draw may sample none
 #ifdef NATIVE_GL_ENABLED
     GLFWwindow* window;
     bool presenter; // borrows a window's own context: destroy leaves the window
@@ -260,6 +260,10 @@ struct NativeGlContext {
     NativeGlSlot* slots;
     unsigned slot_count, next_free_slot;
     uint64_t active_program;
+    // SH12: the framebuffer native_gl_begin_records draws through, and the target attached at each
+    // of its color attachments (0 for none)
+    GLuint records_framebuffer;
+    uint64_t records_attached[NATIVE_GL_DRAW_TARGETS];
     // slot index by id modulo the table: a draw looks up a dozen resources, and ids never move or
     // repeat, so a verified hint replaces the table scan
     uint16_t* slot_hints;
@@ -272,8 +276,17 @@ static void native_gl_error(NativeGlContext* context, const char* message) {
     if (context) str_copy(context->diagnostic, sizeof(context->diagnostic), message, strlen(message));
     log_error("scene3d graphics: %s", message);
 }
-
 #ifdef NATIVE_GL_ENABLED
+// a single-target begin: `id` is the only target drawn into
+static void native_gl_drawing(NativeGlContext* context, uint64_t id) {
+    for (uint64_t& drawn : context->drawing) drawn = 0;
+    context->drawing[0] = id;
+}
+static bool native_gl_drawn(const NativeGlContext* context, uint64_t id) {
+    for (uint64_t drawn : context->drawing) if (drawn == id) return true;
+    return false;
+}
+
 struct NativeGlScope {
     GLFWwindow* previous;
     bool valid, switched;
@@ -922,6 +935,15 @@ void native_gl_release(NativeGlContext* context, NativeGlResource resource) {
             case NATIVE_GL_FRAMEBUFFER: gl.DeleteFramebuffers(1, &slot.name); break;
             case NATIVE_GL_RENDERBUFFER: gl.DeleteRenderbuffers(1, &slot.name); break;
             case NATIVE_GL_TARGET:
+                // a texture deleted while attached to an unbound framebuffer stays allocated until detached
+                for (unsigned k = 0; k < NATIVE_GL_DRAW_TARGETS; k++)
+                    if (context->records_attached[k] == slot.id) {
+                        GLint bound; gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound);
+                        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, context->records_framebuffer);
+                        gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, GL_TEXTURE_2D, 0, 0);
+                        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)bound);
+                        context->records_attached[k] = 0;
+                    }
                 gl.DeleteFramebuffers(1, &slot.name); gl.DeleteFramebuffers(1, &slot.resolve);
                 if (slot.hdr) gl.DeleteTextures(1,&slot.color);else gl.DeleteRenderbuffers(1, &slot.color);
                 if (slot.sampled_depth) gl.DeleteTextures(1, &slot.depth);
@@ -959,6 +981,7 @@ void native_gl_destroy(NativeGlContext* context) {
         if (scope.valid) {
             for (unsigned i = 0; i < context->slot_count; i++)
                 if (auto id = context->slots[i].id) native_gl_release(context, {id});
+            if (context->records_framebuffer) context->gl.DeleteFramebuffers(1, &context->records_framebuffer);
             if (context->presenter) {
                 context->gl.DeleteTextures(1 + NATIVE_GL_PRESENT_LAYERS, context->present.textures);
                 context->gl.DeleteTextures(NATIVE_GL_PRESENT_LAYERS, context->present.masks);
@@ -1333,7 +1356,7 @@ bool native_gl_begin(NativeGlContext* context, NativeGlResource target, const fl
         gl.ClearColor(background[0] * background[3], background[1] * background[3], background[2] * background[3], background[3]);
         gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     }
-    context->drawing = slot->id;slot->resolve_dirty=slot->name != 0;
+    native_gl_drawing(context, slot->id);slot->resolve_dirty=slot->name != 0;
     slot->initialized=native_gl_check(context, background?"drawing buffer clear":"drawing buffer resume");return slot->initialized;
 #else
     return false;
@@ -1598,9 +1621,53 @@ bool native_gl_begin_region(NativeGlContext* context, NativeGlResource target, u
         gl.ClearColor(background[0], background[1], background[2], background[3]);
         gl.Clear(GL_COLOR_BUFFER_BIT | (slot->depth ? GL_DEPTH_BUFFER_BIT : 0));
     }
-    context->drawing = slot->id;
+    native_gl_drawing(context, slot->id);
     slot->initialized = native_gl_check(context, "region begin"); return slot->initialized;
 #else
+    return false;
+#endif
+}
+
+bool native_gl_begin_records(NativeGlContext* context, const NativeGlResource* targets, unsigned count, unsigned rows) {
+#ifdef NATIVE_GL_ENABLED
+    NativeGlScope scope(context);
+    if (!scope.valid || !targets || !count || count > NATIVE_GL_DRAW_TARGETS) return false;
+    NativeGlSlot* slots[NATIVE_GL_DRAW_TARGETS];
+    for (unsigned k = 0; k < count; k++) {
+        slots[k] = native_gl_slot(context, targets[k], NATIVE_GL_TARGET);
+        bool repeated = false;
+        for (unsigned j = 0; j < k; j++) repeated = repeated || slots[j] == slots[k];
+        if (!slots[k] || repeated || slots[k]->layered != NATIVE_GL_LAYERS_FLOAT || slots[k]->width != slots[0]->width ||
+            slots[k]->height != slots[0]->height) {
+            native_gl_error(context, "record targets must be distinct float targets of one size"); return false;
+        }
+    }
+    NativeGlFunctions& gl = context->gl;
+    if (!context->records_framebuffer) gl.GenFramebuffers(1, &context->records_framebuffer);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, context->records_framebuffer);
+    // ids never repeat, so an attachment still naming the same target needs no rebinding
+    GLenum buffers[NATIVE_GL_DRAW_TARGETS];
+    for (unsigned k = 0; k < NATIVE_GL_DRAW_TARGETS; k++) {
+        uint64_t id = k < count ? slots[k]->id : 0;
+        if (context->records_attached[k] != id)
+            gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, GL_TEXTURE_2D, k < count ? slots[k]->texture : 0, 0);
+        context->records_attached[k] = id;
+        context->drawing[k] = id;
+        buffers[k] = GL_COLOR_ATTACHMENT0 + k;
+    }
+    gl.DrawBuffers(count, buffers);
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        native_gl_error(context, "record framebuffer incomplete"); return false;
+    }
+    gl.Viewport(0, 0, slots[0]->width, slots[0]->height);
+    if (rows) { gl.Enable(GL_SCISSOR_TEST); gl.Scissor(0, 0, slots[0]->width, rows); }
+    else gl.Disable(GL_SCISSOR_TEST);
+    gl.Disable(GL_FRAMEBUFFER_SRGB); gl.Enable(GL_DEPTH_TEST); gl.DepthMask(GL_TRUE); gl.ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+    bool valid = native_gl_check(context, "records begin");
+    for (unsigned k = 0; k < count; k++) slots[k]->initialized = valid;
+    return valid;
+#else
+    (void)context; (void)targets; (void)count;
     return false;
 #endif
 }
@@ -1629,7 +1696,7 @@ bool native_gl_begin_layer(NativeGlContext* context, NativeGlResource target, un
         gl.ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE); gl.ClearColor(background[0], background[1], background[2], background[3]);
         gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     }
-    context->drawing = slot->id;
+    native_gl_drawing(context, slot->id);
     slot->initialized = native_gl_check(context, "layer clear"); return slot->initialized;
 #else
     return false;
@@ -1658,7 +1725,7 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
                 binding.kind == NATIVE_GL_BIND_SHADOW && (slot->layered == NATIVE_GL_LAYERS_DEPTH || slot->layered == NATIVE_GL_LAYERS_DEPTH_CUBE)));
         if (!matches) { native_gl_error(context, "draw binding names a missing or mismatched texture"); return false; }
         // sampling the target being drawn into is a feedback loop with undefined results
-        if (!texture && slot->id == context->drawing) { native_gl_error(context, "draw samples its own target"); return false; }
+        if (!texture && native_gl_drawn(context, slot->id)) { native_gl_error(context, "draw samples its own target"); return false; }
         // resolve only after the producer has finished; later passes share the same completed color.
         if (binding.kind==NATIVE_GL_BIND_TARGET && slot->resolve_dirty) native_gl_resolve(context,slot);
         names[i] = texture ? slot->name : binding.kind==NATIVE_GL_BIND_MULTISAMPLE?slot->color:
@@ -1733,14 +1800,19 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
     // draw edges from the same transformed vertices, including skinning and morphs.
     bool wireframe = draw->mode == NATIVE_GL_DRAW_WIREFRAME;
     if (wireframe) gl.PolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-    GLenum primitive = draw->mode == NATIVE_GL_DRAW_LINES ? GL_LINES : GL_TRIANGLES;
+    bool points = draw->mode == NATIVE_GL_DRAW_POINTS;
+    if (points) gl.Enable(GL_PROGRAM_POINT_SIZE);
+    GLenum primitive = points ? GL_POINTS : draw->mode == NATIVE_GL_DRAW_LINES ? GL_LINES : GL_TRIANGLES;
     if (draw->indexed) gl.DrawElementsInstanced(primitive, draw->count, GL_UNSIGNED_INT, nullptr, draw->instances);
     else gl.DrawArraysInstanced(primitive, 0, draw->count, draw->instances);
+    if (points) gl.Disable(GL_PROGRAM_POINT_SIZE);
     if (wireframe) gl.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     gl.ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);gl.Disable(GL_POLYGON_OFFSET_FILL);gl.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     if (restore_srgb) gl.Enable(GL_FRAMEBUFFER_SRGB);
-    NativeGlSlot* target=native_gl_slot(context,{context->drawing},NATIVE_GL_TARGET);
-    if (target) target->resolve_dirty=target->name != 0;
+    for (uint64_t drawn : context->drawing) {
+        NativeGlSlot* target = native_gl_slot(context, {drawn}, NATIVE_GL_TARGET);
+        if (target) target->resolve_dirty = target->name != 0;
+    }
     context->stats.draws++; return native_gl_check(context, "draw submission");
 #else
     return false;

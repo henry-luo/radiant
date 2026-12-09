@@ -73,8 +73,10 @@ static constexpr unsigned SCENE_SHADER_UNIFORM_LIMIT = 32, SCENE_SHADER_SAMPLER_
                           SCENE_INSTANCE_DATA_LIMIT = 6;
 // GPU simulations (SH5): per scene, variables per simulation, records per variable, and the fixed
 // steps one frame may take before a far-behind simulation resynchronizes with its time
-static constexpr unsigned SCENE_SIMULATION_LIMIT = 4, SCENE_VARIABLE_LIMIT = 4, SCENE_SIMULATION_RECORDS = 262144,
+static constexpr unsigned SCENE_SIMULATION_LIMIT = 8, SCENE_VARIABLE_LIMIT = 4, SCENE_SIMULATION_RECORDS = 262144,
                           SCENE_SIMULATION_STEPS = 240;
+// SH12: a joint simulation pass writes every variable at once
+static_assert(SCENE_VARIABLE_LIMIT <= NATIVE_GL_DRAW_TARGETS, "a joint pass binds each variable as a draw target");
 
 // scratch vertices are packed by one shared lane table before upload and VAO construction.
 struct Scene3dVertex {
@@ -216,10 +218,12 @@ struct Scene3dVariable {
 // structure (`key`) is unchanged, so uniform-only re-renders keep its state. `uniforms` and `source`
 // are refreshed by every projection that still declares it.
 struct Scene3dSimulation {
+    bool manual, scatter, scatter_points, active_rows;
     char id[128];
     uint64_t key, generation;
     unsigned width, height, variable_count, current; // state[current] holds the latest records
     Scene3dVariable variables[SCENE_VARIABLE_LIMIT];
+    NativeGlResource program; // SH12: the joint program writing every variable's next records in one pass
     double clock, timestep; // simulated time, advanced in fixed steps toward the `time` uniform
     bool started;
     DomNodeRef source;
@@ -1555,7 +1559,7 @@ static bool scene3d_shader_name(const char* name, unsigned space = 0) {
         "position",        "normal",          "uv",           "uv1",         "color",
         "tangent",         "instance_matrix", "model_matrix", "view_matrix", "projection_matrix",
         "camera_position", "fragment_color"};
-    static const char* simulation_names[] = {"resolution", "delta", "fragment_color"};
+    static const char* simulation_names[] = {"resolution", "delta", "step_time", "fragment_color"};
     static const char* post_names[] = {"color_input", "resolution", "fragment_color", "pass_color", "effect_main",
         "scene_depth", "scene_depth_size", "scene_projection", "scene_inv_projection", "scene_camera_world",
         "scene_camera_position", "scene_half_a", "scene_half_b", "scene_shadow_map", "scene_shadow_matrix",
@@ -3719,13 +3723,51 @@ static void scene3d_simulation_release(NativeGlContext* graphics, Scene3dSimulat
         if (variable->initial)
             mem_free(variable->initial);
     }
+    if (graphics)
+        native_gl_release(graphics, simulation->program);
     mem_free(simulation);
 }
-// SH5/SH6: a <simulation> of one to four <variable>s, reused across projections while its structure is unchanged
-static bool scene3d_simulation(Scene3dBuild* build, DomElement* node) {
+// SH12: a joint shader writes variable `variable` as `next_<variable>`, so no other name may take that one
+static bool scene3d_simulation_output_name(const char* name, const char* variable) {
+    return !strncmp(name, "next_", 5) && !strcmp(name + 5, variable);
+}
+// the host declares every variable's sampler, the grid size, the step and (SH14) the simulated time the
+// step reaches ahead of the authored body; a variable's own shader writes `fragment_color`, a joint
+// shader (SH12) `next_<name>` for each variable
+static NativeGlResource scene3d_simulation_program(Scene3dEntry* entry, const char* const* names, unsigned count,
+                                                   const char* shader, bool joint, const char* vertex = nullptr) {
+    StrBuf* fragment = strbuf_new();
+    strbuf_append_str(fragment, "#version 330 core\nuniform vec2 resolution;\nuniform float delta, step_time;\n");
+    for (unsigned k = 0; k < count; k++)
+        strbuf_append_format(fragment, "uniform sampler2D %s;\n", names[k]);
+    for (unsigned k = 0; joint && k < count; k++)
+        strbuf_append_format(fragment, "layout(location = %u) out vec4 next_%s;\n", k, names[k]);
+    if (!joint)
+        strbuf_append_str(fragment, "out vec4 fragment_color;\n");
+    strbuf_append_str(fragment, "#line 1\n");
+    strbuf_append_str(fragment, shader);
+    NativeGlResource program = vertex ? native_gl_program(entry->graphics, vertex, fragment->str) :
+        scene3d_fullscreen_program(entry, fragment->str, "#version 330 core\n");
+    strbuf_free(fragment);
+    return program;
+}
+// SH5/SH6: a <simulation> of one to four <variable>s, reused across projections while its structure is
+// unchanged. Each variable has its own shader, or (SH12) the simulation's one `shader` computes them all.
+// SH15: declared (found or made, and registered for the projection) before any simulation's uniforms
+// resolve, so a sampler can name a simulation declared after its own (scene3d_simulation_bind).
+static bool scene3d_simulation_declare(Scene3dBuild* build, DomElement* node) {
     Scene3dEntry* entry = build->entry;
     Pool* pool = entry->projection.pool;
     const char* id = scene3d_text(node, "id");
+    const char* joint = scene3d_text(node, "shader");
+    if (joint && !*joint)
+        return scene3d_fail(entry, "a simulation shader requires GLSL text");
+    const char* scatter = scene3d_text(node, "scatter-vertex");
+    bool manual, active_rows, scatter_points;
+    if (!scene3d_flag(node, "manual", false, &manual) || !scene3d_flag(node, "active-rows", false, &active_rows) ||
+        !scene3d_flag(node, "scatter-points", false, &scatter_points) || (scatter_points && !scatter) ||
+        (scatter && (!manual || joint)) || (active_rows && (!manual || !joint)))
+        return scene3d_fail(entry, "manual scatter needs a variable shader, active rows need a joint shader");
     float width, height, timestep;
     if (!id || !*id || strlen(id) >= sizeof(Scene3dSimulation::id) || strchr(id, '.') ||
         !scene3d_number(node, "width", 0, &width) || !scene3d_number(node, "height", 0, &height) ||
@@ -3741,7 +3783,7 @@ static bool scene3d_simulation(Scene3dBuild* build, DomElement* node) {
         unsigned length;
     } authored[SCENE_VARIABLE_LIMIT];
     unsigned count = 0;
-    float shape[3] = {width, height, timestep};
+    float shape[] = {width, height, timestep, joint ? 1.0f : 0.0f, float(manual), float(active_rows), float(scatter_points)};
     uint64_t key =
         hash_fnv1a_64_extend(hash_fnv1a_64_extend_cstr(HASH_FNV1A_64_OFFSET_BASIS, id), shape, sizeof(shape));
     for (DomNode* child = node->first_child; child; child = child->next_sibling)
@@ -3752,33 +3794,27 @@ static bool scene3d_simulation(Scene3dBuild* build, DomElement* node) {
             auto& v = authored[count++];
             v.name = scene3d_text(element, "name");
             v.shader = scene3d_text(element, "shader");
-            if (!v.name || !scene3d_shader_name(v.name, true) || !v.shader || !*v.shader ||
+            if (!v.name || !scene3d_shader_name(v.name, true) || (joint ? v.shader != nullptr : !v.shader || !*v.shader) ||
                 !scene3d_numbers(element, "initial", pool, &v.initial, &v.length, records * 4) ||
                 (v.length && v.length != records * 4))
-                return scene3d_fail(
-                    entry, "simulation variable requires a GLSL name, a shader and 4 initial numbers per record");
+                return scene3d_fail(entry, "simulation variable requires a GLSL name, a shader unless the simulation has "
+                                           "one, and 4 initial numbers per record");
             for (unsigned k = 0; k + 1 < count; k++)
                 if (!strcmp(authored[k].name, v.name))
                     return scene3d_fail(entry, "duplicate simulation variable");
-            key = hash_fnv1a_64_extend_cstr(hash_fnv1a_64_extend_cstr(key, v.name), v.shader);
+            key = hash_fnv1a_64_extend_cstr(hash_fnv1a_64_extend_cstr(key, v.name), joint ? "" : v.shader);
             if (v.length)
                 key = hashmap_xxhash3(v.initial, v.length * sizeof(float), key, 0);
         }
-    if (!count)
-        return scene3d_fail(entry, "simulation requires one to four variable children");
-    Scene3dShaderUniform* uniforms;
-    unsigned uniform_count;
-    bool timed = false;
-    if (!scene3d_shader_uniforms(build, node, false, &uniforms, &uniform_count, nullptr))
-        return false;
-    for (unsigned i = 0; i < uniform_count; i++) {
-        timed = timed || (!strcmp(uniforms[i].name, "time") && uniforms[i].length == 1);
-        for (unsigned k = 0; k < count; k++)
-            if (!strcmp(uniforms[i].name, authored[k].name))
-                return scene3d_fail(entry, "simulation uniform repeats a variable name");
-    }
-    if (!timed)
-        return scene3d_fail(entry, "simulation requires a numeric time uniform");
+    if (scatter) key = hash_fnv1a_64_extend_cstr(key, scatter);
+    if (!count || (scatter && count != 1))
+        return scene3d_fail(entry, "simulation requires one to four variable children, one for scatter");
+    if (joint)
+        key = hash_fnv1a_64_extend_cstr(key, joint);
+    for (unsigned k = 0; joint && k < count; k++)
+        for (unsigned j = 0; j < count; j++)
+            if (scene3d_simulation_output_name(authored[j].name, authored[k].name))
+                return scene3d_fail(entry, "simulation variable takes another variable's output name");
     Scene3dSimulation* simulation = nullptr;
     for (unsigned i = 0; i < entry->simulation_count && !simulation; i++)
         if (entry->simulations[i]->key == key && !strcmp(entry->simulations[i]->id, id))
@@ -3792,11 +3828,18 @@ static bool scene3d_simulation(Scene3dBuild* build, DomElement* node) {
         if (!simulation)
             return false;
         str_copy(simulation->id, sizeof(simulation->id), id, strlen(id));
+        simulation->manual = manual;
+        simulation->scatter = scatter != nullptr;
+        simulation->scatter_points = scatter_points;
+        simulation->active_rows = active_rows;
         simulation->key = key;
         simulation->timestep = timestep;
         simulation->width = (unsigned)width;
         simulation->height = (unsigned)height;
         simulation->variable_count = count;
+        const char* names[SCENE_VARIABLE_LIMIT];
+        for (unsigned v = 0; v < count; v++)
+            names[v] = authored[v].name;
         bool made = true;
         for (unsigned v = 0; v < count && made; v++) {
             Scene3dVariable* variable = &simulation->variables[v];
@@ -3806,16 +3849,13 @@ static bool scene3d_simulation(Scene3dBuild* build, DomElement* node) {
                 memcpy(variable->initial, authored[v].initial, records * 4 * sizeof(float));
             for (NativeGlResource& state : variable->state)
                 state = native_gl_float_target(entry->graphics, simulation->width, simulation->height, false, true);
-            // the host declares every variable's sampler, the grid size and the step ahead of the authored body
-            StrBuf* fragment = strbuf_new();
-            strbuf_append_str(fragment, "#version 330 core\nuniform vec2 resolution;\nuniform float delta;\n");
-            for (unsigned k = 0; k < count; k++)
-                strbuf_append_format(fragment, "uniform sampler2D %s;\n", authored[k].name);
-            strbuf_append_str(fragment, "out vec4 fragment_color;\n#line 1\n");
-            strbuf_append_str(fragment, authored[v].shader);
-            variable->program = scene3d_fullscreen_program(entry, fragment->str, "#version 330 core\n");
-            strbuf_free(fragment);
-            made = variable->initial && variable->state[0].id && variable->state[1].id && variable->program.id;
+            if (!joint)
+                variable->program = scene3d_simulation_program(entry, names, count, authored[v].shader, false, scatter);
+            made = variable->initial && variable->state[0].id && variable->state[1].id && (joint || variable->program.id);
+        }
+        if (made && joint) {
+            simulation->program = scene3d_simulation_program(entry, names, count, joint, true);
+            made = simulation->program.id != 0;
         }
         if (!made) {
             char message[2048];
@@ -3827,21 +3867,63 @@ static bool scene3d_simulation(Scene3dBuild* build, DomElement* node) {
     }
     simulation->generation = entry->projection_generation + 1;
     simulation->source = dom_node_ref(node);
+    simulation->uniforms = nullptr;
+    simulation->uniform_count = 0;
+    return true;
+}
+// SH13/SH15: a declared simulation's uniforms. Samplers read textures (data such as rest records) or a
+// variable of any other simulation of the projection, bound at its latest records when each step runs
+// (scene3d_simulations_advance steps them in time order); a simulation reads its own records through its
+// variables' names, never as a sampler.
+static bool scene3d_simulation_bind(Scene3dBuild* build, DomElement* node) {
+    Scene3dEntry* entry = build->entry;
+    const char* id = scene3d_text(node, "id");
+    Scene3dSimulation* simulation = scene3d_simulation_find(build, id, strlen(id));
+    if (!simulation)
+        return scene3d_fail(entry, "simulation was not declared for this projection");
+    const bool joint = simulation->program.id != 0;
+    const unsigned count = simulation->variable_count;
+    Scene3dShaderUniform* uniforms;
+    unsigned uniform_count;
+    bool timed = false;
+    if (!scene3d_shader_uniforms(build, node, true, &uniforms, &uniform_count, nullptr, 1))
+        return false;
+    for (unsigned i = 0; i < uniform_count; i++) {
+        // pictures are drawn with the view, after the simulations have stepped
+        if (uniforms[i].picture)
+            return scene3d_fail(entry, "a simulation cannot sample a picture");
+        if (uniforms[i].simulation == simulation)
+            return scene3d_fail(entry, "shader uniform names no simulation variable");
+        timed = timed || (!strcmp(uniforms[i].name, "time") && uniforms[i].length == 1);
+        for (unsigned k = 0; k < count; k++)
+            if (!strcmp(uniforms[i].name, simulation->variables[k].name) ||
+                (joint && scene3d_simulation_output_name(uniforms[i].name, simulation->variables[k].name)))
+                return scene3d_fail(entry, "simulation uniform repeats a variable or output name");
+    }
+    if (!timed && !simulation->manual)
+        return scene3d_fail(entry, "simulation requires a numeric time uniform");
     simulation->uniforms = uniforms;
     simulation->uniform_count = uniform_count;
-    const char* host[2 + SCENE_VARIABLE_LIMIT] = {"resolution", "delta"};
+    const char* host[3 + SCENE_VARIABLE_LIMIT] = {"resolution", "delta", "step_time"};
     for (unsigned v = 0; v < count; v++)
-        host[2 + v] = simulation->variables[v].name;
-    for (unsigned v = 0; v < count; v++)
-        if (!scene3d_shader_validate(build, uniforms, uniform_count, simulation->variables[v].program, host, 2 + count))
+        host[3 + v] = simulation->variables[v].name;
+    for (unsigned v = 0; v < (joint ? 1 : count); v++)
+        if (!scene3d_shader_validate(build, uniforms, uniform_count,
+                                     joint ? simulation->program : simulation->variables[v].program, host, 3 + count))
             return false;
     return true;
 }
-// simulations come first, so material uniforms can name their variables
+// simulations come before materials, so material uniforms can name their variables; pictures are found
+// before simulations, so a simulation naming one is refused as such (SH13). Every simulation is declared
+// before any binds its uniforms (SH15).
 static bool scene3d_build_simulations(Scene3dBuild* build) {
     for (unsigned i = 0; i < build->definition_count; i++)
         if (scene3d_tag(build->definitions[i].source, "simulation") &&
-            !scene3d_simulation(build, build->definitions[i].source))
+            !scene3d_simulation_declare(build, build->definitions[i].source))
+            return false;
+    for (unsigned i = 0; i < build->definition_count; i++)
+        if (scene3d_tag(build->definitions[i].source, "simulation") &&
+            !scene3d_simulation_bind(build, build->definitions[i].source))
             return false;
     return true;
 }
@@ -3896,19 +3978,38 @@ static void scene3d_simulation_prune(Scene3dEntry* entry) {
     }
     entry->simulation_count = kept;
 }
-// one fixed step: each variable's next records from every variable's current ones
-static bool scene3d_simulation_pass(Scene3dEntry* entry, Scene3dSimulation* simulation) {
+// one fixed step: each variable's next records from every variable's current ones, one pass per variable
+// or (SH12) one pass writing them all
+static bool scene3d_simulation_pass(Scene3dEntry* entry, Scene3dSimulation* simulation, unsigned records = 0) {
     NativeGlContext* graphics = entry->graphics;
     unsigned next = 1 - simulation->current;
     float resolution[2] = {(float)simulation->width, (float)simulation->height}, delta = (float)simulation->timestep;
-    for (unsigned v = 0; v < simulation->variable_count; v++) {
-        NativeGlResource program = simulation->variables[v].program;
-        if (!native_gl_begin_region(graphics, simulation->variables[v].state[next], 0, 0, simulation->width,
-                                    simulation->height, nullptr) ||
-            !scene3d_uniform(entry, program, "resolution", resolution, 2, 1) ||
-            !scene3d_uniform(entry, program, "delta", &delta, 1, 1))
+    // SH14: several steps of one frame share its uniforms, so each learns the time it reaches from the host
+    float step_time = (float)(simulation->clock + simulation->timestep);
+    bool joint = simulation->program.id != 0;
+    NativeGlResource outputs[SCENE_VARIABLE_LIMIT];
+    for (unsigned v = 0; v < simulation->variable_count; v++)
+        outputs[v] = simulation->variables[v].state[next];
+    for (unsigned v = 0; v < (joint ? 1 : simulation->variable_count); v++) {
+        NativeGlResource program = joint ? simulation->program : simulation->variables[v].program;
+        const float zero[4] = {};
+        unsigned rows = simulation->active_rows ? (records + simulation->width - 1) / simulation->width : 0;
+        bool begun = joint ? native_gl_begin_records(graphics, outputs, simulation->variable_count, rows)
+                           : native_gl_begin_region(graphics, outputs[v], 0, 0, simulation->width, simulation->height, simulation->scatter ? zero : nullptr);
+        if (!begun || !scene3d_uniform(entry, program, "resolution", resolution, 2, 1) ||
+            !scene3d_uniform(entry, program, "delta", &delta, 1, 1) ||
+            !scene3d_uniform(entry, program, "step_time", &step_time, 1, 1))
             return false;
         NativeGlDraw draw = {program, entry->fullscreen_triangle, 3, 1, false, false, 2, false};
+        if (simulation->scatter) {
+            if (simulation->scatter_points) {
+                draw.mode = NATIVE_GL_DRAW_POINTS;
+                draw.count = 1;
+            }
+            draw.depth_test = false;
+            draw.instances = records;
+            draw.transparent = draw.additive = true;
+        }
         if (!scene3d_bind_uniforms(entry, program, simulation->uniforms, simulation->uniform_count, &draw))
             return false;
         for (unsigned k = 0; k < simulation->variable_count; k++) {
@@ -3923,16 +4024,78 @@ static bool scene3d_simulation_pass(Scene3dEntry* entry, Scene3dSimulation* simu
     entry->stats.simulation_steps++;
     return true;
 }
-// SH5: each simulation advances in fixed steps up to its `time` uniform; time going back restarts it
+
+static Scene3dSimulation* scene3d_manual_simulation(Scene3dEntry* entry, const char* id) {
+    for (unsigned i = 0; i < entry->simulation_count; ++i) {
+        auto* sim = entry->simulations[i];
+        if (sim->manual && sim->started && sim->generation == entry->projection_generation && !strcmp(sim->id, id))
+            return sim;
+    }
+    return nullptr;
+}
+
+bool scene3d_control_steps(Scene3dEntry* entry, const char* const* passes, unsigned pass_count,
+                           unsigned iterations, unsigned records) {
+    if (!pass_count || pass_count > SCENE_SIMULATION_LIMIT || !iterations || iterations > SCENE_SIMULATION_STEPS ||
+        !records || records > 65536) return false;
+    Scene3dSimulation* pipeline[SCENE_SIMULATION_LIMIT];
+    for (unsigned i = 0; i < pass_count; ++i) {
+        pipeline[i] = scene3d_manual_simulation(entry, passes[i]);
+        if (!pipeline[i] || (pipeline[i]->active_rows && records > pipeline[i]->width * pipeline[i]->height))
+            return false;
+    }
+    NativeGlCurrent current(entry->graphics);
+    for (unsigned step = 0; step < iterations; ++step)
+        for (unsigned i = 0; i < pass_count; ++i) {
+            if (!scene3d_simulation_pass(entry, pipeline[i], records)) return false;
+            pipeline[i]->clock += pipeline[i]->timestep;
+        }
+    ++entry->driven_revision;
+    return true;
+}
+
+bool scene3d_control_records(Scene3dEntry* entry, const char* id, const char* field, unsigned first,
+                             unsigned count, float* values, bool write) {
+    auto* sim = scene3d_manual_simulation(entry, id);
+    if (!sim || first > sim->width * sim->height || count > sim->width * sim->height - first) return false;
+    for (unsigned i = 0; i < sim->variable_count; ++i) {
+        auto& var = sim->variables[i];
+        if (strcmp(var.name, field)) continue;
+        NativeGlCurrent current(entry->graphics);
+        auto target = var.state[sim->current];
+        while (count) {
+            unsigned x = first % sim->width, y = first / sim->width;
+            unsigned width = count < sim->width - x ? count : sim->width - x;
+            unsigned height = width == sim->width ? count / width : 1;
+            size_t lanes = 4u * width * height;
+            bool ok = write ? native_gl_float_target_update_region(entry->graphics, target, x, y, width, height, values, lanes)
+                            : native_gl_float_target_read(entry->graphics, target, x, y, width, height, values, lanes);
+            if (!ok) return false;
+            first += width * height;
+            count -= width * height;
+            values += lanes;
+        }
+        if (write) ++entry->driven_revision;
+        return true;
+    }
+    return false;
+}
+
+// SH5: each simulation advances in fixed steps up to its `time` uniform; time going back restarts it.
+// SH15: the steps of all simulations run in time order: the step that ends first goes first, and of steps
+// ending together (within a microsecond) the earlier declared simulation's. A simulation sampling another
+// thus reads it as of its own step: a coupled pair with one timestep alternates step by step.
 static bool scene3d_simulations_advance(Scene3dEntry* entry) {
+    double now[SCENE_SIMULATION_LIMIT];
+    unsigned steps[SCENE_SIMULATION_LIMIT] = {};
     for (unsigned i = 0; i < entry->simulation_count; i++) {
         Scene3dSimulation* simulation = entry->simulations[i];
-        double now = 0;
+        now[i] = 0;
         for (unsigned u = 0; u < simulation->uniform_count; u++)
             if (!strcmp(simulation->uniforms[u].name, "time"))
-                now = simulation->uniforms[u].values[0];
+                now[i] = simulation->uniforms[u].values[0];
         // the clock may lead `now` by the step tolerance; only a real rewind restarts
-        if (!simulation->started || now + 1e-3 < simulation->clock) {
+        if (!simulation->started || (!simulation->manual && now[i] + 1e-3 < simulation->clock)) {
             for (unsigned v = 0; v < simulation->variable_count; v++)
                 if (!native_gl_float_target_update(entry->graphics, simulation->variables[v].state[simulation->current],
                                                    simulation->variables[v].initial))
@@ -3940,16 +4103,32 @@ static bool scene3d_simulations_advance(Scene3dEntry* entry) {
             simulation->clock = 0;
             simulation->started = true;
         }
-        unsigned steps = 0;
-        while (simulation->clock + simulation->timestep <= now + 1e-4 && steps < SCENE_SIMULATION_STEPS) {
-            if (!scene3d_simulation_pass(entry, simulation))
-                return false;
-            simulation->clock += simulation->timestep;
-            steps++;
+    }
+    for (;;) {
+        Scene3dSimulation* next = nullptr;
+        unsigned chosen = 0;
+        for (unsigned i = 0; i < entry->simulation_count; i++) {
+            Scene3dSimulation* simulation = entry->simulations[i];
+            if (simulation->manual) continue;
+            double end = simulation->clock + simulation->timestep;
+            if (end <= now[i] + 1e-4 && steps[i] < SCENE_SIMULATION_STEPS &&
+                (!next || end < next->clock + next->timestep - 1e-6)) {
+                next = simulation;
+                chosen = i;
+            }
         }
-        // far behind after a long seek: resynchronize rather than stall the frame
-        if (simulation->clock + simulation->timestep <= now)
-            simulation->clock = now;
+        if (!next)
+            break;
+        if (!scene3d_simulation_pass(entry, next))
+            return false;
+        next->clock += next->timestep;
+        steps[chosen]++;
+    }
+    // far behind after a long seek: resynchronize rather than stall the frame
+    for (unsigned i = 0; i < entry->simulation_count; i++) {
+        Scene3dSimulation* simulation = entry->simulations[i];
+        if (!simulation->manual && simulation->clock + simulation->timestep <= now[i])
+            simulation->clock = now[i];
     }
     return true;
 }
@@ -10154,7 +10333,7 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
     build.environment = scene3d_text(root, "environment");
     bool valid = scene3d_read_appearance(entry, root) &&
                  scene3d_index_definitions(&build) && scene3d_index_branches(&build, scan) &&
-                 scene3d_build_simulations(&build) && scene3d_find_pictures(&build, root, false) &&
+                 scene3d_find_pictures(&build, root, false) && scene3d_build_simulations(&build) &&
                  scene3d_build_effects(&build);
     if (valid && build.model_thumbnail) scene3d_plan_thumbnail(&build, aspect, pixel_width, pixel_height);
     if (valid) valid = scene3d_project_node(&build, root);
