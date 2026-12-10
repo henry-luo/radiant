@@ -200,6 +200,9 @@ bool native_gl_begin_layer(NativeGlContext* context, NativeGlResource target, un
 // full mip chain, sampled trilinearly once native_gl_float_target_mipmaps fills it.
 NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width, unsigned height, bool depth,
     bool exact = false, bool mipmaps = false);
+// manual simulation storage with one, two or four 32-bit lanes per texel.
+NativeGlResource native_gl_field_target(NativeGlContext* context, unsigned width, unsigned height, unsigned channels, bool linear);
+void native_gl_configure_scene_budget(NativeGlContext* context);
 // Rebuild a mipmapped float target's smaller levels from its first.
 bool native_gl_float_target_mipmaps(NativeGlContext* context, NativeGlResource target);
 // `exact` targets hold RGBA32F records sampled nearest (GPU simulation state); this replaces

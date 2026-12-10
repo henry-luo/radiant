@@ -224,6 +224,7 @@ struct NativeGlSlot {
 
 struct NativeGlContext {
     NativeGlStats stats;
+    size_t byte_limit;
     char diagnostic[2048];
     bool lost;
     uint32_t webgl_errors;
@@ -331,8 +332,8 @@ static GLint native_gl_uniform_location(NativeGlContext* context, const NativeGl
 }
 
 static NativeGlSlot* native_gl_allocate(NativeGlContext* context, NativeGlKind kind, size_t bytes) {
-    if (!context || context->lost || bytes > GL_BYTE_LIMIT - context->stats.allocated_bytes) {
-        log_error("scene3d graphics budget: requested %zu bytes with %zu of %zu already allocated",bytes,context?context->stats.allocated_bytes:0,GL_BYTE_LIMIT);
+    if (!context || context->lost || bytes > context->byte_limit - context->stats.allocated_bytes) {
+        log_error("scene3d graphics budget: requested %zu bytes with %zu of %zu already allocated",bytes,context?context->stats.allocated_bytes:0,context?context->byte_limit:0);
         native_gl_error(context, "resource byte quota exceeded"); return nullptr;
     }
     // sequential scene uploads already fill the preceding slots; releases reopen the first gap.
@@ -434,6 +435,7 @@ static NativeGlContext* native_gl_context_alloc(unsigned slot_count = GL_RESOURC
     context->thread = pthread_self();
     context->stats.generation = native_gl_id();
     native_gl_track(context, true);
+    context->byte_limit = GL_BYTE_LIMIT;
     return context;
 }
 #endif
@@ -460,6 +462,16 @@ void native_gl_core_profile_hints(void) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
 #endif
 #endif
+}
+
+// only the host may raise the default budget for a scene with large simulation fields.
+void native_gl_configure_scene_budget(NativeGlContext* context) {
+    const char* text = getenv("RADIANT_SCENE_GPU_MIB");
+    if (!context || !text || !*text) return;
+    char* end = nullptr;
+    long mib = strtol(text, &end, 10);
+    if (end && !*end && mib >= 512 && mib <= 4096)
+        context->byte_limit = (size_t)mib * 1024 * 1024;
 }
 
 NativeGlContext* native_gl_create(bool enabled, char* diagnostic, size_t capacity, void* share_window,
@@ -1457,8 +1469,8 @@ NativeGlResource native_gl_cube_target(NativeGlContext* context, unsigned size, 
     return {};
 }
 
-NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width, unsigned height, bool depth, bool exact,
-                                        bool mipmaps) {
+static NativeGlResource native_gl_float_storage(NativeGlContext* context, unsigned width, unsigned height, bool depth,
+                                                bool exact, bool mipmaps, unsigned channels, bool linear) {
 #ifdef NATIVE_GL_ENABLED
     NativeGlScope scope(context);
     if (!scope.valid || !width || !height || width > GL_DIMENSION_LIMIT || height > GL_DIMENSION_LIMIT || (exact && mipmaps)) {
@@ -1468,15 +1480,16 @@ NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width
     if (mipmaps) while ((width >> levels) || (height >> levels)) levels++;
     // a mip chain adds a third to the first level
     size_t texels = (size_t)width * height * (mipmaps ? 4 : 3) / 3;
-    NativeGlSlot* slot = native_gl_allocate(context, NATIVE_GL_TARGET, texels * (exact ? 16u : 8u) + (size_t)width * height * (depth ? 4u : 0u));
+    NativeGlSlot* slot = native_gl_allocate(context, NATIVE_GL_TARGET, texels * channels * (exact ? 4u : 2u) + (size_t)width * height * (depth ? 4u : 0u));
     if (!slot) return {};
     slot->width = width; slot->height = height; slot->samples = 1; slot->levels = levels; slot->layered = NATIVE_GL_LAYERS_FLOAT;
     NativeGlFunctions& gl = context->gl;
-    GLenum filter = exact ? GL_NEAREST : GL_LINEAR;
+    GLenum format = channels == 1 ? GL_R32F : channels == 2 ? GL_RG32F : exact ? GL_RGBA32F : GL_RGBA16F;
+    GLenum filter = linear ? GL_LINEAR : GL_NEAREST;
     gl.GenTextures(1, &slot->texture); gl.BindTexture(GL_TEXTURE_2D, slot->texture);
     for (unsigned level = 0; level < levels; level++) {
         unsigned w = width >> level, h = height >> level;
-        gl.TexImage2D(GL_TEXTURE_2D, level, exact ? GL_RGBA32F : GL_RGBA16F, w ? w : 1, h ? h : 1, 0, GL_RGBA, GL_FLOAT,
+        gl.TexImage2D(GL_TEXTURE_2D, level, format, w ? w : 1, h ? h : 1, 0, GL_RGBA, GL_FLOAT,
                       nullptr);
     }
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
@@ -1497,6 +1510,14 @@ NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width
     return {};
 }
 
+NativeGlResource native_gl_field_target(NativeGlContext* context, unsigned width, unsigned height, unsigned channels, bool linear) {
+    if (channels != 1 && channels != 2 && channels != 4) return {};
+    return native_gl_float_storage(context, width, height, false, true, false, channels, linear);
+}
+NativeGlResource native_gl_float_target(NativeGlContext* context, unsigned width, unsigned height, bool depth, bool exact,
+                                        bool mipmaps) {
+    return native_gl_float_storage(context, width, height, depth, exact, mipmaps, 4, !exact);
+}
 bool native_gl_float_target_mipmaps(NativeGlContext* context, NativeGlResource target) {
 #ifdef NATIVE_GL_ENABLED
     NativeGlScope scope(context);
@@ -2025,7 +2046,7 @@ static GLenum webgl_texture_binding(GLenum target) {
     }
 }
 static bool webgl_resize_bytes(NativeGlContext* context, NativeGlSlot* slot, size_t bytes) {
-    if (bytes > GL_BYTE_LIMIT - (context->stats.allocated_bytes - slot->bytes)) {
+    if (bytes > context->byte_limit - (context->stats.allocated_bytes - slot->bytes)) {
         native_gl_webgl_error(context, GL_OUT_OF_MEMORY); return false;
     }
     context->stats.allocated_bytes = context->stats.allocated_bytes - slot->bytes + bytes;

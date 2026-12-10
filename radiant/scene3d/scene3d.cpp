@@ -218,7 +218,7 @@ struct Scene3dVariable {
 // structure (`key`) is unchanged, so uniform-only re-renders keep its state. `uniforms` and `source`
 // are refreshed by every projection that still declares it.
 struct Scene3dSimulation {
-    bool manual, scatter, scatter_points, active_rows;
+    bool manual, scatter, scatter_points, active_rows, scratch;
     char id[128];
     uint64_t key, generation;
     unsigned width, height, variable_count, current; // state[current] holds the latest records
@@ -244,6 +244,7 @@ struct Scene3dEffect {
     Scene3dEffectKind kind;
     bool display, unreal_bloom;
     bool depth_input, shadow_input, half_input[2];
+    bool sample_sequence; // average independent samples using the main history targets in one redraw
     bool history_input; // reads its own previous output, the previous depth and camera (temporal filters)
     int half_target; // -1 is the main chain; 0/1 are independent half-size outputs
     NativeGlResource program;
@@ -549,6 +550,7 @@ struct Scene3dProjection {
     Scene3dMatrix camera_world;
     Scene3dEffect effects[SCENE_EFFECT_LIMIT];
     unsigned effect_count, linear_effects, display_effects;
+    bool background_input; // composite the authored backdrop into the HDR input before linear effects
     Scene3dVec camera_target, camera_up;
     bool camera_found;
     float fov, near_plane, far_plane, aspect, view_height;
@@ -656,7 +658,8 @@ struct Scene3dEntry {
     double shadow_times[SCENE_SHADOW_LIMIT];
     Scene3dShaderProgram* shader_programs;
     size_t shader_program_count, shader_program_capacity;
-    Scene3dSimulation* simulations[SCENE_SIMULATION_LIMIT];
+    // Old and replacement fields coexist until the new projection commits.
+    Scene3dSimulation* simulations[2 * SCENE_SIMULATION_LIMIT];
     unsigned simulation_count;
     NativeGlResource fullscreen_buffer, fullscreen_triangle; // one full-screen triangle for every pass
     NativeGlResource skeleton_program, skeleton_buffer, skeleton_vertices;
@@ -1564,7 +1567,7 @@ static bool scene3d_shader_name(const char* name, unsigned space = 0) {
         "scene_depth", "scene_depth_size", "scene_projection", "scene_inv_projection", "scene_camera_world",
         "scene_camera_position", "scene_half_a", "scene_half_b", "scene_shadow_map", "scene_shadow_matrix",
         "scene_shadow_params", "scene_shadow_size", "scene_shadow_active", "scene_view", "scene_history",
-        "scene_history_valid", "scene_previous_depth", "scene_previous_projection",
+        "scene_history_valid", "scene_sample_index", "scene_previous_depth", "scene_previous_projection",
         "scene_previous_inv_projection", "scene_previous_view", "scene_previous_camera_world"};
     size_t length = name ? strlen(name) : 0;
     if (!length || length >= SCENE_SHADER_NAME_LIMIT || !strncmp(name, "gl_", 3) || isdigit((unsigned char)name[0]))
@@ -3258,7 +3261,7 @@ static bool scene3d_shader_validate(Scene3dBuild* build, Scene3dShaderUniform* u
             unsigned expected = !strcmp(name, "scene_depth") ? 0x9108 :
                                 !strcmp(name, "scene_half_a") || !strcmp(name, "scene_half_b") ||
                                 !strcmp(name, "scene_history") || !strcmp(name, "scene_previous_depth") ? SCENE_GL_SAMPLER_2D :
-                                !strcmp(name, "scene_history_valid") ? SCENE_GL_FLOAT :
+                                (!strcmp(name, "scene_history_valid") || !strcmp(name, "scene_sample_index")) ? SCENE_GL_FLOAT :
                                 !strcmp(name, "scene_depth_size") ? SCENE_GL_VEC2 :
                                 !strcmp(name, "scene_camera_position") ? SCENE_GL_VEC3 : SCENE_GL_MAT4;
             if (type != expected || size != 1) {
@@ -3526,6 +3529,7 @@ static bool scene3d_graphics_prepare(Scene3dEntry *entry, UiContext *ui, bool st
         // an offscreen model has no page compositor and needs only the scene's own context.
         if (!radiant_platform_init(true)) return scene3d_fail(entry, "native graphics host unavailable");
         entry->graphics = native_gl_create(true, entry->diagnostic, sizeof(entry->diagnostic), nullptr, scene_resource_slots);
+        native_gl_configure_scene_budget(entry->graphics);
         return entry->graphics != nullptr;
     }
     if (ui && ui->export_native_graphics && !ui_context_enable_native_graphics(ui)) {
@@ -3535,6 +3539,7 @@ static bool scene3d_graphics_prepare(Scene3dEntry *entry, UiContext *ui, bool st
     // the window presenter's share group lets it composite the scene's published target (Q7)
     entry->graphics = native_gl_create(ui && ui->window, entry->diagnostic, sizeof(entry->diagnostic),
                                        ui ? ui->window : nullptr, scene_resource_slots);
+    native_gl_configure_scene_budget(entry->graphics);
     return entry->graphics != nullptr;
 }
 // the particle owner can allocate/recover device state before the first scene projection.
@@ -3632,7 +3637,10 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 else if (!strcmp(target, "b")) effect->half_target = 1;
                 else return scene3d_fail(entry, "postprocessing half-target must be a or b");
             }
-            if (!scene3d_flag(node, "depth-input", false, &effect->depth_input) ||
+            bool background_input;
+            if (!scene3d_flag(node, "sample-sequence", false, &effect->sample_sequence) ||
+                !scene3d_flag(node, "background-input", false, &background_input) ||
+                !scene3d_flag(node, "depth-input", false, &effect->depth_input) ||
                 !scene3d_flag(node, "shadow-input", false, &effect->shadow_input) ||
                 !scene3d_flag(node, "half-a-input", false, &effect->half_input[0]) ||
                 !scene3d_flag(node, "half-b-input", false, &effect->half_input[1]) ||
@@ -3640,8 +3648,11 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 return scene3d_fail(entry, "postprocessing inputs must be boolean");
             unsigned inputs = (effect->half_input[0] ? 1u : 0u) | (effect->half_input[1] ? 2u : 0u);
             if ((effect->kind != SCENE_EFFECT_SHADER || effect->display) &&
-                (effect->half_target >= 0 || effect->depth_input || effect->shadow_input || effect->history_input || inputs))
+                (effect->half_target >= 0 || effect->depth_input || effect->shadow_input || effect->history_input || background_input || inputs))
                 return scene3d_fail(entry, "postprocessing inputs require a linear shader effect");
+            if (effect->sample_sequence && (!effect->history_input || effect->half_target >= 0))
+                return scene3d_fail(entry, "a sample sequence requires main-chain shader history");
+            p->background_input |= background_input;
             // one retained history per target: the main chain's color, or a half target that effect alone
             // writes (so its previous content is its own last output)
             unsigned slot = effect->half_target >= 0 ? 2u << effect->half_target : 1u,
@@ -3687,13 +3698,14 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
             effect->program = scene3d_cached_program(entry, vertex->str, fragment->str, "shader effect");
             strbuf_free(vertex);
             strbuf_free(fragment);
-            const char* host[32] = {"color_input", "resolution"};
+            const char* host[40] = {"color_input", "resolution"};
             unsigned host_count = 2;
             if (effect->depth_input) {
                 const char* depth[] = {"scene_depth", "scene_depth_size", "scene_projection", "scene_inv_projection",
                                        "scene_camera_world", "scene_camera_position", "scene_view"};
                 for (const char* name : depth) host[host_count++] = name;
             }
+            if (effect->sample_sequence) host[host_count++] = "scene_sample_index";
             if (effect->history_input) {
                 const char* previous[] = {"scene_history", "scene_history_valid", "scene_previous_depth",
                                           "scene_previous_projection", "scene_previous_inv_projection",
@@ -3735,10 +3747,10 @@ static bool scene3d_simulation_output_name(const char* name, const char* variabl
 // step reaches ahead of the authored body; a variable's own shader writes `fragment_color`, a joint
 // shader (SH12) `next_<name>` for each variable
 static NativeGlResource scene3d_simulation_program(Scene3dEntry* entry, const char* const* names, unsigned count,
-                                                   const char* shader, bool joint, const char* vertex = nullptr) {
+                                                   const char* shader, bool joint, bool scratch, const char* vertex = nullptr) {
     StrBuf* fragment = strbuf_new();
     strbuf_append_str(fragment, "#version 330 core\nuniform vec2 resolution;\nuniform float delta, step_time;\n");
-    for (unsigned k = 0; k < count; k++)
+    for (unsigned k = 0; !scratch && k < count; k++)
         strbuf_append_format(fragment, "uniform sampler2D %s;\n", names[k]);
     for (unsigned k = 0; joint && k < count; k++)
         strbuf_append_format(fragment, "layout(location = %u) out vec4 next_%s;\n", k, names[k]);
@@ -3768,22 +3780,27 @@ static bool scene3d_simulation_declare(Scene3dBuild* build, DomElement* node) {
         !scene3d_flag(node, "scatter-points", false, &scatter_points) || (scatter_points && !scatter) ||
         (scatter && (!manual || joint)) || (active_rows && (!manual || !joint)))
         return scene3d_fail(entry, "manual scatter needs a variable shader, active rows need a joint shader");
+    bool field_grid, scratch, linear;
+    if (!scene3d_flag(node, "field-grid", false, &field_grid) ||
+        !scene3d_flag(node, "linear-filter", false, &linear) ||
+        !scene3d_flag(node, "scratch", false, &scratch) || ((field_grid || scratch) && (!manual || scatter || active_rows)))
+        return scene3d_fail(entry, "field-grid and scratch require a manual full-grid simulation");
     float width, height, timestep;
     if (!id || !*id || strlen(id) >= sizeof(Scene3dSimulation::id) || strchr(id, '.') ||
         !scene3d_number(node, "width", 0, &width) || !scene3d_number(node, "height", 0, &height) ||
         !scene3d_number(node, "timestep", 1.0f / 60, &timestep) || width < 1 || height < 1 || floorf(width) != width ||
-        floorf(height) != height || width * height > SCENE_SIMULATION_RECORDS || !(timestep > 0 && timestep <= 1))
+        floorf(height) != height || (field_grid ? width > 4096 || height > 4096 : width * height > SCENE_SIMULATION_RECORDS) || !(timestep > 0 && timestep <= 1))
         return scene3d_fail(
             entry,
-            "simulation requires an ID without dots, at most 262144 width × height records and a timestep in (0, 1]");
+            "simulation requires a valid ID and timestep and dimensions within its grid profile");
     unsigned records = (unsigned)(width * height);
     struct {
         const char *name, *shader;
         float* initial;
-        unsigned length;
+        unsigned length, channels;
     } authored[SCENE_VARIABLE_LIMIT];
     unsigned count = 0;
-    float shape[] = {width, height, timestep, joint ? 1.0f : 0.0f, float(manual), float(active_rows), float(scatter_points)};
+    float shape[] = {width, height, timestep, joint ? 1.0f : 0.0f, float(manual), float(active_rows), float(scatter_points), float(scratch), float(field_grid), float(linear)};
     uint64_t key =
         hash_fnv1a_64_extend(hash_fnv1a_64_extend_cstr(HASH_FNV1A_64_OFFSET_BASIS, id), shape, sizeof(shape));
     for (DomNode* child = node->first_child; child; child = child->next_sibling)
@@ -3792,6 +3809,11 @@ static bool scene3d_simulation_declare(Scene3dBuild* build, DomElement* node) {
             if (!scene3d_tag(element, "variable") || count >= SCENE_VARIABLE_LIMIT || element->first_child)
                 return scene3d_fail(entry, "simulation requires one to four variable children");
             auto& v = authored[count++];
+            const char* format = scene3d_text(element, "format");
+            v.channels = !format || !strcmp(format,"rgba32f") ? 4 : !strcmp(format,"rg32f") ? 2 : !strcmp(format,"r32f") ? 1 : 0;
+            if (!v.channels || (field_grid && scene3d_present(element,"initial")))
+                return scene3d_fail(entry,"large fields initialize on GPU and require a supported float format");
+            key = hash_fnv1a_64_extend(key, &v.channels, sizeof(v.channels));
             v.name = scene3d_text(element, "name");
             v.shader = scene3d_text(element, "shader");
             if (!v.name || !scene3d_shader_name(v.name, true) || (joint ? v.shader != nullptr : !v.shader || !*v.shader) ||
@@ -3820,7 +3842,7 @@ static bool scene3d_simulation_declare(Scene3dBuild* build, DomElement* node) {
         if (entry->simulations[i]->key == key && !strcmp(entry->simulations[i]->id, id))
             simulation = entry->simulations[i];
     if (!simulation) {
-        if (entry->simulation_count >= SCENE_SIMULATION_LIMIT)
+        if (entry->simulation_count >= sizeof(entry->simulations) / sizeof(entry->simulations[0]))
             return scene3d_fail(entry, "simulation quota exceeded");
         if (!scene3d_fullscreen(entry))
             return false;
@@ -3829,6 +3851,7 @@ static bool scene3d_simulation_declare(Scene3dBuild* build, DomElement* node) {
             return false;
         str_copy(simulation->id, sizeof(simulation->id), id, strlen(id));
         simulation->manual = manual;
+        simulation->scratch = scratch;
         simulation->scatter = scatter != nullptr;
         simulation->scatter_points = scatter_points;
         simulation->active_rows = active_rows;
@@ -3844,17 +3867,19 @@ static bool scene3d_simulation_declare(Scene3dBuild* build, DomElement* node) {
         for (unsigned v = 0; v < count && made; v++) {
             Scene3dVariable* variable = &simulation->variables[v];
             str_copy(variable->name, sizeof(variable->name), authored[v].name, strlen(authored[v].name));
-            variable->initial = (float*)mem_calloc(records * 4, sizeof(float), MEM_CAT_RENDER);
-            if (variable->initial && authored[v].length)
+            if (authored[v].length) {
+                variable->initial = (float*)mem_alloc(records * 4 * sizeof(float), MEM_CAT_RENDER);
+                if (!variable->initial) { made = false; break; }
                 memcpy(variable->initial, authored[v].initial, records * 4 * sizeof(float));
-            for (NativeGlResource& state : variable->state)
-                state = native_gl_float_target(entry->graphics, simulation->width, simulation->height, false, true);
+            }
+            for (unsigned side = 0; side < (scratch ? 1u : 2u); side++)
+                variable->state[side] = native_gl_field_target(entry->graphics, simulation->width, simulation->height, authored[v].channels, linear);
             if (!joint)
-                variable->program = scene3d_simulation_program(entry, names, count, authored[v].shader, false, scatter);
-            made = variable->initial && variable->state[0].id && variable->state[1].id && (joint || variable->program.id);
+                variable->program = scene3d_simulation_program(entry, names, count, authored[v].shader, false, scratch, scatter);
+            made = variable->state[0].id && (scratch || variable->state[1].id) && (joint || variable->program.id);
         }
         if (made && joint) {
-            simulation->program = scene3d_simulation_program(entry, names, count, joint, true);
+            simulation->program = scene3d_simulation_program(entry, names, count, joint, true, scratch);
             made = simulation->program.id != 0;
         }
         if (!made) {
@@ -3909,7 +3934,7 @@ static bool scene3d_simulation_bind(Scene3dBuild* build, DomElement* node) {
         host[3 + v] = simulation->variables[v].name;
     for (unsigned v = 0; v < (joint ? 1 : count); v++)
         if (!scene3d_shader_validate(build, uniforms, uniform_count,
-                                     joint ? simulation->program : simulation->variables[v].program, host, 3 + count))
+                                     joint ? simulation->program : simulation->variables[v].program, host, 3 + (simulation->scratch ? 0 : count)))
             return false;
     return true;
 }
@@ -3917,10 +3942,15 @@ static bool scene3d_simulation_bind(Scene3dBuild* build, DomElement* node) {
 // before simulations, so a simulation naming one is refused as such (SH13). Every simulation is declared
 // before any binds its uniforms (SH15).
 static bool scene3d_build_simulations(Scene3dBuild* build) {
-    for (unsigned i = 0; i < build->definition_count; i++)
-        if (scene3d_tag(build->definitions[i].source, "simulation") &&
-            !scene3d_simulation_declare(build, build->definitions[i].source))
+    unsigned requested = 0;
+    for (unsigned i = 0; i < build->definition_count; i++) {
+        if (!scene3d_tag(build->definitions[i].source, "simulation"))
+            continue;
+        if (++requested > SCENE_SIMULATION_LIMIT)
+            return scene3d_fail(build->entry, "simulation quota exceeded");
+        if (!scene3d_simulation_declare(build, build->definitions[i].source))
             return false;
+    }
     for (unsigned i = 0; i < build->definition_count; i++)
         if (scene3d_tag(build->definitions[i].source, "simulation") &&
             !scene3d_simulation_bind(build, build->definitions[i].source))
@@ -3982,7 +4012,7 @@ static void scene3d_simulation_prune(Scene3dEntry* entry) {
 // or (SH12) one pass writing them all
 static bool scene3d_simulation_pass(Scene3dEntry* entry, Scene3dSimulation* simulation, unsigned records = 0) {
     NativeGlContext* graphics = entry->graphics;
-    unsigned next = 1 - simulation->current;
+    unsigned next = simulation->scratch ? 0 : 1 - simulation->current;
     float resolution[2] = {(float)simulation->width, (float)simulation->height}, delta = (float)simulation->timestep;
     // SH14: several steps of one frame share its uniforms, so each learns the time it reaches from the host
     float step_time = (float)(simulation->clock + simulation->timestep);
@@ -4012,7 +4042,7 @@ static bool scene3d_simulation_pass(Scene3dEntry* entry, Scene3dSimulation* simu
         }
         if (!scene3d_bind_uniforms(entry, program, simulation->uniforms, simulation->uniform_count, &draw))
             return false;
-        for (unsigned k = 0; k < simulation->variable_count; k++) {
+        for (unsigned k = 0; !simulation->scratch && k < simulation->variable_count; k++) {
             const Scene3dVariable* variable = &simulation->variables[k];
             draw.bindings[draw.binding_count++] = {variable->name, variable->state[simulation->current],
                                                    NATIVE_GL_BIND_FLOAT};
@@ -4096,10 +4126,14 @@ static bool scene3d_simulations_advance(Scene3dEntry* entry) {
                 now[i] = simulation->uniforms[u].values[0];
         // the clock may lead `now` by the step tolerance; only a real rewind restarts
         if (!simulation->started || (!simulation->manual && now[i] + 1e-3 < simulation->clock)) {
-            for (unsigned v = 0; v < simulation->variable_count; v++)
-                if (!native_gl_float_target_update(entry->graphics, simulation->variables[v].state[simulation->current],
-                                                   simulation->variables[v].initial))
+            for (unsigned v = 0; v < simulation->variable_count; v++) {
+                const Scene3dVariable& var = simulation->variables[v];
+                NativeGlResource target = var.state[simulation->current];
+                const float clear[4] = {};
+                if (!(var.initial ? native_gl_float_target_update(entry->graphics, target, var.initial) :
+                      native_gl_begin_region(entry->graphics, target, 0, 0, simulation->width, simulation->height, clear)))
                     return false;
+            }
             simulation->clock = 0;
             simulation->started = true;
         }
@@ -10301,6 +10335,7 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
     entry->diagnostic[0] = 0;
     // failed attempts must not mark unused programs as members of the next committed projection.
     size_t retained_programs = entry->shader_program_count;
+    unsigned retained_simulations = entry->simulation_count;
     for (auto* choice = entry->lod_choices; choice; choice = choice->next)
         choice->used = false;
     for (size_t i = 0; i < retained_programs; i++)
@@ -10356,7 +10391,11 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
     if (valid && build.environment && !p->environment.address)
         valid = scene3d_fail(entry, "scene environment names no environment element");
     if (!valid) {
-        // roll back programs created by this attempt; retain the previously committed source cache.
+        // roll back allocations made by this attempt, including any large scratch fields.
+        while (entry->simulation_count > retained_simulations)
+            scene3d_simulation_release(entry->graphics, entry->simulations[--entry->simulation_count]);
+        for (unsigned i = 0; i < retained_simulations; i++)
+            entry->simulations[i]->generation = entry->projection_generation;
         while (entry->shader_program_count > retained_programs)
             native_gl_release(entry->graphics, entry->shader_programs[--entry->shader_program_count].program);
         if (!entry->diagnostic[0])
@@ -12004,7 +12043,7 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
                               NativeGlBindingKind input_kind, NativeGlResource output, unsigned width, unsigned height,
                               bool display, Scene3dEffect* effect = nullptr, NativeGlResource glow = {},
                               bool counted = true, const Scene3dPass* pass = nullptr,
-                              const NativeGlResource (*bloom)[2] = nullptr) {
+                              const NativeGlResource (*bloom)[2] = nullptr, NativeGlResource sample_previous = {}) {
     const float clear[4] = {0, 0, 0, 0};
     float resolution[2] = {(float)width, (float)height};
     if (!program.id || !scene3d_fullscreen(entry) ||
@@ -12064,7 +12103,7 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
         // targets, a new program or a lost context
         unsigned previous = entry->post_history_index;
         int half = effect->half_target;
-        NativeGlResource history = half >= 0 ? entry->post_aux[half] : entry->post_history[previous];
+        NativeGlResource history = sample_previous.id ? sample_previous : half >= 0 ? entry->post_aux[half] : entry->post_history[previous];
         bool own = half >= 0 ? entry->post_aux_history_valid[half] && entry->post_aux_history_program[half] == program.id
                              : entry->post_history_program == program.id;
         float valid = entry->post_history_valid && own ? 1.f : 0.f;
@@ -12151,10 +12190,27 @@ static bool scene3d_transmission_prepare(Scene3dEntry* entry, unsigned width, un
 // A main-chain temporal filter's pass: it draws into the history slot the previous frame did not write,
 // reading that frame's output, depth and camera (the slot becomes the previous one at the commit).
 static bool scene3d_post_history(Scene3dEntry* entry, Scene3dEffect* effect, NativeGlResource input,
-                                 NativeGlBindingKind kind, const Scene3dPass& pass) {
-    if (!scene3d_post_pass(entry, effect->program, input, kind, entry->post_history[entry->post_history_index ^ 1],
-                           entry->post_width, entry->post_height, false, effect, {}, true, &pass))
-        return false;
+                                 NativeGlBindingKind kind, const Scene3dPass& pass, DomElement* root) {
+    unsigned samples = 1;
+    if (effect->sample_sequence) {
+        DomNode* node = dom_node_ref_validate(root->doc, effect->source);
+        float count;
+        if (!node || !scene3d_number(node->as_element(), "data-samples", 1, &count) ||
+            count < 1 || count > 1024 || floorf(count) != count)
+            return scene3d_fail(entry, "a shader sample sequence takes 1 to 1024 samples");
+        samples = (unsigned)count;
+    }
+    for (unsigned i = 0; i < samples; i++) {
+        // End in the normal history write slot without advancing camera or depth history between samples.
+        unsigned output = entry->post_history_index ^ ((samples - i) & 1u);
+        float index = (float)i;
+        if (effect->sample_sequence && !scene3d_uniform(entry, effect->program, "scene_sample_index", &index, 1))
+            return false;
+        if (!scene3d_post_pass(entry, effect->program, input, kind, entry->post_history[output],
+                               entry->post_width, entry->post_height, false, effect, {}, true, &pass,
+                               nullptr, entry->post_history[output ^ 1]))
+            return false;
+    }
     entry->post_history_program = effect->program.id;
     return true;
 }
@@ -12219,7 +12275,7 @@ static bool scene3d_post_linear(Scene3dEntry* entry, DomElement* root, float sca
             continue;
         }
         if (effect->history_input) {
-            if (!scene3d_post_history(entry, effect, *result, kind, pass))
+            if (!scene3d_post_history(entry, effect, *result, kind, pass, root))
                 return false;
             *result = entry->post_history[entry->post_history_index ^ 1];
             kind = NATIVE_GL_BIND_FLOAT;
@@ -12787,7 +12843,13 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         scene3d_retire_snapshot(entry);
         return nullptr;
     }
-    const float clear[4] = {0, 0, 0, 0};
+    float clear[4] = {};
+    if (p->background_input) {
+        // An opaque post chain needs scene radiance behind the geometry, including for extinction.
+        for (unsigned c = 0; c < 3; c++)
+            clear[c] = p->background[c] * p->background[3];
+        clear[3] = 1.0f;
+    }
     bool rendered = native_gl_begin(entry->graphics, entry->hdr_target, clear);
     for (int i = 0; rendered && i < p->mesh_count; i++)
         if (p->meshes[i]->view_visible && !scene3d_transparent(p->meshes[i]) && !p->meshes[i]->material->transmission)
