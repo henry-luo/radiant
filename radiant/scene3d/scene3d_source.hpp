@@ -1,6 +1,7 @@
 #pragma once
 #include "lib/arraylist.hpp"
 #include "lib/navigation.h"
+#include "lib/scene3d_drawable.h"
 #include "scene3d_math.hpp"
 #include "../gl_core.hpp"
 #include "lib/physics/physics.h"
@@ -197,10 +198,20 @@ bool scene3d_particle_collide(const Scene3dParticleCollisionDesc &description,
                               Scene3dVec transport = {});
 
 static constexpr unsigned SCENE3D_GEOMETRY_VERTEX_LIMIT = 262144, SCENE3D_GEOMETRY_BONE_LIMIT = 256;
+// the length bound of every author-named GLSL identifier
+static constexpr unsigned SCENE3D_SHADER_NAME_LIMIT = 23;
+// SH9: a named per-vertex stream of 1–4 floats that only shader materials read
+struct Scene3dGeometryAttribute {
+    char name[SCENE3D_SHADER_NAME_LIMIT];
+    float* values;
+    unsigned components;
+};
 // the caller's pool owns every stream; geometry decoding never acquires graphics resources.
 struct Scene3dGeometrySource {
     unsigned vertex_count, index_count, color_components, morph_count, bone_index_count;
     float *positions, *normals, *uvs, *uvs1, *colors, *tangents, *sizes, *deformation[4];
+    Scene3dGeometryAttribute attributes[SCENE3D_SHADER_INPUT_LIMIT];
+    unsigned attribute_count;
     uint32_t* indices;
     bool vertex_alpha, source_uvs;
     Scene3dVec lo, hi;

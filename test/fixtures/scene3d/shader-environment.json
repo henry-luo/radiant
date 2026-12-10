@@ -1,0 +1,76 @@
+{
+  "name": "Shader material environment input, capture isolation and context recovery",
+  "viewport": {
+    "width": 400,
+    "height": 200
+  },
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {
+      "type": "snapshot_surface",
+      "source": "scene",
+      "target": "#environment-stage",
+      "width": 400,
+      "height": 200,
+      "name": "start"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#environment-stage",
+      "width": 400,
+      "height": 200,
+      "pixels": [
+        [
+          100,
+          100,
+          188,
+          188,
+          255
+        ],
+        [
+          100,
+          40,
+          188,
+          235,
+          241
+        ],
+        [
+          40,
+          100,
+          115,
+          187,
+          241
+        ],
+        [
+          300,
+          100,
+          187,
+          187,
+          232
+        ]
+      ]
+    },
+    {
+      "type": "scene",
+      "target": "#environment-stage",
+      "op": "lose_context"
+    },
+    {
+      "type": "assert_surface",
+      "source": "scene",
+      "target": "#environment-stage",
+      "width": 400,
+      "height": 200,
+      "reference": "start",
+      "count": {
+        "eq": 0
+      }
+    },
+    {
+      "type": "release_surface",
+      "name": "start"
+    }
+  ]
+}

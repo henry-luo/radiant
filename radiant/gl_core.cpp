@@ -74,6 +74,10 @@ static uint64_t native_gl_id() { return __atomic_fetch_add(&native_gl_next_id, 1
     X(void, GetProgramiv, (GLuint, GLenum, GLint*)) \
     X(void, GetProgramInfoLog, (GLuint, GLsizei, GLsizei*, GLchar*)) \
     X(void, DeleteProgram, (GLuint)) \
+    X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar* const*, GLenum)) \
+    X(void, BindBufferBase, (GLenum, GLuint, GLuint)) \
+    X(void, BeginTransformFeedback, (GLenum)) \
+    X(void, EndTransformFeedback, ()) \
     X(void, UseProgram, (GLuint)) \
     X(GLint, GetUniformLocation, (GLuint, const GLchar*)) \
     X(void, GetActiveUniform, (GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, GLchar*)) \
@@ -209,6 +213,7 @@ struct NativeGlSlot {
     // the largest index among the first index_max_count of a retained index copy; 0 = unknown
     uint32_t index_max;
     unsigned index_max_count;
+    unsigned ring_indices, ring_capacity;
     NativeGlAttribute attributes[16];
     unsigned attribute_count;
     NativeGlResource indices;
@@ -257,6 +262,10 @@ struct NativeGlContext {
     } present;
     pthread_t thread;
     NativeGlFunctions gl;
+    void (APIENTRY *draw_indirect)(GLenum, GLenum, const void*);
+    GLuint ring_program, ring_vao;
+    NativeGlResource ring_input;
+    GLint ring_count, ring_indices, ring_params;
     unsigned texture_units;
     NativeGlSlot* slots;
     unsigned slot_count, next_free_slot;
@@ -331,6 +340,12 @@ static GLint native_gl_uniform_location(NativeGlContext* context, const NativeGl
     return location;
 }
 
+// Charges a live slot a new byte count, refused when the rest of the budget cannot hold it.
+static bool native_gl_recharge(NativeGlContext* context, NativeGlSlot* slot, size_t bytes) {
+    if (bytes > context->byte_limit - (context->stats.allocated_bytes - slot->bytes)) return false;
+    context->stats.allocated_bytes = context->stats.allocated_bytes - slot->bytes + bytes;
+    slot->bytes = bytes; return true;
+}
 static NativeGlSlot* native_gl_allocate(NativeGlContext* context, NativeGlKind kind, size_t bytes) {
     if (!context || context->lost || bytes > context->byte_limit - context->stats.allocated_bytes) {
         log_error("scene3d graphics budget: requested %zu bytes with %zu of %zu already allocated",bytes,context?context->stats.allocated_bytes:0,context?context->byte_limit:0);
@@ -397,6 +412,8 @@ static const char* native_gl_load(NativeGlContext* context) {
     context->max_texture_anisotropy = 1.0f;
     GLint major = 0, minor = 0;
     gl.GetIntegerv(GL_MAJOR_VERSION, &major); gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+    if (major >= 4 || glfwExtensionSupported("GL_ARB_draw_indirect"))
+        context->draw_indirect = (decltype(context->draw_indirect))glfwGetProcAddress("glDrawElementsIndirect");
     if (major > 4 || (major == 4 && minor >= 6) ||
         glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") ||
         glfwExtensionSupported("GL_ARB_texture_filter_anisotropic")) {
@@ -993,6 +1010,8 @@ void native_gl_destroy(NativeGlContext* context) {
         if (scope.valid) {
             for (unsigned i = 0; i < context->slot_count; i++)
                 if (auto id = context->slots[i].id) native_gl_release(context, {id});
+            if (context->ring_program) context->gl.DeleteProgram(context->ring_program);
+            if (context->ring_vao) context->gl.DeleteVertexArrays(1, &context->ring_vao);
             if (context->records_framebuffer) context->gl.DeleteFramebuffers(1, &context->records_framebuffer);
             if (context->presenter) {
                 context->gl.DeleteTextures(1 + NATIVE_GL_PRESENT_LAYERS, context->present.textures);
@@ -1296,6 +1315,116 @@ bool native_gl_data_texture_update(NativeGlContext* context, NativeGlResource te
 #endif
 }
 
+bool native_gl_instance_ring_supported(NativeGlContext* context) {
+#ifdef NATIVE_GL_ENABLED
+    return context && context->draw_indirect;
+#else
+    return false;
+#endif
+}
+#ifdef NATIVE_GL_ENABLED
+static bool native_gl_ring_program(NativeGlContext* context) {
+    if (context->ring_program) return true;
+    // Each lane gathers one survivor in source order. The extra lane writes an indexed
+    // indirect command after the matrix array. Small forest batches contain at most 64 roots.
+    static const char vertex[] = R"GLSL(#version 330 core
+uniform sampler2D placements;
+uniform vec4 ring;
+uniform int count, indices;
+out uvec4 c0, c1, c2, c3;
+void main() {
+    int selected = 0, source = -1;
+    for (int i = 0; i < count; ++i) {
+        vec2 delta = texelFetch(placements, ivec2(3,i), 0).xz - ring.xy;
+        float d = dot(delta, delta);
+        if (d >= ring.z && d < ring.w) {
+            if (selected == gl_VertexID) source = i;
+            ++selected;
+        }
+    }
+    c0 = c1 = c2 = c3 = uvec4(0);
+    if (gl_VertexID == count) c0 = uvec4(indices, selected, 0, 0);
+    else if (source >= 0) {
+        c0 = floatBitsToUint(texelFetch(placements, ivec2(0,source), 0));
+        c1 = floatBitsToUint(texelFetch(placements, ivec2(1,source), 0));
+        c2 = floatBitsToUint(texelFetch(placements, ivec2(2,source), 0));
+        c3 = floatBitsToUint(texelFetch(placements, ivec2(3,source), 0));
+    }
+    gl_Position = vec4(0);
+})GLSL";
+    auto& gl = context->gl;
+    GLuint shader = native_gl_compile(context, GL_VERTEX_SHADER, vertex);
+    if (!shader) return false;
+    GLuint program = gl.CreateProgram();
+    gl.AttachShader(program, shader);
+    const char* outputs[] = {"c0", "c1", "c2", "c3"};
+    gl.TransformFeedbackVaryings(program, 4, outputs, GL_INTERLEAVED_ATTRIBS);
+    gl.LinkProgram(program);
+    gl.DeleteShader(shader);
+    GLint linked = 0;
+    gl.GetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[1024] = {};
+        gl.GetProgramInfoLog(program, sizeof(log), nullptr, log);
+        native_gl_error(context, log);
+        gl.DeleteProgram(program);
+        return false;
+    }
+    context->ring_program = program;
+    context->ring_count = gl.GetUniformLocation(program, "count");
+    context->ring_indices = gl.GetUniformLocation(program, "indices");
+    context->ring_params = gl.GetUniformLocation(program, "ring");
+    gl.GenVertexArrays(1, &context->ring_vao);
+    return true;
+}
+#endif
+NativeGlResource native_gl_instance_ring(NativeGlContext* context, const float* matrices, unsigned count,
+                                          unsigned indices, const float ring[4]) {
+#ifdef NATIVE_GL_ENABLED
+    NativeGlScope scope(context);
+    if (!scope.valid || !native_gl_instance_ring_supported(context) || !matrices || !count || count > 64 ||
+        !indices || indices > 3000000 || !native_gl_ring_program(context)) return {};
+    auto& gl = context->gl;
+    gl.ActiveTexture(GL_TEXTURE0);
+    if (!context->ring_input.id) context->ring_input = native_gl_data_texture(context, 4, 64, false);
+    if (!context->ring_input.id) return {};
+    float zero[65 * 16] = {};
+    NativeGlResource result = {};
+    if (native_gl_data_texture_update(context, context->ring_input, matrices, count))
+        result = native_gl_buffer(context, zero, (count + 1) * 16 * sizeof(float), false);
+    if (auto* buffer = native_gl_slot(context, result, NATIVE_GL_BUFFER)) {
+        GLuint program = context->ring_program;
+        gl.UseProgram(program);
+        context->active_program = 0;
+        gl.Uniform1i(context->ring_count, count);
+        gl.Uniform1i(context->ring_indices, indices);
+        gl.Uniform4fv(context->ring_params, 1, ring);
+        GLint framebuffer = 0;
+        gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        gl.BindVertexArray(context->ring_vao);
+        gl.Enable(GL_RASTERIZER_DISCARD);
+        gl.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer->name);
+        gl.BeginTransformFeedback(GL_POINTS);
+        gl.DrawArraysInstanced(GL_POINTS, 0, count + 1, 1);
+        gl.EndTransformFeedback();
+        gl.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        gl.Disable(GL_RASTERIZER_DISCARD);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+        if (native_gl_check(context, "instance ring compaction")) {
+            buffer->ring_indices = indices;
+            buffer->ring_capacity = count;
+        } else {
+            native_gl_release(context, result);
+            result = {};
+        }
+    }
+    return result;
+#else
+    return {};
+#endif
+}
+
 NativeGlResource native_gl_target(NativeGlContext* context, unsigned width, unsigned height, unsigned samples, bool hdr,
                                   bool sampled_depth) {
 #ifdef NATIVE_GL_ENABLED
@@ -1311,26 +1440,51 @@ NativeGlResource native_gl_target(NativeGlContext* context, unsigned width, unsi
     if (!slot) return {};
     slot->width = width; slot->height = height; slot->samples = samples;slot->hdr=hdr;slot->sampled_depth=sampled_depth;
     gl.GenFramebuffers(1, &slot->name); gl.BindFramebuffer(GL_FRAMEBUFFER, slot->name);
+    // one sample is stored as plain textures and renderbuffers: a driver may keep two samples for a
+    // one-sample multisample buffer (macOS does), whose resolve then blends every silhouette
+    bool single = samples == 1;
+    GLenum layout = single ? GL_TEXTURE_2D : GL_TEXTURE_2D_MULTISAMPLE;
+    GLsizei stored_samples = single ? 0 : (GLsizei)samples;
     if (hdr) {
         // retain individual radiance samples: tone mapping and MSAA resolution do not commute.
-        gl.GenTextures(1,&slot->color);gl.BindTexture(GL_TEXTURE_2D_MULTISAMPLE,slot->color);
-        gl.TexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE,samples,GL_RGBA16F,width,height,GL_TRUE);
-        gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D_MULTISAMPLE,slot->color,0);
+        gl.GenTextures(1,&slot->color);gl.BindTexture(layout,slot->color);
+        if (single) {
+            gl.TexImage2D(GL_TEXTURE_2D,0,GL_RGBA16F,width,height,0,GL_RGBA,GL_FLOAT,nullptr);
+            gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        } else {
+            gl.TexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE,samples,GL_RGBA16F,width,height,GL_TRUE);
+        }
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,layout,slot->color,0);
     } else {
         gl.GenRenderbuffers(1, &slot->color); gl.BindRenderbuffer(GL_RENDERBUFFER, slot->color);
-        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_SRGB8_ALPHA8, width, height);
+        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, stored_samples, GL_SRGB8_ALPHA8, width, height);
         gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, slot->color);
     }
     if (sampled_depth) {
-        gl.GenTextures(1, &slot->depth); gl.BindTexture(GL_TEXTURE_2D_MULTISAMPLE, slot->depth);
-        gl.TexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, GL_DEPTH24_STENCIL8, width, height, GL_TRUE);
-        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, slot->depth, 0);
+        gl.GenTextures(1, &slot->depth); gl.BindTexture(layout, slot->depth);
+        if (single) {
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+            gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        } else {
+            gl.TexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, GL_DEPTH24_STENCIL8, width, height, GL_TRUE);
+        }
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, layout, slot->depth, 0);
     } else {
         gl.GenRenderbuffers(1, &slot->depth); gl.BindRenderbuffer(GL_RENDERBUFFER, slot->depth);
-        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width, height);
+        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, stored_samples, GL_DEPTH24_STENCIL8, width, height);
         gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, slot->depth);
     }
     bool complete = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    // a driver may store more samples than asked: record and charge what the framebuffer holds, so
+    // resolves and the budget see the real buffer
+    GLint stored = 0;
+    if (complete) gl.GetIntegerv(GL_SAMPLES, &stored);
+    if (stored > (GLint)slot->samples) {
+        slot->samples = (unsigned)stored;
+        if (!native_gl_recharge(context, slot, (size_t)width * height * ((color_bytes + 4u) * slot->samples + color_bytes))) {
+            native_gl_error(context, "resource byte quota exceeded"); native_gl_release(context, {slot->id}); return {};
+        }
+    }
     gl.GenFramebuffers(1, &slot->resolve); gl.BindFramebuffer(GL_FRAMEBUFFER, slot->resolve);
     gl.GenTextures(1, &slot->texture); gl.BindTexture(GL_TEXTURE_2D, slot->texture);
     gl.TexImage2D(GL_TEXTURE_2D, 0, hdr?GL_RGBA16F:GL_SRGB8_ALPHA8, width, height, 0, GL_RGBA, hdr?GL_FLOAT:GL_UNSIGNED_BYTE, nullptr);
@@ -1751,7 +1905,9 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
         if (binding.kind==NATIVE_GL_BIND_TARGET && slot->resolve_dirty) native_gl_resolve(context,slot);
         names[i] = texture ? slot->name : binding.kind==NATIVE_GL_BIND_MULTISAMPLE?slot->color:
             binding.kind==NATIVE_GL_BIND_DEPTH_MULTISAMPLE?slot->depth:slot->texture;
-        targets[i] = binding.kind==NATIVE_GL_BIND_MULTISAMPLE || binding.kind==NATIVE_GL_BIND_DEPTH_MULTISAMPLE ? GL_TEXTURE_2D_MULTISAMPLE:
+        // a one-sample drawing buffer's color and depth are plain textures (see native_gl_target)
+        targets[i] = binding.kind==NATIVE_GL_BIND_MULTISAMPLE || binding.kind==NATIVE_GL_BIND_DEPTH_MULTISAMPLE ?
+            (slot->samples > 1 ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D):
             binding.kind == NATIVE_GL_BIND_CUBE || slot->layered == NATIVE_GL_LAYERS_DEPTH_CUBE ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
     }
     uint32_t maximum = draw->count - 1;
@@ -1772,9 +1928,15 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
         }
         maximum = indices->index_max;
     }
+    NativeGlSlot* ring = nullptr;
     for (unsigned i = 0; i < vertices->attribute_count; i++) {
         const NativeGlAttribute& a = vertices->attributes[i];
         NativeGlSlot* buffer = native_gl_slot(context, a.buffer, NATIVE_GL_BUFFER);
+        if (buffer && buffer->ring_capacity) {
+            if (!a.divisor || !draw->indexed || buffer->ring_indices != draw->count ||
+                buffer->ring_capacity != draw->instances || (ring && ring != buffer)) return false;
+            ring = buffer;
+        }
         size_t element = a.components * sizeof(float), stride = a.stride ? a.stride : element;
         uint64_t last = a.divisor ? (draw->instances - 1) / a.divisor : maximum;
         if (!buffer || a.offset > buffer->length || element > buffer->length - a.offset ||
@@ -1824,7 +1986,11 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
     bool points = draw->mode == NATIVE_GL_DRAW_POINTS;
     if (points) gl.Enable(GL_PROGRAM_POINT_SIZE);
     GLenum primitive = points ? GL_POINTS : draw->mode == NATIVE_GL_DRAW_LINES ? GL_LINES : GL_TRIANGLES;
-    if (draw->indexed) gl.DrawElementsInstanced(primitive, draw->count, GL_UNSIGNED_INT, nullptr, draw->instances);
+    if (ring) {
+        gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, ring->name);
+        context->draw_indirect(primitive, GL_UNSIGNED_INT, (const void*)(uintptr_t)(ring->ring_capacity * 64u));
+        gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    } else if (draw->indexed) gl.DrawElementsInstanced(primitive, draw->count, GL_UNSIGNED_INT, nullptr, draw->instances);
     else gl.DrawArraysInstanced(primitive, 0, draw->count, draw->instances);
     if (points) gl.Disable(GL_PROGRAM_POINT_SIZE);
     if (wireframe) gl.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
@@ -2046,11 +2212,8 @@ static GLenum webgl_texture_binding(GLenum target) {
     }
 }
 static bool webgl_resize_bytes(NativeGlContext* context, NativeGlSlot* slot, size_t bytes) {
-    if (bytes > context->byte_limit - (context->stats.allocated_bytes - slot->bytes)) {
-        native_gl_webgl_error(context, GL_OUT_OF_MEMORY); return false;
-    }
-    context->stats.allocated_bytes = context->stats.allocated_bytes - slot->bytes + bytes;
-    slot->bytes = bytes; return true;
+    if (!native_gl_recharge(context, slot, bytes)) { native_gl_webgl_error(context, GL_OUT_OF_MEMORY); return false; }
+    return true;
 }
 static unsigned webgl_scalar_bytes(unsigned type) {
     switch (type) {

@@ -141,6 +141,10 @@ const char* native_gl_diagnostic(NativeGlContext* context);
 bool native_gl_extension_supported(NativeGlContext* context, const char* name);
 bool native_gl_valid(NativeGlContext* context, NativeGlResource resource, NativeGlKind kind);
 void native_gl_release(NativeGlContext* context, NativeGlResource resource);
+// Stable GPU compaction for small, opaque, indexed placement batches.
+bool native_gl_instance_ring_supported(NativeGlContext* context);
+NativeGlResource native_gl_instance_ring(NativeGlContext* context, const float* matrices, unsigned count,
+                                          unsigned indices, const float ring[4]);
 NativeGlResource native_gl_buffer(NativeGlContext* context, const void* data, size_t bytes, bool retain_index_data=true);
 // bounded writes retain the allocation/VAO identity and refresh any indexed-draw validation copy.
 bool native_gl_buffer_update(NativeGlContext *context, NativeGlResource buffer, const void *data, size_t bytes,

@@ -43,7 +43,9 @@
 #include <ctype.h>
 #include <float.h>
 
-static constexpr unsigned SCENE_EFFECT_LIMIT = 8;
+static constexpr unsigned SCENE_EFFECT_LIMIT = 16;
+// SH16: the <target> textures one postprocessing chain may write and sample
+static constexpr unsigned SCENE_POST_TARGET_LIMIT = 16;
 static constexpr float SCENE_DEFAULT_CAMERA_FOV = 50.0f;
 static constexpr unsigned SCENE_TRANSMISSION_FEATURE = 1u << (SCENE_MAP_COUNT - SCENE_MAP_CLEARCOAT);
 static constexpr unsigned SCENE_DRAWABLE_SHIFT = SCENE_MAP_COUNT - SCENE_MAP_CLEARCOAT + 1;
@@ -69,8 +71,8 @@ static constexpr unsigned SCENE_ENV_SIZE = 256, SCENE_ENV_LODS = 11, SCENE_ENV_L
 // Shader materials (SH1–SH3): Lambda-authored GLSL bodies behind a host prefix. A uniform name stays
 // short enough for its animation path `uniforms.<name>` to fit a playback binding.
 static constexpr unsigned SCENE_SHADER_UNIFORM_LIMIT = 32, SCENE_SHADER_SAMPLER_LIMIT = 8,
-                          SCENE_SHADER_VALUE_LIMIT = 256, SCENE_SHADER_NAME_LIMIT = 23,
-                          SCENE_INSTANCE_DATA_LIMIT = 6;
+                          SCENE_SHADER_VALUE_LIMIT = 256, SCENE_SHADER_NAME_LIMIT = SCENE3D_SHADER_NAME_LIMIT,
+                          SCENE_INSTANCE_DATA_LIMIT = SCENE3D_SHADER_INPUT_LIMIT;
 // GPU simulations (SH5): per scene, variables per simulation, records per variable, and the fixed
 // steps one frame may take before a far-behind simulation resynchronizes with its time
 static constexpr unsigned SCENE_SIMULATION_LIMIT = 8, SCENE_VARIABLE_LIMIT = 4, SCENE_SIMULATION_RECORDS = 262144,
@@ -147,6 +149,12 @@ struct Scene3dGeometry {
     bool wide_morph_uploaded;
     bool has_colors, has_tangents, rgba, vertex_alpha, has_uv0, has_uv1, source_uvs;
     unsigned lanes, offsets[SCENE_LANE_COUNT];
+    // SH9: attribute lanes follow the built-in lanes in each interleaved vertex
+    struct AttributeLane {
+        char name[SCENE3D_SHADER_NAME_LIMIT];
+        unsigned components, offset;
+    } attributes[SCENE3D_SHADER_INPUT_LIMIT];
+    unsigned attribute_count;
     uint64_t vertex_hash;
     uint64_t hash;     // of the uploaded vertices and indices, so environment captures survive re-projection
     Scene3dVec lo, hi; // bounds of the undeformed vertices, which fit shadow frustums
@@ -206,9 +214,10 @@ struct Scene3dShaderUniform {
     struct Scene3dSimulation* simulation;
     unsigned variable;
     unsigned picture; // 1 + the index of the <picture> a sampler reads; 0 for none
+    unsigned post_target; // SH16: 1 + the index of the postprocessing <target> a sampler reads; 0 for none
 };
 // SH5: one simulated quantity: a pair of exact float targets (one record per texel) and the pass
-// program that computes the next records from every variable's current ones
+// program that computes the next records from every variable's current ones (none under a joint program)
 struct Scene3dVariable {
     char name[SCENE_SHADER_NAME_LIMIT];
     NativeGlResource state[2], program;
@@ -237,16 +246,20 @@ struct Scene3dShader {
     NativeGlResource* validated_programs;
     size_t validated_program_count, validated_program_capacity;
     bool alpha_to_coverage, shadow_input, shadow_caster, skin_input, additive, double_sided_pass;
+    bool clock_input;
+    bool shadow_cascades;   // SH10: the shadow input is the first cascaded directional light's cascades
+    bool environment_input; // SH11: the fragment stage reads the prefiltered environment
 };
 enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHADER };
 struct Scene3dEffect {
     DomNodeRef source;
     Scene3dEffectKind kind;
     bool display, unreal_bloom;
-    bool depth_input, shadow_input, half_input[2];
+    bool depth_input, shadow_input, shadow_cascades, half_input[2];
     bool sample_sequence; // average independent samples using the main history targets in one redraw
     bool history_input; // reads its own previous output, the previous depth and camera (temporal filters)
     int half_target; // -1 is the main chain; 0/1 are independent half-size outputs
+    int output;      // SH16: the chain <target> this effect writes instead of the chain color; -1 for none
     NativeGlResource program;
     Scene3dShaderUniform* uniforms;
     unsigned uniform_count;
@@ -291,6 +304,7 @@ struct Scene3dMesh {
     Scene3dMesh *geometry_previous, *geometry_next, *material_previous, *material_next;
     Scene3dResourceSlot* vertex_owner;
     unsigned instance_divisor;
+    uint64_t ring_excluded; // CPU light fitting must use the same receiver bounds as the compacted draw.
     Scene3dObjectPose* pose;
     Scene3dGeometry* geometry;
     Scene3dMaterial* material;
@@ -348,12 +362,23 @@ struct Scene3dPicture {
     char id[128];
     unsigned width, height;
     bool mipmaps;
+    bool depth_buffer; // SH17: false leaves the target without depth (draws then never depth-test)
     float background[4];
 };
 struct Scene3dPictureTarget {
     NativeGlResource target;
     unsigned width, height;
     bool mipmaps;
+    bool depth_buffer;
+};
+// SH16: a postprocessing <target>: an RGBA16F texture (with mips when asked) that one effect of the chain
+// writes and later effects sample by its id, `resolution-scale` times the postprocessing raster or a fixed size
+struct Scene3dPostTarget {
+    char id[128];
+    float scale; // 0 with a fixed size
+    unsigned width, height;
+    bool mipmaps;
+    int writer; // the effect that writes it, -1 until one does
 };
 // Four RGBA texels per light; four records share a texture row.
 struct Scene3dLight {
@@ -562,6 +587,8 @@ struct Scene3dProjection {
     Scene3dFog fog;
     // the scene's tone-mapping curve (0 none, 1 neutral, 2 ACES) and the exposure it applies
     int tone_mapping;
+    // SH17: false renders one-sample targets, whose color and depth effects read as sampler2D
+    bool antialias;
     float exposure;
     // one light set per layer; an unused environment's lights are validated into `unused`
     Scene3dLights lights, environment_lights, unused_lights;
@@ -572,6 +599,8 @@ struct Scene3dProjection {
     float environment_background[4], environment_near, environment_far, environment_intensity;
     Scene3dPicture pictures[SCENE_PICTURE_LIMIT];
     unsigned picture_count;
+    Scene3dPostTarget post_targets[SCENE_POST_TARGET_LIMIT];
+    unsigned post_target_count;
     // an image environment (`src`) in place of scene content, and its decoded pixels' hash
     bool environment_imaged;
     uint64_t environment_image_hash;
@@ -613,7 +642,7 @@ struct Scene3dEntry {
     Scene3dParticleGpu *particle_owners;
     // one shader variant per material model (basic/Lambert, standard) and tone-mapping curve,
     // compiled on first use; each variant tracks which inputs are already bound
-    NativeGlResource programs[SCENE_PROGRAM_VARIANTS], target, hdr_target, output_programs[SCENE_TONE_CURVES][3], white,
+    NativeGlResource programs[SCENE_PROGRAM_VARIANTS], target, hdr_target, output_programs[SCENE_TONE_CURVES][3][2], white,
         upscale;
     Scene3dProgramState program_state[SCENE_PROGRAM_VARIANTS];
     uint64_t frame;
@@ -624,7 +653,7 @@ struct Scene3dEntry {
     // the main-chain history effect's last two outputs and the depth each frame drew with;
     // `post_history_index` names the previous frame's, whose camera the matrices keep (valid once a frame
     // with a history effect committed them at this size; the main output also needs `post_history_program`)
-    NativeGlResource post_history[2], post_history_depth[2], post_depth_copy;
+    NativeGlResource post_history[2], post_history_depth[2], post_depth_copy[2]; // the copy per sample layout
     unsigned post_history_index;
     bool post_history_valid;
     uint64_t post_history_program;
@@ -634,7 +663,9 @@ struct Scene3dEntry {
     bool post_aux_history_valid[2];
     uint64_t post_aux_history_program[2];
     bool hdr_sampled_depth;
+    unsigned target_samples; // SH17: the samples asked of the HDR and output targets (4, or 1 without antialias)
     Scene3dPictureTarget picture_targets[SCENE_PICTURE_LIMIT];
+    Scene3dPictureTarget post_target_textures[SCENE_POST_TARGET_LIMIT]; // SH16, sized to the post raster
     unsigned post_width, post_height, post_needs;
     bool direct_color_target;
     NativeGlResource transmission_target, transmission_copy;
@@ -1566,7 +1597,9 @@ static bool scene3d_shader_name(const char* name, unsigned space = 0) {
     static const char* post_names[] = {"color_input", "resolution", "fragment_color", "pass_color", "effect_main",
         "scene_depth", "scene_depth_size", "scene_projection", "scene_inv_projection", "scene_camera_world",
         "scene_camera_position", "scene_half_a", "scene_half_b", "scene_shadow_map", "scene_shadow_matrix",
-        "scene_shadow_params", "scene_shadow_size", "scene_shadow_active", "scene_view", "scene_history",
+        "scene_shadow_params", "scene_shadow_size", "scene_shadow_active", "scene_shadow_cascade0",
+        "scene_shadow_cascade1", "scene_shadow_cascade2", "scene_shadow_cascade3", "scene_shadow_matrices",
+        "scene_shadow_ranges", "scene_shadow_count", "scene_view", "scene_history",
         "scene_history_valid", "scene_sample_index", "scene_previous_depth", "scene_previous_projection",
         "scene_previous_inv_projection", "scene_previous_view", "scene_previous_camera_world"};
     size_t length = name ? strlen(name) : 0;
@@ -1584,12 +1617,38 @@ static bool scene3d_shader_name(const char* name, unsigned space = 0) {
             return false;
     return true;
 }
+// the host names of a shader's shadow input: one single-map light, or (SH10) one light's cascades
 static const char* scene3d_shader_shadow_names[] = {
     "scene_shadow_map", "scene_shadow_matrix", "scene_shadow_params", "scene_shadow_size", "scene_shadow_active"};
+static const char* scene3d_shader_cascade_names[] = {
+    "scene_shadow_cascade0", "scene_shadow_cascade1", "scene_shadow_cascade2", "scene_shadow_cascade3",
+    "scene_shadow_matrices", "scene_shadow_ranges", "scene_shadow_params", "scene_shadow_size",
+    "scene_shadow_active", "scene_shadow_count"};
 static bool scene3d_shader_shadow_name(const char* name) {
     for (const char* reserved : scene3d_shader_shadow_names)
         if (!strcmp(name, reserved)) return true;
+    for (const char* reserved : scene3d_shader_cascade_names)
+        if (!strcmp(name, reserved)) return true;
     return false;
+}
+// a declared shadow input's GL type: comparison samplers, a matrix, per-cascade arrays of up to four
+// (compilers report an array only up to its last index read), and scalars
+static bool scene3d_shader_shadow_type(const char* name, unsigned type, int size) {
+    if (!strcmp(name, "scene_shadow_map") || !strncmp(name, "scene_shadow_cascade", 20))
+        return type == 0x8B62 && size == 1;
+    if (!strcmp(name, "scene_shadow_matrices")) return type == 0x8B5C && size >= 1 && size <= 4;
+    if (!strcmp(name, "scene_shadow_ranges")) return type == 0x8B52 && size >= 1 && size <= 4;
+    if (!strcmp(name, "scene_shadow_matrix")) return type == 0x8B5C && size == 1;
+    if (!strcmp(name, "scene_shadow_params")) return type == 0x8B52 && size == 1;
+    return type == 0x1406 && size == 1;
+}
+// SH10: `shadow-input` is true for the first single-map directional shadow, or 'cascaded' for the
+// first directional light with two or more cascades
+static bool scene3d_shadow_input(DomElement* node, bool* input, bool* cascades) {
+    const char* text = scene3d_text(node, "shadow-input");
+    *cascades = text && !strcmp(text, "cascaded");
+    if (*cascades) return *input = true;
+    return scene3d_flag(node, "shadow-input", false, input);
 }
 static bool scene3d_resource(Scene3dBuild* build, NativeGlResource resource, bool private_draw = false,
                              Scene3dResourceSlot** replaceable = nullptr, Scene3dDrawStorage* storage = nullptr) {
@@ -1788,6 +1847,40 @@ static bool scene3d_collect_definitions(Scene3dBuild* build, DomElement* node, u
     return true;
 }
 
+// SH9: a buffer geometry's `attributes` map names per-vertex streams of 1–4 floats for shader materials;
+// they share locations 8–13 with skin and morph lanes, so those geometries carry none
+static bool scene3d_geometry_attributes(Scene3dBuild* build, DomElement* node, Pool* pool,
+                                        Scene3dGeometrySource* source) {
+    Scene3dObjectValue object(node, "attributes");
+    ItemReader authored = object.value;
+    if (authored.isNull())
+        return true;
+    const char* type = scene3d_text(node, "type");
+    if (!type || strcmp(type, "buffer") || source->bone_index_count || source->morph_count ||
+        !authored.isMap() || authored.asMap().size() > SCENE3D_SHADER_INPUT_LIMIT)
+        return scene3d_fail(build->entry,
+                            "geometry attributes need a buffer geometry without skin or morph data and at most 6 streams");
+    MapReader map = authored.asMap();
+    MapReader::EntryIterator entries = map.entries();
+    const char* name;
+    ItemReader value;
+    const int64_t vertices = source->vertex_count;
+    while (entries.next(&name, &value)) {
+        int64_t length = value.isArray() ? value.asArray().length() : -1;
+        if (!scene3d_shader_name(name) || length < vertices || length > 4 * vertices || length % vertices)
+            return scene3d_fail(build->entry, "a geometry attribute needs 1 to 4 numbers per vertex under a GLSL name");
+        auto& attribute = source->attributes[source->attribute_count++];
+        attribute.values = (float*)pool_alloc(pool, length * sizeof(float));
+        if (!attribute.values)
+            return scene3d_fail(build->entry, "geometry attribute allocation failed");
+        for (int64_t i = 0; i < length; i++)
+            if (!scene3d_scalar(value.asArray().get(i), &attribute.values[i]))
+                return scene3d_fail(build->entry, "invalid geometry attribute value");
+        str_copy(attribute.name, sizeof(attribute.name), name, strlen(name));
+        attribute.components = (unsigned)(length / vertices);
+    }
+    return true;
+}
 static Scene3dGeometrySource* scene3d_geometry_source(Scene3dBuild* build, Scene3dDefinition* definition) {
     if (!definition) {
         scene3d_fail(build->entry, "missing geometry reference");
@@ -1808,6 +1901,8 @@ static Scene3dGeometrySource* scene3d_geometry_source(Scene3dBuild* build, Scene
         scene3d_fail(build->entry, diagnostic);
         return nullptr;
     }
+    if (!scene3d_geometry_attributes(build, definition->source, pool, source))
+        return nullptr;
     definition->geometry_source = source;
     return source;
 }
@@ -2018,13 +2113,44 @@ static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySour
             geometry->vertex_stride +=
                 (lane == 3 && !geometry->rgba ? 3 : scene3d_lanes[lane].components) * sizeof(float);
         }
-    for (unsigned i = 0; i < geometry->vertex_count; i++)
+    if (source->attribute_count && topology != SCENE_TRIANGLES) {
+        scene3d_fail(build->entry, "geometry attributes require triangle meshes");
+        return false;
+    }
+    geometry->attribute_count = source->attribute_count;
+    for (unsigned a = 0; a < source->attribute_count; a++) {
+        auto& lane = geometry->attributes[a];
+        const auto& attribute = source->attributes[a];
+        str_copy(lane.name, sizeof(lane.name), attribute.name, strlen(attribute.name));
+        lane.components = attribute.components;
+        lane.offset = geometry->vertex_stride;
+        geometry->vertex_stride += attribute.components * sizeof(float);
+    }
+    // built-in lanes compact in place; attribute lanes can widen a vertex past the scratch layout
+    char* packed = (char*)vertices;
+    if (geometry->attribute_count) {
+        packed = (char*)pool_alloc(pool, (size_t)geometry->vertex_stride * geometry->vertex_count);
+        if (!packed)
+            return false;
+    }
+    for (unsigned i = 0; i < geometry->vertex_count; i++) {
+        char* vertex = packed + (size_t)i * geometry->vertex_stride;
         for (unsigned lane = 0; lane < SCENE_LANE_COUNT; lane++)
             if (geometry->lanes & (1u << lane)) {
                 unsigned bytes = (lane == 3 && !geometry->rgba ? 3 : scene3d_lanes[lane].components) * sizeof(float);
-                memmove((char*)vertices + i * geometry->vertex_stride + geometry->offsets[lane],
-                        (char*)(vertices + i) + scene3d_lanes[lane].offset, bytes);
+                memmove(vertex + geometry->offsets[lane], (char*)(vertices + i) + scene3d_lanes[lane].offset, bytes);
             }
+        // triangle meshes keep the source vertex order, so vertex i reads attribute record i
+        for (unsigned a = 0; a < geometry->attribute_count; a++) {
+            unsigned components = geometry->attributes[a].components;
+            memcpy(vertex + geometry->attributes[a].offset, source->attributes[a].values + (size_t)i * components,
+                   components * sizeof(float));
+        }
+    }
+    if (packed != (char*)vertices) {
+        pool_free(pool, vertices);
+        vertices = (Scene3dVertex*)packed;
+    }
     geometry->vertex_hash = hashmap_xxhash3(vertices, geometry->vertex_stride * geometry->vertex_count,
                                             geometry->vertex_stride, geometry->vertex_count);
     if (source->morph_count > 2) {
@@ -2555,9 +2681,17 @@ static unsigned scene3d_picture_find(Scene3dBuild* build, const char* id) {
             return k + 1;
     return 0;
 }
+// SH16: 1 + the index of the postprocessing <target> named `id`; 0 when none is
+static unsigned scene3d_post_target_find(Scene3dBuild* build, const char* id) {
+    const Scene3dProjection* p = &build->entry->projection;
+    for (unsigned k = 0; k < p->post_target_count; k++)
+        if (!strcmp(p->post_targets[k].id, id))
+            return k + 1;
+    return 0;
+}
 // SH1/SH5: a `uniforms` map of numbers, number arrays and "#rrggbb" colors. With `samplers`, any other
-// text names what a sampler reads: a simulation variable as "<simulation>.<variable>", a picture ID or a
-// texture ID.
+// text names what a sampler reads: a simulation variable as "<simulation>.<variable>", a picture ID, a
+// postprocessing target ID (effects only, SH16) or a texture ID.
 static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool samplers, Scene3dShaderUniform** result,
                                     unsigned* count, Scene3dMaterial* material, unsigned names = 0) {
     Pool* pool = build->asset_pool();
@@ -2583,7 +2717,7 @@ static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool 
     ItemReader value;
     while (entries.next(&name, &value)) {
         Scene3dShaderUniform* u = &list[used++];
-        // only materials sample; simulations declare a different host prefix
+        // a simulation's uniforms are checked against its own host prefix (names 1)
         if (!scene3d_shader_name(name, names ? names : !samplers))
             return scene3d_fail(build->entry, "invalid shader uniform name");
         str_copy(u->name, sizeof(u->name), name, strlen(name));
@@ -2607,6 +2741,12 @@ static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool 
             }
             if ((u->picture = scene3d_picture_find(build, reference)))
                 continue;
+            // SH16: targets exist only while the chain runs, after every material, picture and simulation pass
+            if ((u->post_target = scene3d_post_target_find(build, reference))) {
+                if (names != 2)
+                    return scene3d_fail(build->entry, "only postprocessing effects sample a postprocessing target");
+                continue;
+            }
             Scene3dDefinition* texture = scene3d_definition(build, nullptr, reference, "texture");
             u->texture = scene3d_texture(build, texture);
             if (!u->texture.id)
@@ -2687,8 +2827,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
     if ((side && strcmp(side, "front") && strcmp(side, "back") && strcmp(side, "double")) ||
         !scene3d_flag(node, "transparent", false, &material->source_transparent) ||
         !scene3d_flag(node, "alpha-to-coverage", false, &shader->alpha_to_coverage) ||
+        !scene3d_flag(node, "clock-input", false, &shader->clock_input) ||
         !scene3d_flag(node, "double-sided-pass", false, &shader->double_sided_pass) ||
-        !scene3d_flag(node, "shadow-input", false, &shader->shadow_input) ||
+        !scene3d_shadow_input(node, &shader->shadow_input, &shader->shadow_cascades) ||
+        !scene3d_flag(node, "environment-input", false, &shader->environment_input) ||
         !scene3d_flag(node, "shadow-caster", false, &shader->shadow_caster) ||
         !scene3d_flag(node, "skin-input", false, &shader->skin_input) || node->first_child) {
         scene3d_fail(build->entry, "invalid shader material side, transparency or children");
@@ -2727,6 +2869,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         return nullptr;
     for (unsigned i = 0; i < shader->uniform_count; i++) {
         const char* name = shader->uniforms[i].name;
+        if (shader->clock_input && !strcmp(name, "scene_clock")) {
+            scene3d_fail(build->entry, "shader clock input is host-owned");
+            return nullptr;
+        }
         if (shader->skin_input && (!strcmp(name, "scene_skin_palette") || !strcmp(name, "scene_skin_active") ||
             !strcmp(name, "scene_skin_indices") || !strcmp(name, "scene_skin_weights") ||
             !strcmp(name, "scene_skin_matrix") || !strcmp(name, "scene_skin_bone"))) {
@@ -2739,6 +2885,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         }
         if (shader->shadow_caster && !strcmp(shader->uniforms[i].name, "scene_shadow_pass")) {
             scene3d_fail(build->entry, "shader shadow caster uniforms are host-owned");
+            return nullptr;
+        }
+        if (shader->environment_input && !strncmp(name, "scene_environment", 17)) {
+            scene3d_fail(build->entry, "shader environment input uniforms are host-owned");
             return nullptr;
         }
     }
@@ -3194,9 +3344,79 @@ static bool scene3d_transparent(const Scene3dMesh* mesh) {
 
 // SH1: what the host declares ahead of a shader material's GLSL: the built-in vertex layout and the
 // camera. `#line 1` makes driver diagnostics count lines from the authored body.
+// Reading Three.js r186's cube-UV atlas (its cube_uv_reflection_fragment): a direction picks a
+// face and a texel inside that face's one-texel border; levels below 16 texels are the extra
+// roughness levels side by side. Shared by the environment filter and environment-lit materials.
+static const char* scene3d_cube_uv = R"GLSL(
+const float CUBEUV_TEXEL_WIDTH = 1.0/768.0, CUBEUV_TEXEL_HEIGHT = 1.0/1024.0, CUBEUV_MAX_MIP = 8.0;
+const float cubeUV_minMipLevel = 4.0, cubeUV_minTileSize = 16.0;
+float getFace(vec3 direction) {
+    vec3 absDirection = abs(direction);
+    float face = -1.0;
+    if (absDirection.x > absDirection.z) {
+        if (absDirection.x > absDirection.y) face = direction.x > 0.0 ? 0.0 : 3.0;
+        else face = direction.y > 0.0 ? 1.0 : 4.0;
+    } else {
+        if (absDirection.z > absDirection.y) face = direction.z > 0.0 ? 2.0 : 5.0;
+        else face = direction.y > 0.0 ? 1.0 : 4.0;
+    }
+    return face;
+}
+vec2 getUV(vec3 direction, float face) {
+    vec2 uv;
+    if (face == 0.0) uv = vec2(direction.z, direction.y) / abs(direction.x);
+    else if (face == 1.0) uv = vec2(-direction.x, -direction.z) / abs(direction.y);
+    else if (face == 2.0) uv = vec2(-direction.x, direction.y) / abs(direction.z);
+    else if (face == 3.0) uv = vec2(-direction.z, direction.y) / abs(direction.x);
+    else if (face == 4.0) uv = vec2(-direction.x, direction.z) / abs(direction.y);
+    else uv = vec2(direction.x, direction.y) / abs(direction.z);
+    return 0.5 * (uv + 1.0);
+}
+vec3 bilinearCubeUV(sampler2D envMap, vec3 direction, float mipInt) {
+    float face = getFace(direction);
+    float filterInt = max(cubeUV_minMipLevel - mipInt, 0.0);
+    mipInt = max(mipInt, cubeUV_minMipLevel);
+    float faceSize = exp2(mipInt);
+    vec2 uv = getUV(direction, face) * (faceSize - 2.0) + 1.0;
+    if (face > 2.0) { uv.y += faceSize; face -= 3.0; }
+    uv.x += face * faceSize;
+    uv.x += filterInt * 3.0 * cubeUV_minTileSize;
+    uv.y += 4.0 * (exp2(CUBEUV_MAX_MIP) - faceSize);
+    uv.x *= CUBEUV_TEXEL_WIDTH;
+    uv.y *= CUBEUV_TEXEL_HEIGHT;
+    return textureLod(envMap, uv, 0.0).rgb;
+}
+float roughnessToMip(float roughness) {
+    float mip = 0.0;
+    if (roughness >= 0.8) mip = (1.0 - roughness) * (-1.0 + 2.0) / (1.0 - 0.8) - 2.0;
+    else if (roughness >= 0.4) mip = (0.8 - roughness) * (2.0 + 1.0) / (0.8 - 0.4) - 1.0;
+    else if (roughness >= 0.305) mip = (0.4 - roughness) * (3.0 - 2.0) / (0.4 - 0.305) + 2.0;
+    else if (roughness >= 0.21) mip = (0.305 - roughness) * (4.0 - 3.0) / (0.305 - 0.21) + 3.0;
+    else mip = -2.0 * log2(1.16 * roughness);
+    return mip;
+}
+vec4 textureCubeUV(sampler2D envMap, vec3 sampleDir, float roughness) {
+    float mip = clamp(roughnessToMip(roughness), -2.0, CUBEUV_MAX_MIP);
+    float mipF = fract(mip);
+    float mipInt = floor(mip);
+    vec3 color0 = bilinearCubeUV(envMap, sampleDir, mipInt);
+    if (mipF == 0.0) return vec4(color0, 1.0);
+    vec3 color1 = bilinearCubeUV(envMap, sampleDir, mipInt + 1.0);
+    return vec4(mix(color0, color1, mipF), 1.0);
+}
+)GLSL";
 static const char* scene3d_shader_common = R"GLSL(#version 330 core
 uniform mat4 model_matrix, view_matrix, projection_matrix;
 uniform vec3 camera_position;
+)GLSL";
+// SH11: a shader material's view of the prefiltered environment (blank and inactive in environment
+// captures and without an environment)
+static const char* scene3d_shader_environment = R"GLSL(uniform sampler2D scene_environment;
+uniform float scene_environment_intensity, scene_environment_active;
+vec3 scene_environment_radiance(vec3 direction, float roughness) {
+    if (scene_environment_active < 0.5) return vec3(0.0);
+    return textureCubeUV(scene_environment, direction, roughness).rgb * scene_environment_intensity;
+}
 )GLSL";
 static const char* scene3d_shader_inputs = R"GLSL(layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
@@ -3247,10 +3467,7 @@ static bool scene3d_shader_validate(Scene3dBuild* build, Scene3dShaderUniform* u
         for (unsigned k = 0; k < host_count && !bound; k++)
             bound = !strcmp(name, host[k]);
         if (bound && shadow_host && scene3d_shader_shadow_name(name)) {
-            unsigned expected = !strcmp(name, "scene_shadow_map") ? 0x8B62 :
-                                !strcmp(name, "scene_shadow_matrix") ? SCENE_GL_MAT4 :
-                                !strcmp(name, "scene_shadow_params") ? SCENE_GL_VEC4 : SCENE_GL_FLOAT;
-            if (type != expected || size != 1) {
+            if (!scene3d_shader_shadow_type(name, (unsigned)type, size)) {
                 snprintf(message, sizeof(message), "shader shadow input %s has an invalid type", name);
                 return scene3d_fail(build->entry, message);
             }
@@ -3258,7 +3475,8 @@ static bool scene3d_shader_validate(Scene3dBuild* build, Scene3dShaderUniform* u
         if (bound && caster_host && !strcmp(name, "scene_shadow_pass") && (type != SCENE_GL_FLOAT || size != 1))
             return scene3d_fail(build->entry, "shader shadow caster scene_shadow_pass has an invalid type");
         if (bound && post_host && !strncmp(name, "scene_", 6) && !scene3d_shader_shadow_name(name)) {
-            unsigned expected = !strcmp(name, "scene_depth") ? 0x9108 :
+            // GL_SAMPLER_2D_MULTISAMPLE, or a plain sampler for a one-sample scene (SH17)
+            unsigned expected = !strcmp(name, "scene_depth") ? (build->entry->projection.antialias ? 0x9108u : SCENE_GL_SAMPLER_2D) :
                                 !strcmp(name, "scene_half_a") || !strcmp(name, "scene_half_b") ||
                                 !strcmp(name, "scene_history") || !strcmp(name, "scene_previous_depth") ? SCENE_GL_SAMPLER_2D :
                                 (!strcmp(name, "scene_history_valid") || !strcmp(name, "scene_sample_index")) ? SCENE_GL_FLOAT :
@@ -3281,7 +3499,7 @@ static bool scene3d_shader_validate(Scene3dBuild* build, Scene3dShaderUniform* u
                               : type == SCENE_GL_VEC4 ? 4
                               : type == SCENE_GL_MAT4 ? 16
                                                       : 0;
-        bool sampled = u && (u->texture.id || u->simulation || u->picture);
+        bool sampled = u && (u->texture.id || u->simulation || u->picture || u->post_target);
         const char* problem = !u                            ? "has no value"
                               : type == SCENE_GL_SAMPLER_2D ? (sampled ? nullptr : "needs a texture")
                               : !components                 ? "has an unsupported type"
@@ -3418,23 +3636,34 @@ static void scene3d_commit_shaders(Scene3dEntry* entry, Scene3dStagedShader* fir
 
 // SH6: the projection under construction reuses a program linked by an earlier one
 static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShader* shader,
-                                               const Scene3dInstanceData* data, unsigned data_count, bool rgba,
-                                               bool private_material, bool retained_material = false,
-                                               bool shadow_depth = false) {
+                                               const Scene3dInstanceData* data, unsigned data_count,
+                                               const Scene3dGeometry& geometry, bool private_material,
+                                               bool retained_material = false, bool shadow_depth = false) {
     Scene3dEntry* entry = build->entry;
     static const char* types[] = {"float", "vec2", "vec3", "vec4"};
     StrBuf* vertex = strbuf_new();
     strbuf_append_str(vertex, scene3d_shader_common);
+    if (shader->clock_input) strbuf_append_str(vertex, "uniform float scene_clock;\n");
     strbuf_append_str(vertex, scene3d_shader_inputs);
     if (shader->skin_input) strbuf_append_str(vertex, scene3d_shader_skin);
-    strbuf_append_format(vertex, "layout(location=3) in %s color;\n", rgba ? "vec4" : "vec3");
+    strbuf_append_format(vertex, "layout(location=3) in %s color;\n", geometry.rgba ? "vec4" : "vec3");
+    // the locations scene3d_mesh_vertices binds: attribute lanes from 8, then instance data
+    unsigned location = 8;
+    for (unsigned i = 0; i < geometry.attribute_count; i++)
+        strbuf_append_format(vertex, "layout(location=%u) in %s %s;\n", location++,
+                             types[geometry.attributes[i].components - 1], geometry.attributes[i].name);
     for (unsigned i = 0; i < data_count; i++)
-        strbuf_append_format(vertex, "layout(location=%u) in %s %s;\n", 8 + i, types[data[i].components - 1],
+        strbuf_append_format(vertex, "layout(location=%u) in %s %s;\n", location++, types[data[i].components - 1],
                              data[i].name);
     strbuf_append_str(vertex, "#line 1\n");
     strbuf_append_str(vertex, shader->vertex);
     StrBuf* fragment = strbuf_new();
     strbuf_append_str(fragment, scene3d_shader_common);
+    if (shader->clock_input) strbuf_append_str(fragment, "uniform float scene_clock;\n");
+    if (shader->environment_input && !shadow_depth) {
+        strbuf_append_str(fragment, scene3d_cube_uv);
+        strbuf_append_str(fragment, scene3d_shader_environment);
+    }
     strbuf_append_str(fragment, "out vec4 fragment_color;\n#line 1\n");
     strbuf_append_str(fragment, shadow_depth ? (shader->shadow_fragment ? shader->shadow_fragment :
                                                "void main(){fragment_color=vec4(1.0);}") : shader->fragment);
@@ -3444,10 +3673,18 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
                                                         build->patching && private_material);
     strbuf_free(vertex);
     strbuf_free(fragment);
-    const char* host[12] = {"model_matrix", "view_matrix", "projection_matrix", "camera_position",
-                            "scene_shadow_map", "scene_shadow_matrix", "scene_shadow_params",
-                            "scene_shadow_size", "scene_shadow_active"};
-    unsigned host_count = shader->shadow_input ? 9 : 4;
+    const char* host[25] = {"model_matrix", "view_matrix", "projection_matrix", "camera_position"};
+    unsigned host_count = 4;
+    if (shader->clock_input) host[host_count++] = "scene_clock";
+    if (shader->shadow_cascades)
+        for (const char* name : scene3d_shader_cascade_names) host[host_count++] = name;
+    else if (shader->shadow_input)
+        for (const char* name : scene3d_shader_shadow_names) host[host_count++] = name;
+    if (shader->environment_input) {
+        host[host_count++] = "scene_environment";
+        host[host_count++] = "scene_environment_intensity";
+        host[host_count++] = "scene_environment_active";
+    }
     if (shader->shadow_caster) host[host_count++] = "scene_shadow_pass";
     if (shader->skin_input) {
         host[host_count++] = "scene_skin_palette";
@@ -3564,13 +3801,15 @@ static bool scene3d_bind_uniforms(Scene3dEntry* entry, NativeGlResource program,
                                   unsigned count, NativeGlDraw* draw) {
     for (unsigned i = 0; i < count; i++) {
         const Scene3dShaderUniform* u = &uniforms[i];
-        if (u->texture.id || u->simulation || u->picture) {
+        if (u->texture.id || u->simulation || u->picture || u->post_target) {
             if (draw->binding_count >= NATIVE_GL_BINDING_LIMIT)
                 return scene3d_fail(entry, "shader sampler quota exceeded");
             draw->bindings[draw->binding_count++] =
                 u->texture.id ? NativeGlBinding{u->name, u->texture, NATIVE_GL_BIND_TEXTURE}
                 : u->picture  ? NativeGlBinding{u->name, entry->picture_targets[u->picture - 1].target,
                                                NATIVE_GL_BIND_FLOAT}
+                : u->post_target ? NativeGlBinding{u->name, entry->post_target_textures[u->post_target - 1].target,
+                                                  NATIVE_GL_BIND_FLOAT}
                               : NativeGlBinding{u->name, u->simulation->variables[u->variable].state[u->simulation->current],
                                                NATIVE_GL_BIND_FLOAT};
         } else if (u->components &&
@@ -3586,6 +3825,42 @@ static bool scene3d_effect_numbers(Scene3dEntry* entry, DomElement* node, bool u
             scene3d_animated_number(entry, node, "radius", unreal ? .55f : 2.f, radius) && *radius >= 0 &&
             (!unreal || *radius <= 1)) ||
            scene3d_fail(entry, "bloom strength, threshold and radius must be finite nonnegative numbers");
+}
+// SH16: the chain's <target> children, found before materials, simulations and effects resolve their samplers:
+// an ID without dots unique among pictures and targets, `resolution-scale` of the postprocessing raster in (0, 1]
+// (default 1) or an integer `width` and `height` from 1 to 4096, and `mipmaps`
+static bool scene3d_find_post_targets(Scene3dBuild* build) {
+    Scene3dProjection* p = &build->entry->projection;
+    DomElement* chain = nullptr;
+    for (DomNode* child = build->root->first_child; child && !chain; child = child->next_sibling)
+        if (child->is_element() && scene3d_tag(child->as_element(), "postprocessing"))
+            chain = child->as_element();
+    for (DomNode* child = chain ? chain->first_child : nullptr; child; child = child->next_sibling) {
+        if (!child->is_element() || !scene3d_tag(child->as_element(), "target"))
+            continue;
+        DomElement* node = child->as_element();
+        if (p->post_target_count >= SCENE_POST_TARGET_LIMIT)
+            return scene3d_fail(build->entry, "postprocessing holds at most sixteen targets");
+        Scene3dPostTarget* target = &p->post_targets[p->post_target_count];
+        const char* id = scene3d_text(node, "id");
+        bool sized = scene3d_present(node, "width") || scene3d_present(node, "height");
+        float scale = 1, width = 0, height = 0;
+        if (!id || !*id || strchr(id, '.') || strlen(id) >= sizeof(target->id) || scene3d_picture_find(build, id) ||
+            scene3d_post_target_find(build, id) || node->first_child || (sized && scene3d_present(node, "resolution-scale")) ||
+            !scene3d_number(node, "resolution-scale", 1, &scale) || !(scale > 0 && scale <= 1) ||
+            (sized && (!scene3d_number(node, "width", 0, &width) || !scene3d_number(node, "height", 0, &height) ||
+                       width < 1 || height < 1 || width > 4096 || height > 4096 || floorf(width) != width ||
+                       floorf(height) != height)) ||
+            !scene3d_flag(node, "mipmaps", false, &target->mipmaps))
+            return scene3d_fail(build->entry, "postprocessing target requires an ID without dots and a resolution-scale in (0, 1] or integer width and height from 1 to 4096");
+        str_copy(target->id, sizeof(target->id), id, strlen(id));
+        target->scale = sized ? 0 : scale;
+        target->width = (unsigned)width;
+        target->height = (unsigned)height;
+        target->writer = -1;
+        p->post_target_count++;
+    }
+    return true;
 }
 static bool scene3d_build_effects(Scene3dBuild* build) {
     Scene3dEntry* entry = build->entry;
@@ -3603,11 +3878,14 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
         if (child->is_element()) {
             DomElement* node = child->as_element();
             const char *type = scene3d_text(node, "type"), *domain = scene3d_text(node, "domain");
+            if (scene3d_tag(node, "target"))
+                continue; // SH16: found by scene3d_find_post_targets
             if (!scene3d_tag(node, "effect") || node->first_child || p->effect_count >= SCENE_EFFECT_LIMIT)
-                return scene3d_fail(entry, "postprocessing requires at most eight effect children");
+                return scene3d_fail(entry, "postprocessing requires at most sixteen effect children");
             Scene3dEffect* effect = &p->effects[p->effect_count++];
             effect->source = dom_node_ref(node);
             effect->half_target = -1;
+            effect->output = -1;
             if (type && !strcmp(type, "bloom"))
                 effect->kind = SCENE_EFFECT_BLOOM;
             else if (type && !strcmp(type, "fxaa"))
@@ -3641,14 +3919,27 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
             if (!scene3d_flag(node, "sample-sequence", false, &effect->sample_sequence) ||
                 !scene3d_flag(node, "background-input", false, &background_input) ||
                 !scene3d_flag(node, "depth-input", false, &effect->depth_input) ||
-                !scene3d_flag(node, "shadow-input", false, &effect->shadow_input) ||
+                !scene3d_shadow_input(node, &effect->shadow_input, &effect->shadow_cascades) ||
                 !scene3d_flag(node, "half-a-input", false, &effect->half_input[0]) ||
                 !scene3d_flag(node, "half-b-input", false, &effect->half_input[1]) ||
                 !scene3d_flag(node, "history-input", false, &effect->history_input))
                 return scene3d_fail(entry, "postprocessing inputs must be boolean");
+            // SH16: `output` names the chain target this effect writes, its one writer
+            if (scene3d_present(node, "output")) {
+                const char* output = scene3d_text(node, "output");
+                unsigned k = output ? scene3d_post_target_find(build, output) : 0;
+                if (!k)
+                    return scene3d_fail(entry, "postprocessing output names no target of the chain");
+                if (effect->half_target >= 0 || effect->history_input)
+                    return scene3d_fail(entry, "postprocessing output requires a target ID, without half-target or history-input");
+                if (p->post_targets[k - 1].writer >= 0)
+                    return scene3d_fail(entry, "postprocessing target requires exactly one writer");
+                effect->output = (int)k - 1;
+            }
             unsigned inputs = (effect->half_input[0] ? 1u : 0u) | (effect->half_input[1] ? 2u : 0u);
             if ((effect->kind != SCENE_EFFECT_SHADER || effect->display) &&
-                (effect->half_target >= 0 || effect->depth_input || effect->shadow_input || effect->history_input || background_input || inputs))
+                (effect->half_target >= 0 || effect->output >= 0 || effect->depth_input || effect->shadow_input ||
+                 effect->history_input || background_input || inputs))
                 return scene3d_fail(entry, "postprocessing inputs require a linear shader effect");
             if (effect->sample_sequence && (!effect->history_input || effect->half_target >= 0))
                 return scene3d_fail(entry, "a sample sequence requires main-chain shader history");
@@ -3685,6 +3976,12 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 return scene3d_fail(entry, "shader effect requires a fragment source");
             if (!scene3d_shader_uniforms(build, node, true, &effect->uniforms, &effect->uniform_count, nullptr, 2))
                 return false;
+            // SH16: a target is sampled only after its writer drew it; this effect's own output is not yet written
+            for (unsigned u = 0; u < effect->uniform_count; u++)
+                if (effect->uniforms[u].post_target && p->post_targets[effect->uniforms[u].post_target - 1].writer < 0)
+                    return scene3d_fail(entry, "postprocessing targets are sampled only by effects after their writer");
+            if (effect->output >= 0)
+                p->post_targets[effect->output].writer = (int)p->effect_count - 1;
             StrBuf* vertex = strbuf_create("#version 330 core\n");
             strbuf_append_str(vertex, scene3d_fullscreen_vertex);
             StrBuf* fragment = strbuf_create(scene3d_post_header);
@@ -3692,7 +3989,7 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
             strbuf_append_str(fragment, body);
             // Main color effects preserve silhouette alpha. Auxiliary targets retain the
             // shader's alpha for data such as volume transmittance.
-            strbuf_append_str(fragment, effect->half_target >= 0
+            strbuf_append_str(fragment, effect->half_target >= 0 || effect->output >= 0
                 ? "\n#undef main\nvoid main(){effect_main();}\n"
                 : "\n#undef main\nvoid main(){effect_main();fragment_color.a=texture(color_input,gl_FragCoord.xy/resolution).a;}\n");
             effect->program = scene3d_cached_program(entry, vertex->str, fragment->str, "shader effect");
@@ -3712,7 +4009,9 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                                           "scene_previous_view", "scene_previous_camera_world"};
                 for (const char* name : previous) host[host_count++] = name;
             }
-            if (effect->shadow_input)
+            if (effect->shadow_cascades)
+                for (const char* name : scene3d_shader_cascade_names) host[host_count++] = name;
+            else if (effect->shadow_input)
                 for (const char* name : scene3d_shader_shadow_names) host[host_count++] = name;
             if (effect->half_input[0]) host[host_count++] = "scene_half_a";
             if (effect->half_input[1]) host[host_count++] = "scene_half_b";
@@ -3723,6 +4022,9 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 return false;
             scene3d_find_shader(entry, effect->program)->effect = true;
         }
+    for (unsigned k = 0; k < p->post_target_count; k++)
+        if (p->post_targets[k].writer < 0)
+            return scene3d_fail(entry, "postprocessing target requires exactly one writer");
     return true;
 }
 static void scene3d_simulation_release(NativeGlContext* graphics, Scene3dSimulation* simulation) {
@@ -3981,8 +4283,9 @@ static bool scene3d_find_pictures(Scene3dBuild* build, DomElement* node, bool en
                 floorf(height) != height)
                 return scene3d_fail(build->entry, "picture requires a unique ID without dots and integer width and height from 1 to 4096");
             if (!scene3d_flag(element, "mipmaps", false, &record->mipmaps) ||
+                !scene3d_flag(element, "depth-buffer", true, &record->depth_buffer) ||
                 !scene3d_color(element, "background", "transparent", record->background))
-                return scene3d_fail(build->entry, "invalid picture mipmaps flag or background");
+                return scene3d_fail(build->entry, "invalid picture mipmaps flag or background, or depth-buffer flag");
             record->source = dom_node_ref(element);
             str_copy(record->id, sizeof(record->id), id, strlen(id));
             record->width = (unsigned)width;
@@ -4266,8 +4569,13 @@ static NativeGlResource scene3d_mesh_vertices(NativeGlContext* graphics, const S
     for (unsigned i = 0; i < 4; i++)
         attributes[count++] = {mesh.instances, i + 4, 4, 16 * sizeof(float), i * 4 * sizeof(float),
                                mesh.instance_divisor};
+    // SH9: attribute lanes take the shader inputs from location 8, then instance data follows
+    unsigned location = 8;
+    for (unsigned i = 0; i < geometry.attribute_count; i++)
+        attributes[count++] = {geometry.vertices, location++, geometry.attributes[i].components,
+                               geometry.vertex_stride, geometry.attributes[i].offset, 0};
     for (unsigned i = 0; i < mesh.retained_data_count; i++)
-        attributes[count++] = {mesh.instance_data[i], 8 + i, mesh.retained_data[i].components, 0, 0, 1};
+        attributes[count++] = {mesh.instance_data[i], location++, mesh.retained_data[i].components, 0, 0, 1};
     return native_gl_vertices(graphics, attributes, count, geometry.indices);
 }
 
@@ -4388,6 +4696,12 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
         return scene3d_fail(build->entry, "shader materials cannot draw skinned or morphed geometry without skin input");
     if (shaded && material->shader->skin_input && data_count)
         return scene3d_fail(build->entry, "shader skin input cannot share instance data locations");
+    if (shaded && geometry->attribute_count + data_count > SCENE3D_SHADER_INPUT_LIMIT)
+        return scene3d_fail(build->entry, "geometry attributes and instance data share at most 6 shader inputs");
+    for (unsigned a = 0; shaded && a < geometry->attribute_count; a++)
+        for (unsigned i = 0; i < data_count; i++)
+            if (!strcmp(geometry->attributes[a].name, data[i].name))
+                return scene3d_fail(build->entry, "geometry attributes and instance data need distinct names");
     // SP3: meshes cast and receive unless they opt out; it matters only once a light casts
     if (!scene3d_flag(build->mesh_source, "cast-shadow", geometry->topology == SCENE_TRIANGLES, &mesh->cast_shadow) ||
         !scene3d_flag(build->mesh_source, "receive-shadow", geometry->topology == SCENE_TRIANGLES,
@@ -4442,6 +4756,38 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
         if (!scene3d_resource(build, mesh->palette))
             return false;
     }
+    float* ring = nullptr;
+    unsigned ring_size = 0;
+    if (scene3d_present(build->mesh_source, "instance-ring")) {
+        if (!matrices || count > 64 || data_count || geometry->topology != SCENE_TRIANGLES || !geometry->index_count ||
+            material->shader || mesh->cast_shadow || mesh->bone_count || geometry->morph_count ||
+            scene3d_transparent(material, geometry) ||
+            !scene3d_numbers(build->mesh_source, "instance-ring", pool, &ring, &ring_size, 4) ||
+            ring_size != 4 || ring[2] < 0 || ring[2] >= ring[3])
+            return scene3d_fail(build->entry, "instance-ring requires opaque indexed static placements and an ordered XZ ring");
+        mesh->instance_hash = hashmap_xxhash3(ring, 4 * sizeof(float), mesh->instance_hash, 0);
+        for (unsigned i = 0; i < count; ++i) {
+            const float* m = matrices + i * 16;
+            float x = m[12] - ring[0], z = m[14] - ring[1], d = x*x + z*z;
+            if (d < ring[2] || d >= ring[3]) mesh->ring_excluded |= UINT64_C(1) << i;
+        }
+        if (!native_gl_instance_ring_supported(build->entry->graphics)) {
+            // Keep the same draw on GL 3.3 devices without indirect commands.
+            float* accepted = (float*)pool_alloc(pool, count * 16 * sizeof(float));
+            if (!accepted) return false;
+            unsigned kept = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                const float* m = matrices + 16 * i;
+                if (!(mesh->ring_excluded & (UINT64_C(1) << i)))
+                    memcpy(accepted + 16 * kept++, m, 16 * sizeof(float));
+            }
+            if (!kept) return true;
+            matrices = mesh->instance_matrices = accepted;
+            count = mesh->instance_count = kept;
+            mesh->ring_excluded = 0;
+            ring = nullptr;
+        }
+    }
     bool unit = !matrices;
     const bool shared_unit = unit && count == 1 && !data_count;
     // SH3: instanced draws without matrices advance the identity once over their capacity.
@@ -4458,7 +4804,9 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
                 return false;
         }
         mesh->instances =
-            unit ? identity : native_gl_buffer(build->entry->graphics, matrices, count * 16 * sizeof(float), false);
+            unit ? identity : ring ? native_gl_instance_ring(build->entry->graphics, matrices, count,
+                                                             geometry->index_count, ring)
+                                   : native_gl_buffer(build->entry->graphics, matrices, count * 16 * sizeof(float), false);
         if (!unit && !scene3d_resource(build, mesh->instances, true))
             return false;
         for (unsigned i = 0; i < data_count; i++) {
@@ -4472,12 +4820,12 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
             return false;
     }
     if (shaded) {
-        mesh->program = scene3d_shader_program(build, material->shader, data, data_count, geometry->rgba,
+        mesh->program = scene3d_shader_program(build, material->shader, data, data_count, *geometry,
                                                material->branch_local);
         if (!mesh->program.id) return false;
         if (material->shader->shadow_caster && mesh->cast_shadow) {
             mesh->shader_shadow_program = scene3d_shader_program(build, material->shader, data, data_count,
-                geometry->rgba, material->branch_local, false, true);
+                *geometry, material->branch_local, false, true);
             if (!mesh->shader_shadow_program.id) return false;
         }
     }
@@ -4850,8 +5198,9 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
     Scene3dInstanceData colors = {};
     bool has_colors = scene3d_present(node, "instance-colors");
     if (has_colors) {
+        // built-in instance colors read location 8, which attribute lanes also take
         if (material->shader || kind != SCENE_TRIANGLES || !count || count % 16 || geometry->bone_index_count ||
-            geometry->morph_count || scene3d_present(node, "skeleton"))
+            geometry->morph_count || geometry->attribute_count || scene3d_present(node, "skeleton"))
             return scene3d_fail(build->entry, "instance colors require built-in triangle meshes with instance matrices");
         float* values = nullptr;
         unsigned length = 0;
@@ -4869,6 +5218,8 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
         return false;
     Scene3dMatrix identity = scene3d_identity();
     bool authored_matrices = count != 0;
+    if (scene3d_present(node, "instance-ring") && (!authored_matrices || count > 64 * 16))
+        return scene3d_fail(build->entry, "instance-ring requires 1..64 authored matrices");
     if (!count) {
         matrices = identity.v;
         count = 16;
@@ -4901,7 +5252,7 @@ static bool scene3d_mesh(Scene3dBuild* build, DomElement* node, const Scene3dMat
         return false;
     // transparent instances need individual world bounds for global back-to-front ordering.
     // mirrored opaque instances share each winding batch so culling stays correct.
-    if (count == 16 || scene3d_transparent(material, geometry)) {
+    if ((count == 16 && !scene3d_present(node, "instance-ring")) || scene3d_transparent(material, geometry)) {
         for (unsigned i = 0; i < count; i += 16) {
             Scene3dMatrix instance;
             memcpy(instance.v, matrices + i, sizeof(instance.v));
@@ -6343,16 +6694,25 @@ static bool scene3d_prepare_audio(Scene3dEntry* entry, DomElement* root) {
     }
     entry->audio = audio; return true;
 }
+// RI-322: the physics, particle, audio and navigation owners write `entry->diagnostic` themselves, without
+// scene3d_fail's log line, so a rejected frame logs their text here
+static bool scene3d_service_failed(Scene3dEntry* entry, const char* service) {
+    log_error("scene3d %s: %s", service, entry->diagnostic);
+    return false;
+}
 static bool scene3d_prepare_services(Scene3dEntry* entry, DomElement* root, bool automatic = true) {
-    if (!entry || !scene3d_prepare_physics(entry, root, automatic) || !scene3d_prepare_animation(entry, root))
+    if (!entry)
         return false;
+    if (!scene3d_prepare_physics(entry, root, automatic) || !scene3d_prepare_animation(entry, root))
+        return scene3d_service_failed(entry, "services");
     if (!entry->particles)
         entry->particles =
             scene3d_particles_create(root, entry->runtime, {entry, scene3d_particle_acquire, &entry->particle_owners});
-    return entry->particles &&
-           scene3d_particles_prepare(entry->particles, root, automatic, entry->diagnostic, sizeof(entry->diagnostic)) &&
-           scene3d_prepare_audio(entry, root) && scene3d_audio_prepare(entry->audio, root, entry->animation,
-               entry->physics, entry->diagnostic, sizeof(entry->diagnostic));
+    return (entry->particles &&
+            scene3d_particles_prepare(entry->particles, root, automatic, entry->diagnostic, sizeof(entry->diagnostic)) &&
+            scene3d_prepare_audio(entry, root) && scene3d_audio_prepare(entry->audio, root, entry->animation,
+                entry->physics, entry->diagnostic, sizeof(entry->diagnostic))) ||
+           scene3d_service_failed(entry, "services");
 }
 static const char* scene3d_sample_services(void* owner, double time) {
     return scene3d_audio_sample(((Scene3dEntry*)owner)->audio, time);
@@ -6378,7 +6738,8 @@ static Scene3dNavigation* scene3d_navigation_state(Scene3dEntry* entry, DomEleme
 }
 static bool scene3d_prepare_navigation(Scene3dEntry* entry, DomElement* root) {
     auto* navigation = scene3d_navigation_state(entry, root);
-    return navigation && scene3d_navigation_prepare(navigation, root, entry->diagnostic, sizeof(entry->diagnostic));
+    return (navigation && scene3d_navigation_prepare(navigation, root, entry->diagnostic, sizeof(entry->diagnostic))) ||
+           scene3d_service_failed(entry, "navigation");
 }
 static const char* scene3d_admit_services(void* owner) {
     auto* entry = (Scene3dEntry*)owner;
@@ -6637,8 +6998,9 @@ void scene3d_context_lost(DomElement* root) {
     e->hdr_target = {};
     e->upscale = {};
     for (auto& variants : e->output_programs)
-        for (auto& program : variants)
-            program = {};
+        for (auto& layouts : variants)
+            for (auto& program : layouts)
+                program = {};
     e->white = {};
     scene3d_retire_snapshot(e);
     e->mutation_epoch = DOM_MUTATION_EPOCH_UNSTAMPED;
@@ -6677,11 +7039,13 @@ void scene3d_context_lost(DomElement* root) {
         e->post_history[i] = e->post_history_depth[i] = e->post_aux_history[i] = {};
         e->post_aux_history_valid[i] = false;
     }
-    e->post_depth_copy = {};
+    e->post_depth_copy[0] = e->post_depth_copy[1] = {};
     for (auto& picture : e->picture_targets) picture = {};
+    for (auto& texture : e->post_target_textures) texture = {};
     e->post_history_valid = false;
     e->post_width = e->post_height = e->post_needs = 0;
     e->hdr_sampled_depth = false;
+    e->target_samples = 0;
     e->transmission_target = {};
     e->transmission_copy = {};
     e->transmission_width = e->transmission_height = 0;
@@ -7500,7 +7864,8 @@ vec3 tone_map(vec3 color) {
 #endif
 )GLSL";
 static const char* scene3d_output_fragment = R"GLSL(
-uniform sampler2DMS color_input;
+// texelFetch's last argument is a sample of a multisampled scene and the level (0) of a one-sample one
+uniform SCENE_SAMPLES color_input;
 uniform vec4 background;
 #if POSTPROCESSING
 uniform sampler2D resolved_input, processed_input;
@@ -7510,9 +7875,13 @@ vec4 shade_sample(ivec2 pixel, vec4 scene) {
     vec3 color = scene.a > 0.0 ? scene.rgb / scene.a : vec3(0.0);
     vec3 addition=vec3(0.0);
 #if POSTPROCESSING
-    // carry the resolved image change back to each original coverage sample.
-    vec3 delta=texelFetch(processed_input,pixel,0).rgb-texelFetch(resolved_input,pixel,0).rgb;
-    color=max(color+delta,vec3(0.0));addition=max(delta,vec3(0.0));
+    // carry the resolved image change back to each original coverage sample: a brightening change adds to
+    // every sample, a darkening one scales each. Both keep the pixel's mean; an added darkening clamped at
+    // zero left a bright edge sample most of the light the effects removed (fireflies under water).
+    vec3 processed=texelFetch(processed_input,pixel,0).rgb,resolved=texelFetch(resolved_input,pixel,0).rgb;
+    vec3 delta=processed-resolved;
+    color=mix(color*max(processed,vec3(0.0))/max(resolved,vec3(1e-20)),color+delta,greaterThanEqual(delta,vec3(0.0)));
+    addition=max(delta,vec3(0.0));
 #endif
 #if TONE_MAPPING > 0
     color = tone_map(color);
@@ -7548,67 +7917,6 @@ void main() {
 }
 )GLSL";
 
-// Reading Three.js r186's cube-UV atlas (its cube_uv_reflection_fragment): a direction picks a
-// face and a texel inside that face's one-texel border; levels below 16 texels are the extra
-// roughness levels side by side. Shared by the environment filter and environment-lit materials.
-static const char* scene3d_cube_uv = R"GLSL(
-const float CUBEUV_TEXEL_WIDTH = 1.0/768.0, CUBEUV_TEXEL_HEIGHT = 1.0/1024.0, CUBEUV_MAX_MIP = 8.0;
-const float cubeUV_minMipLevel = 4.0, cubeUV_minTileSize = 16.0;
-float getFace(vec3 direction) {
-    vec3 absDirection = abs(direction);
-    float face = -1.0;
-    if (absDirection.x > absDirection.z) {
-        if (absDirection.x > absDirection.y) face = direction.x > 0.0 ? 0.0 : 3.0;
-        else face = direction.y > 0.0 ? 1.0 : 4.0;
-    } else {
-        if (absDirection.z > absDirection.y) face = direction.z > 0.0 ? 2.0 : 5.0;
-        else face = direction.y > 0.0 ? 1.0 : 4.0;
-    }
-    return face;
-}
-vec2 getUV(vec3 direction, float face) {
-    vec2 uv;
-    if (face == 0.0) uv = vec2(direction.z, direction.y) / abs(direction.x);
-    else if (face == 1.0) uv = vec2(-direction.x, -direction.z) / abs(direction.y);
-    else if (face == 2.0) uv = vec2(-direction.x, direction.y) / abs(direction.z);
-    else if (face == 3.0) uv = vec2(-direction.z, direction.y) / abs(direction.x);
-    else if (face == 4.0) uv = vec2(-direction.x, direction.z) / abs(direction.y);
-    else uv = vec2(direction.x, direction.y) / abs(direction.z);
-    return 0.5 * (uv + 1.0);
-}
-vec3 bilinearCubeUV(sampler2D envMap, vec3 direction, float mipInt) {
-    float face = getFace(direction);
-    float filterInt = max(cubeUV_minMipLevel - mipInt, 0.0);
-    mipInt = max(mipInt, cubeUV_minMipLevel);
-    float faceSize = exp2(mipInt);
-    vec2 uv = getUV(direction, face) * (faceSize - 2.0) + 1.0;
-    if (face > 2.0) { uv.y += faceSize; face -= 3.0; }
-    uv.x += face * faceSize;
-    uv.x += filterInt * 3.0 * cubeUV_minTileSize;
-    uv.y += 4.0 * (exp2(CUBEUV_MAX_MIP) - faceSize);
-    uv.x *= CUBEUV_TEXEL_WIDTH;
-    uv.y *= CUBEUV_TEXEL_HEIGHT;
-    return textureLod(envMap, uv, 0.0).rgb;
-}
-float roughnessToMip(float roughness) {
-    float mip = 0.0;
-    if (roughness >= 0.8) mip = (1.0 - roughness) * (-1.0 + 2.0) / (1.0 - 0.8) - 2.0;
-    else if (roughness >= 0.4) mip = (0.8 - roughness) * (2.0 + 1.0) / (0.8 - 0.4) - 1.0;
-    else if (roughness >= 0.305) mip = (0.4 - roughness) * (3.0 - 2.0) / (0.4 - 0.305) + 2.0;
-    else if (roughness >= 0.21) mip = (0.305 - roughness) * (4.0 - 3.0) / (0.305 - 0.21) + 3.0;
-    else mip = -2.0 * log2(1.16 * roughness);
-    return mip;
-}
-vec4 textureCubeUV(sampler2D envMap, vec3 sampleDir, float roughness) {
-    float mip = clamp(roughnessToMip(roughness), -2.0, CUBEUV_MAX_MIP);
-    float mipF = fract(mip);
-    float mipInt = floor(mip);
-    vec3 color0 = bilinearCubeUV(envMap, sampleDir, mipInt);
-    if (mipF == 0.0) return vec4(color0, 1.0);
-    vec3 color1 = bilinearCubeUV(envMap, sampleDir, mipInt + 1.0);
-    return vec4(mix(color0, color1, mipF), 1.0);
-}
-)GLSL";
 // An image environment unwraps into the atlas's top level by the same quads, each texel reading the
 // equirectangular image along its direction (Three.js r186 EquirectangularToCubeUV).
 static const char* scene3d_unwrap_fragment = R"GLSL(#version 330 core
@@ -8992,9 +9300,20 @@ struct Scene3dSharedAssetEdits {
     }
 };
 
+// a shader material's vertex prefix declares the color width and each attribute lane
+static bool scene3d_same_vertex_inputs(const Scene3dGeometry& live, const Scene3dGeometry& next) {
+    if (next.rgba != live.rgba || next.attribute_count != live.attribute_count)
+        return false;
+    for (unsigned i = 0; i < next.attribute_count; i++)
+        if (next.attributes[i].components != live.attributes[i].components ||
+            strcmp(next.attributes[i].name, live.attributes[i].name))
+            return false;
+    return true;
+}
+
 static bool scene3d_same_geometry_layout(const Scene3dGeometry& live, const Scene3dGeometry& next) {
     return next.vertex_count == live.vertex_count && next.lanes == live.lanes &&
-           next.vertex_stride == live.vertex_stride && next.rgba == live.rgba;
+           next.vertex_stride == live.vertex_stride && scene3d_same_vertex_inputs(live, next);
 }
 
 static bool scene3d_same_indices(const Scene3dGeometry& live, const Scene3dGeometry& next,
@@ -9075,9 +9394,9 @@ struct Scene3dGeometryBindingPatch {
                 if (!binding->vertices.id)
                     return scene3d_fail(entry, native_gl_diagnostic(graphics));
             }
-            if (mesh->material->shader && live.rgba != next.rgba) {
+            if (mesh->material->shader && !scene3d_same_vertex_inputs(live, next)) {
                 binding->program = scene3d_shader_program(&build, mesh->material->shader, mesh->retained_data,
-                    mesh->retained_data_count, next.rgba, mesh->material->branch_local, true);
+                    mesh->retained_data_count, next, mesh->material->branch_local, true);
                 if (!binding->program.id)
                     return false;
             }
@@ -9351,7 +9670,7 @@ struct Scene3dMaterialPatch {
             bindings = binding;
             if (next->shader) {
                 binding->program = scene3d_shader_program(&build, next->shader, mesh->retained_data,
-                    mesh->retained_data_count, geometry->rgba, false);
+                    mesh->retained_data_count, *geometry, false);
                 if (!binding->program.id)
                     return false;
             }
@@ -10356,6 +10675,8 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
     const char* tone = scene3d_text(root, "tone-mapping");
     if (!scene3d_flag(root, "frustum-culling", true, &p->frustum_culling))
         return scene3d_fail(entry, "invalid frustum-culling flag");
+    if (!scene3d_flag(root, "antialias", true, &p->antialias))
+        return scene3d_fail(entry, "scene antialias must be a boolean");
     if (!scene3d_flag(root, "__lambda_fit_model", false, &p->fit_model))
         return scene3d_fail(entry, "invalid model framing flag");
     build.model_thumbnail = p->fit_model && ui->preview_still_images;
@@ -10368,7 +10689,8 @@ static bool scene3d_compile(Scene3dEntry* entry, DomElement* root, UiContext* ui
     build.environment = scene3d_text(root, "environment");
     bool valid = scene3d_read_appearance(entry, root) &&
                  scene3d_index_definitions(&build) && scene3d_index_branches(&build, scan) &&
-                 scene3d_find_pictures(&build, root, false) && scene3d_build_simulations(&build) &&
+                 scene3d_find_pictures(&build, root, false) && scene3d_find_post_targets(&build) &&
+                 scene3d_build_simulations(&build) &&
                  scene3d_build_effects(&build);
     if (valid && build.model_thumbnail) scene3d_plan_thumbnail(&build, aspect, pixel_width, pixel_height);
     if (valid) valid = scene3d_project_node(&build, root);
@@ -10449,6 +10771,56 @@ static bool scene3d_uniform(Scene3dEntry* entry, NativeGlResource program, const
     NativeGlUniform uniform = native_gl_uniform(entry->graphics, program, name);
     // each variant's compiler drops the uniforms it never reads
     return uniform.location < 0 || native_gl_uniform_set(entry->graphics, uniform, values, components, count);
+}
+// A shader's shadow input (SH10): the first single-map directional light, or with `cascades` the
+// first directional light with two or more cascades; blank maps and an inactive flag otherwise.
+static bool scene3d_bind_shader_shadow(Scene3dEntry* entry, NativeGlResource program, const Scene3dShadows* shadows,
+                                       bool cascades, NativeGlDraw* draw) {
+    unsigned first = 0, count = 0;
+    if (shadows)
+        for (unsigned i = 0; i < shadows->count && !count; i++) {
+            const Scene3dShadow& slot = shadows->slots[i];
+            if (slot.kind == 0 && slot.cascade == 0 && (cascades ? slot.cascades >= 2 : slot.cascades == 1) &&
+                entry->shadow_maps[i].id)
+                first = i, count = slot.cascades;
+        }
+    const Scene3dShadow* shadow = count ? &shadows->slots[first] : nullptr;
+    const Scene3dMatrix identity = scene3d_identity();
+    const float blank[4] = {}, active = shadow ? 1.f : 0.f, size = shadow ? (float)shadow->size : 1.f;
+    if (!scene3d_uniform(entry, program, "scene_shadow_params", shadow ? shadow->params : blank, 4) ||
+        !scene3d_uniform(entry, program, "scene_shadow_size", &size, 1) ||
+        !scene3d_uniform(entry, program, "scene_shadow_active", &active, 1))
+        return false;
+    if (!cascades) {
+        if (draw->binding_count >= NATIVE_GL_BINDING_LIMIT) return scene3d_fail(entry, "shader sampler quota exceeded");
+        draw->bindings[draw->binding_count++] = {"scene_shadow_map", shadow ? entry->shadow_maps[first] : entry->shadow_blank,
+                                                 NATIVE_GL_BIND_SHADOW};
+        return scene3d_uniform(entry, program, "scene_shadow_matrix", shadow ? shadow->matrix : identity.v, 16);
+    }
+    // per cascade, as Three.js's SunLightShadow records it: the map, world to map coordinates, and the
+    // view depths where it begins, ends and starts fading into the next, then its depth span in world
+    // units (so a shader can state its bias in metres)
+    static const char* maps[SCENE_SHADOW_LIMIT] = {"scene_shadow_cascade0", "scene_shadow_cascade1",
+                                                   "scene_shadow_cascade2", "scene_shadow_cascade3"};
+    float matrices[SCENE_SHADOW_LIMIT][16], ranges[SCENE_SHADOW_LIMIT][4] = {}, cascade_count = (float)count;
+    for (unsigned c = 0; c < SCENE_SHADOW_LIMIT; c++) {
+        const Scene3dShadow* slot = c < count ? &shadows->slots[first + c] : nullptr;
+        memcpy(matrices[c], slot ? slot->matrix : identity.v, sizeof(matrices[c]));
+        if (slot) {
+            const float* m = slot->matrix;
+            float depth = sqrtf(m[2] * m[2] + m[6] * m[6] + m[10] * m[10]);
+            ranges[c][0] = c ? ranges[c - 1][2] : -1e10f;
+            ranges[c][1] = slot->cascade_far;
+            ranges[c][2] = slot->cascade_far - slot->cascade_transition * (slot->cascade_far - slot->cascade_near);
+            ranges[c][3] = depth > 0 ? 1 / depth : 0;
+        }
+        if (draw->binding_count >= NATIVE_GL_BINDING_LIMIT) return scene3d_fail(entry, "shader sampler quota exceeded");
+        draw->bindings[draw->binding_count++] = {maps[c], slot ? entry->shadow_maps[first + c] : entry->shadow_blank,
+                                                 NATIVE_GL_BIND_SHADOW};
+    }
+    return scene3d_uniform(entry, program, "scene_shadow_count", &cascade_count, 1) &&
+           scene3d_uniform(entry, program, "scene_shadow_matrices[0]", matrices[0], 16, SCENE_SHADOW_LIMIT) &&
+           scene3d_uniform(entry, program, "scene_shadow_ranges[0]", ranges[0], 4, SCENE_SHADOW_LIMIT);
 }
 static bool scene3d_bind_uv(Scene3dEntry* entry, NativeGlResource program, const Scene3dMaterial* material,
                             bool base_only = false) {
@@ -10576,6 +10948,10 @@ static bool scene3d_draw_shader(Scene3dEntry* entry, const Scene3dPass& pass, Sc
         !scene3d_uniform(entry, program, "projection_matrix", pass.clip.v, 16) ||
         !scene3d_uniform(entry, program, "camera_position", camera.v + 12, 3))
         return false;
+    if (shader->clock_input) {
+        float clock = (float)fmax(0.0, scene3d_animation_time(entry->animation));
+        if (!scene3d_uniform(entry, program, "scene_clock", &clock, 1)) return false;
+    }
     float shadow_pass = shadow_depth ? 1.f : 0.f;
     if (shader->shadow_caster && !scene3d_uniform(entry, program, "scene_shadow_pass", &shadow_pass, 1)) return false;
     NativeGlDraw draw = {program,
@@ -10604,25 +10980,20 @@ static bool scene3d_draw_shader(Scene3dEntry* entry, const Scene3dPass& pass, Sc
         draw.bindings[draw.binding_count++] = {"scene_skin_palette", mesh->bone_count ? mesh->palette : entry->white,
                                                NATIVE_GL_BIND_TEXTURE};
     }
-    if (shader->shadow_input) {
-        const Scene3dShadow* shadow = nullptr;
-        unsigned index = 0;
-        if (mesh->receive_shadow && pass.shadows)
-            for (unsigned i = 0; i < pass.shadows->count; i++)
-                if (pass.shadows->slots[i].kind == 0 && pass.shadows->slots[i].cascades == 1 &&
-                    entry->shadow_maps[i].id) {
-                    shadow = &pass.shadows->slots[i]; index = i; break;
-                }
-        Scene3dMatrix identity = scene3d_identity();
-        const float blank[4] = {}, active = shadow ? 1.f : 0.f, size = shadow ? (float)shadow->size : 1.f;
-        if (!scene3d_uniform(entry, program, "scene_shadow_matrix", shadow ? shadow->matrix : identity.v, 16) ||
-            !scene3d_uniform(entry, program, "scene_shadow_params", shadow ? shadow->params : blank, 4) ||
-            !scene3d_uniform(entry, program, "scene_shadow_size", &size, 1) ||
-            !scene3d_uniform(entry, program, "scene_shadow_active", &active, 1)) return false;
+    if (shader->shadow_input &&
+        !scene3d_bind_shader_shadow(entry, program, mesh->receive_shadow ? pass.shadows : nullptr,
+                                    shader->shadow_cascades, &draw))
+        return false;
+    if (shader->environment_input) {
+        // an environment capture is building the atlas, so its passes read none
+        bool lit = pass.environment && entry->environment_atlas.id;
+        const float active = lit ? 1.f : 0.f;
+        if (!scene3d_uniform(entry, program, "scene_environment_intensity", &pass.environment_intensity, 1) ||
+            !scene3d_uniform(entry, program, "scene_environment_active", &active, 1)) return false;
         if (draw.binding_count >= NATIVE_GL_BINDING_LIMIT)
             return scene3d_fail(entry, "shader sampler quota exceeded");
-        draw.bindings[draw.binding_count++] = {"scene_shadow_map", shadow ? entry->shadow_maps[index] : entry->shadow_blank,
-                                              NATIVE_GL_BIND_SHADOW};
+        draw.bindings[draw.binding_count++] = lit ? NativeGlBinding{"scene_environment", entry->environment_atlas, NATIVE_GL_BIND_FLOAT}
+                                                  : NativeGlBinding{"scene_environment", entry->white, NATIVE_GL_BIND_TEXTURE};
     }
     // Match transparent double-sided materials that composite back faces first.
     if (!shadow_depth && shader->double_sided_pass) {
@@ -11282,6 +11653,7 @@ static bool scene3d_mesh_bounds(const Scene3dMesh* mesh, const Scene3dMatrix& vi
     const Scene3dMatrix world_to_view = scene3d_multiply(view, mesh->world);
     for (unsigned k = 0; k < instances; k++) {
         Scene3dMatrix instance_to_view = world_to_view;
+        if (mesh->ring_excluded && (mesh->ring_excluded & (UINT64_C(1) << k))) continue;
         if (mesh->instance_matrices) {
             Scene3dMatrix instance;
             memcpy(instance.v, mesh->instance_matrices + k * 16, sizeof(instance.v));
@@ -11881,9 +12253,9 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
         native_gl_release(entry->graphics, program);
         program = {};
     }
-    if (!(needs & 448u) && entry->post_depth_copy.id) {
-        native_gl_release(entry->graphics, entry->post_depth_copy);
-        entry->post_depth_copy = {};
+    for (auto& copy : entry->post_depth_copy) if (!(needs & 448u) && copy.id) {
+        native_gl_release(entry->graphics, copy);
+        copy = {};
     }
     if (entry->post_width == width && entry->post_height == height && entry->post_needs == needs)
         return true;
@@ -11962,6 +12334,36 @@ static bool scene3d_post_prepare(Scene3dEntry* entry, unsigned width, unsigned h
     entry->post_needs = needs;
     return true;
 }
+// SH16: each postprocessing target's retained RGBA16F texture at its size for this raster (floor of its resolution-scale
+// times the raster, at least one texel, or its fixed size), kept while the size and mip flag are unchanged;
+// textures no target uses any more are released.
+static bool scene3d_post_targets_prepare(Scene3dEntry* entry) {
+    const Scene3dProjection* p = &entry->projection;
+    for (unsigned k = 0; k < SCENE_POST_TARGET_LIMIT; k++) {
+        Scene3dPictureTarget* texture = &entry->post_target_textures[k];
+        const Scene3dPostTarget* target = k < p->post_target_count ? &p->post_targets[k] : nullptr;
+        unsigned width = 0, height = 0;
+        if (target) {
+            // INT_CAST_OK: texel counts of a GPU target
+            width = target->scale ? (unsigned)fmaxf(1.f, floorf(target->scale * (float)entry->post_width)) : target->width;
+            height = target->scale ? (unsigned)fmaxf(1.f, floorf(target->scale * (float)entry->post_height)) : target->height;
+        }
+        if (target && texture->target.id && texture->width == width && texture->height == height &&
+            texture->mipmaps == target->mipmaps)
+            continue;
+        native_gl_release(entry->graphics, texture->target);
+        *texture = {};
+        if (!target)
+            continue;
+        texture->target = native_gl_float_target(entry->graphics, width, height, false, false, target->mipmaps);
+        if (!texture->target.id)
+            return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+        texture->width = width;
+        texture->height = height;
+        texture->mipmaps = target->mipmaps;
+    }
+    return true;
+}
 // Each picture's retained RGBA16F target (with depth, and a mip chain when asked), kept while its size
 // and mipmaps are unchanged; targets no picture uses any more are released.
 static bool scene3d_picture_prepare(Scene3dEntry* entry) {
@@ -11970,19 +12372,20 @@ static bool scene3d_picture_prepare(Scene3dEntry* entry) {
         Scene3dPictureTarget* target = &entry->picture_targets[k];
         const Scene3dPicture* picture = k < p->picture_count ? &p->pictures[k] : nullptr;
         if (picture && target->target.id && target->width == picture->width && target->height == picture->height &&
-            target->mipmaps == picture->mipmaps)
+            target->mipmaps == picture->mipmaps && target->depth_buffer == picture->depth_buffer)
             continue;
         native_gl_release(entry->graphics, target->target);
         *target = {};
         if (!picture)
             continue;
-        target->target = native_gl_float_target(entry->graphics, picture->width, picture->height, true, false,
-                                                picture->mipmaps);
+        target->target = native_gl_float_target(entry->graphics, picture->width, picture->height,
+                                                picture->depth_buffer, false, picture->mipmaps);
         if (!target->target.id)
             return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
         target->width = picture->width;
         target->height = picture->height;
         target->mipmaps = picture->mipmaps;
+        target->depth_buffer = picture->depth_buffer;
     }
     return true;
 }
@@ -12077,23 +12480,9 @@ static bool scene3d_post_pass(Scene3dEntry* entry, NativeGlResource program, Nat
         if (draw.binding_count >= NATIVE_GL_BINDING_LIMIT) return scene3d_fail(entry, "shader sampler quota exceeded");
         draw.bindings[draw.binding_count++] = {"scene_depth", entry->hdr_target, NATIVE_GL_BIND_DEPTH_MULTISAMPLE};
     }
-    if (effect && effect->shadow_input) {
-        const Scene3dShadow* shadow = nullptr;
-        unsigned index = 0;
-        if (pass && pass->shadows) for (unsigned i = 0; i < pass->shadows->count; i++)
-            if (pass->shadows->slots[i].kind == 0 && pass->shadows->slots[i].cascades == 1 && entry->shadow_maps[i].id) {
-                shadow = &pass->shadows->slots[i]; index = i; break;
-            }
-        Scene3dMatrix identity = scene3d_identity();
-        const float blank[4] = {}, active = shadow ? 1.f : 0.f, size = shadow ? (float)shadow->size : 1.f;
-        if (!scene3d_uniform(entry, program, "scene_shadow_matrix", shadow ? shadow->matrix : identity.v, 16) ||
-            !scene3d_uniform(entry, program, "scene_shadow_params", shadow ? shadow->params : blank, 4) ||
-            !scene3d_uniform(entry, program, "scene_shadow_size", &size, 1) ||
-            !scene3d_uniform(entry, program, "scene_shadow_active", &active, 1)) return false;
-        if (draw.binding_count >= NATIVE_GL_BINDING_LIMIT) return scene3d_fail(entry, "shader sampler quota exceeded");
-        draw.bindings[draw.binding_count++] = {"scene_shadow_map", shadow ? entry->shadow_maps[index] : entry->shadow_blank,
-                                              NATIVE_GL_BIND_SHADOW};
-    }
+    if (effect && effect->shadow_input &&
+        !scene3d_bind_shader_shadow(entry, program, pass ? pass->shadows : nullptr, effect->shadow_cascades, &draw))
+        return false;
     if (effect) for (unsigned i = 0; i < 2; i++) if (effect->half_input[i]) {
         if (draw.binding_count >= NATIVE_GL_BINDING_LIMIT) return scene3d_fail(entry, "shader sampler quota exceeded");
         draw.bindings[draw.binding_count++] = {i ? "scene_half_b" : "scene_half_a", entry->post_aux[i], NATIVE_GL_BIND_FLOAT};
@@ -12233,19 +12622,24 @@ static bool scene3d_post_half_history(Scene3dEntry* entry, Scene3dEffect* effect
 // slot index this frame's becomes.
 static bool scene3d_post_history_commit(Scene3dEntry* entry, const Scene3dPass& pass) {
     unsigned width = entry->post_width, height = entry->post_height, next = entry->post_history_index ^ 1;
-    if (!entry->post_depth_copy.id) {
-        entry->post_depth_copy = scene3d_fullscreen_program(entry,
+    // a one-sample scene's depth is a plain texture (SH17)
+    bool single = native_gl_target_samples(entry->graphics, entry->hdr_target) == 1;
+    NativeGlResource& copy = entry->post_depth_copy[single];
+    if (!copy.id) {
+        copy = scene3d_fullscreen_program(entry, single ?
+            "#version 330 core\nuniform sampler2D scene_depth;uniform vec2 resolution;out vec4 fragment;"
+            "void main(){fragment=vec4(texelFetch(scene_depth,ivec2(gl_FragCoord.xy),0).r,0.0,0.0,1.0);}" :
             "#version 330 core\nuniform sampler2DMS scene_depth;uniform vec2 resolution;out vec4 fragment;"
             "void main(){fragment=vec4(texelFetch(scene_depth,ivec2(gl_FragCoord.xy),0).r,0.0,0.0,1.0);}",
             "#version 330 core\n");
-        if (!entry->post_depth_copy.id) return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+        if (!copy.id) return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
     }
     float resolution[2] = {(float)width, (float)height};
     if (!scene3d_fullscreen(entry) ||
         !native_gl_begin_region(entry->graphics, entry->post_history_depth[next], 0, 0, width, height, nullptr) ||
-        !scene3d_uniform(entry, entry->post_depth_copy, "resolution", resolution, 2))
+        !scene3d_uniform(entry, copy, "resolution", resolution, 2))
         return false;
-    NativeGlDraw draw = {entry->post_depth_copy, entry->fullscreen_triangle, 3, 1, false, false, 2, false};
+    NativeGlDraw draw = {copy, entry->fullscreen_triangle, 3, 1, false, false, 2, false};
     draw.depth_test = false;
     draw.bindings[draw.binding_count++] = {"scene_depth", entry->hdr_target, NATIVE_GL_BIND_DEPTH_MULTISAMPLE};
     if (!native_gl_draw(entry->graphics, &draw) || !scene3d_inverse(pass.clip, &entry->post_history_inv_clip) ||
@@ -12266,6 +12660,15 @@ static bool scene3d_post_linear(Scene3dEntry* entry, DomElement* root, float sca
         Scene3dEffect* effect = &entry->projection.effects[i];
         if (effect->display)
             continue;
+        if (effect->output >= 0) {
+            // SH16: the pass draws its chain target at that target's size, then refreshes its mips
+            Scene3dPictureTarget* texture = &entry->post_target_textures[effect->output];
+            if (!scene3d_post_pass(entry, effect->program, *result, kind, texture->target, texture->width,
+                                   texture->height, false, effect, {}, true, &pass) ||
+                (texture->mipmaps && !native_gl_float_target_mipmaps(entry->graphics, texture->target)))
+                return false;
+            continue;
+        }
         if (effect->half_target >= 0) {
             if (effect->history_input ? !scene3d_post_half_history(entry, effect, *result, kind, pass)
                                       : !scene3d_post_pass(entry, effect->program, *result, kind,
@@ -12348,12 +12751,14 @@ static bool scene3d_post_display(Scene3dEntry* entry, NativeGlResource* result) 
 static bool scene3d_output(Scene3dEntry* entry, Scene3dProjection* projection, NativeGlResource processed) {
     unsigned tone = (unsigned)projection->tone_mapping;
     bool effects = projection->linear_effects != 0;
-    NativeGlResource& program = entry->output_programs[tone][entry->direct_color_target ? 2 : effects ? 1 : 0];
+    bool single = native_gl_target_samples(entry->graphics, entry->hdr_target) == 1;
+    NativeGlResource& program = entry->output_programs[tone][entry->direct_color_target ? 2 : effects ? 1 : 0][single];
     if (!program.id) {
         unsigned samples = entry->direct_color_target ? native_gl_target_samples(entry->graphics, entry->hdr_target) : 0;
         StrBuf* source = strbuf_new();
         strbuf_append_format(source, "#version 400 core\n#define TONE_MAPPING %u\n#define POSTPROCESSING %u\n"
-                             "#define RESOLVE_SAMPLES %u\n", tone, effects ? 1u : 0u, samples);
+                             "#define RESOLVE_SAMPLES %u\n#define SCENE_SAMPLES %s\n", tone, effects ? 1u : 0u, samples,
+                             single ? "sampler2D" : "sampler2DMS");
         strbuf_append_str(source, scene3d_tone_body);
         strbuf_append_str(source, scene3d_output_fragment);
         program = scene3d_fullscreen_program(entry, source->str, "#version 400 core\n");
@@ -12676,17 +13081,19 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     bool sampled_depth = false;
     // the history effect's depth capture reads the scene's depth as a depth input does
     for (unsigned i = 0; i < p->effect_count; i++) sampled_depth |= p->effects[i].depth_input || p->effects[i].history_input;
+    // SH17: antialias:false renders one-sample targets (a scene that antialiases in its post chain)
+    unsigned samples = p->antialias ? 4 : 1;
     if (!entry->target.id || entry->direct_color_target != direct_color ||
-        entry->hdr_sampled_depth != sampled_depth ||
+        entry->hdr_sampled_depth != sampled_depth || entry->target_samples != samples ||
         entry->stats.raster_width != (unsigned)pixel_width ||
         entry->stats.raster_height != (unsigned)pixel_height) {
         // stage both buffers before retiring the previous size, including their peak live bytes.
         NativeGlResource hdr =
-            native_gl_target(entry->graphics, (unsigned)pixel_width, (unsigned)pixel_height, 4, true, sampled_depth);
+            native_gl_target(entry->graphics, (unsigned)pixel_width, (unsigned)pixel_height, samples, true, sampled_depth);
         NativeGlResource output = {};
         if (hdr.id) {
             output = direct_color ? native_gl_color_target(entry->graphics, (unsigned)pixel_width, (unsigned)pixel_height)
-                                  : native_gl_target(entry->graphics, (unsigned)pixel_width, (unsigned)pixel_height, 4);
+                                  : native_gl_target(entry->graphics, (unsigned)pixel_width, (unsigned)pixel_height, samples);
         }
         if (!output.id) {
             native_gl_release(entry->graphics, hdr);
@@ -12700,6 +13107,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         entry->hdr_target = hdr;
         entry->direct_color_target = direct_color;
         entry->hdr_sampled_depth = sampled_depth;
+        entry->target_samples = samples;
     }
     // the upscale target, which a materialization allocates, follows the output size
     bool upscaled = output_width != pixel_width || output_height != pixel_height;
@@ -12716,7 +13124,8 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         transmission_needed = true;
         transmission_active |= mesh->visible && mesh->material->physical_values[SCENE_TRANSMISSION] > 0;
     }
-    if (!scene3d_post_prepare(entry, (unsigned)pixel_width, (unsigned)pixel_height) || !scene3d_picture_prepare(entry) ||
+    if (!scene3d_post_prepare(entry, (unsigned)pixel_width, (unsigned)pixel_height) ||
+        !scene3d_post_targets_prepare(entry) || !scene3d_picture_prepare(entry) ||
         !scene3d_transmission_prepare(entry, (unsigned)pixel_width, (unsigned)pixel_height, transmission_needed)) {
         scene3d_retire_snapshot(entry);
         return nullptr;

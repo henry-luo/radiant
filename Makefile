@@ -348,6 +348,35 @@ test-scene3d-post-history:
 	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_POST_TEST=writer "$(LAMBDA_HOST)" view test/fixtures/scene3d/post-history.ls --headless --event-file test/fixtures/scene3d/post-history.json > temp/post-history-writer.log 2>&1; then cat temp/post-history-writer.log; exit 1; fi
 	@grep -F "postprocessing history target must have one writer" temp/post-history-writer.log > /dev/null
 
+.PHONY: test-scene3d-geometry-attributes
+test-scene3d-geometry-attributes:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/geometry-attributes.ls --headless --event-file test/fixtures/scene3d/geometry-attributes.json
+	@mkdir -p temp
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_ATTRIBUTE_TEST=many "$(LAMBDA_HOST)" view test/fixtures/scene3d/geometry-attributes.ls --headless --event-file test/fixtures/scene3d/geometry-attributes.json > temp/geometry-attributes-many.log 2>&1; then cat temp/geometry-attributes-many.log; exit 1; fi
+	@grep -F "geometry attributes and instance data share at most 6 shader inputs" temp/geometry-attributes-many.log > /dev/null
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_ATTRIBUTE_TEST=width "$(LAMBDA_HOST)" view test/fixtures/scene3d/geometry-attributes.ls --headless --event-file test/fixtures/scene3d/geometry-attributes.json > temp/geometry-attributes-width.log 2>&1; then cat temp/geometry-attributes-width.log; exit 1; fi
+	@grep -F "a geometry attribute needs 1 to 4 numbers per vertex under a GLSL name" temp/geometry-attributes-width.log > /dev/null
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_ATTRIBUTE_TEST=points "$(LAMBDA_HOST)" view test/fixtures/scene3d/geometry-attributes.ls --headless --event-file test/fixtures/scene3d/geometry-attributes.json > temp/geometry-attributes-points.log 2>&1; then cat temp/geometry-attributes-points.log; exit 1; fi
+	@grep -F "geometry attributes require triangle meshes" temp/geometry-attributes-points.log > /dev/null
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_ATTRIBUTE_TEST=colors "$(LAMBDA_HOST)" view test/fixtures/scene3d/geometry-attributes.ls --headless --event-file test/fixtures/scene3d/geometry-attributes.json > temp/geometry-attributes-colors.log 2>&1; then cat temp/geometry-attributes-colors.log; exit 1; fi
+	@grep -F "instance colors require built-in triangle meshes with instance matrices" temp/geometry-attributes-colors.log > /dev/null
+
+.PHONY: test-scene3d-shader-cascades
+test-scene3d-shader-cascades:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-cascades.ls --headless --event-file test/fixtures/scene3d/shader-cascades.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_CASCADE_TEST=single "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-cascades.ls --headless --event-file test/fixtures/scene3d/shader-cascades-single.json
+	@mkdir -p temp
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_CASCADE_TEST=invalid "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-cascades.ls --headless --event-file test/fixtures/scene3d/shader-cascades-single.json > temp/shader-cascades-invalid.log 2>&1; then cat temp/shader-cascades-invalid.log; exit 1; fi
+	@grep -F "shader shadow input scene_shadow_ranges has an invalid type" temp/shader-cascades-invalid.log > /dev/null
+
+.PHONY: test-scene3d-shader-environment
+test-scene3d-shader-environment:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-environment.ls --headless --event-file test/fixtures/scene3d/shader-environment.json
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_ENVIRONMENT_TEST=none "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-environment.ls --headless --event-file test/fixtures/scene3d/shader-environment-none.json
+	@mkdir -p temp
+	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_ENVIRONMENT_TEST=owned "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-environment.ls --headless --event-file test/fixtures/scene3d/shader-environment-none.json > temp/shader-environment-owned.log 2>&1; then cat temp/shader-environment-owned.log; exit 1; fi
+	@grep -F "shader environment input uniforms are host-owned" temp/shader-environment-owned.log > /dev/null
+
 .PHONY: test-scene3d-picture
 test-scene3d-picture:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json
