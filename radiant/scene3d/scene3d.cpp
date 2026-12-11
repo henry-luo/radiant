@@ -9276,7 +9276,13 @@ struct Scene3dSharedAssetEdits {
                 continue;
             }
             const auto& stored = projection.branches[current.previous];
-            if (current.fingerprint.generation == stored.fingerprint.generation &&
+            // camera-only refreshes advance the epoch without rehashing their
+            // branch. A visual match is sufficient for branches with no
+            // resource namespace or hidden definitions to revalidate.
+            const bool unstamped_visual_match = !current.resource_count && !stored.resource_count &&
+                !stored.hidden_definitions;
+            if ((current.fingerprint.generation == stored.fingerprint.generation || unstamped_visual_match) &&
+                current.fingerprint.nodes == stored.fingerprint.nodes &&
                 current.fingerprint.key == stored.fingerprint.key &&
                 scene3d_same_source_keys(current.fingerprint.keys, stored.fingerprint.keys))
                 continue;
