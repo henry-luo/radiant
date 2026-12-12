@@ -21,6 +21,8 @@ struct NativeGlStats {
 struct NativeGlAttribute {
     NativeGlResource buffer;
     unsigned location, components, stride, offset, divisor;
+    // Without a buffer the attribute is constant: its array stays disabled and each draw sets `value`.
+    float value[4];
 };
 // What a draw samples: a texture (native_gl_texture or native_gl_data_texture), the
 // color cube of a cube target, the depth of a depth target read through a

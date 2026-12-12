@@ -249,6 +249,7 @@ struct Scene3dShader {
     bool clock_input;
     bool shadow_cascades;   // SH10: the shadow input is the first cascaded directional light's cascades
     bool environment_input; // SH11: the fragment stage reads the prefiltered environment
+    bool depth_input;       // SH18: an after-view picture's content reads the view's depth
 };
 enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHADER };
 struct Scene3dEffect {
@@ -303,7 +304,6 @@ struct Scene3dLodBranch {
 struct Scene3dMesh {
     Scene3dMesh *geometry_previous, *geometry_next, *material_previous, *material_next;
     Scene3dResourceSlot* vertex_owner;
-    unsigned instance_divisor;
     uint64_t ring_excluded; // CPU light fitting must use the same receiver bounds as the compacted draw.
     Scene3dObjectPose* pose;
     Scene3dGeometry* geometry;
@@ -356,13 +356,15 @@ struct Scene3dMesh {
 enum { SCENE_LAYER_SCENE, SCENE_LAYER_ENVIRONMENT, SCENE_LAYER_UNUSED, SCENE_LAYER_PICTURE };
 // A <picture>: content drawn every rendered frame into a texture of its own, which materials sample by
 // naming its id; its target is retained by the entry (picture_targets) across projections.
-#define SCENE_PICTURE_LIMIT 4
+#define SCENE_PICTURE_LIMIT 8 // SH8: eight since 2026-12-11 (Kelp's caustics, snow and reef shade)
 struct Scene3dPicture {
     DomNodeRef source;
     char id[128];
+    float scale; // SH18: of the view's raster; 0 with a fixed width and height
     unsigned width, height;
     bool mipmaps;
     bool depth_buffer; // SH17: false leaves the target without depth (draws then never depth-test)
+    bool after_view;   // SH18: drawn after the view, before the postprocessing chain, reading the view's depth
     float background[4];
 };
 struct Scene3dPictureTarget {
@@ -442,7 +444,6 @@ struct Scene3dDrawStorage {
     int resource_count, resource_capacity;
     Scene3dResourceSlot* resource_slots;
     unsigned resource_slot_count;
-    NativeGlResource identity;
     unsigned geometry_count, texture_count;
 };
 struct Scene3dSourceKeys {
@@ -565,7 +566,6 @@ struct Scene3dProjection {
     int lod_count, lod_capacity;
     bool frustum_culling;
     Scene3dPoseBinding pose_binding;
-    NativeGlResource identity;
     NativeGlResource* resources;
     int resource_count, resource_capacity;
     Scene3dResourceSlot* resource_slots;
@@ -2831,6 +2831,7 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         !scene3d_flag(node, "double-sided-pass", false, &shader->double_sided_pass) ||
         !scene3d_shadow_input(node, &shader->shadow_input, &shader->shadow_cascades) ||
         !scene3d_flag(node, "environment-input", false, &shader->environment_input) ||
+        !scene3d_flag(node, "depth-input", false, &shader->depth_input) ||
         !scene3d_flag(node, "shadow-caster", false, &shader->shadow_caster) ||
         !scene3d_flag(node, "skin-input", false, &shader->skin_input) || node->first_child) {
         scene3d_fail(build->entry, "invalid shader material side, transparency or children");
@@ -2889,6 +2890,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         }
         if (shader->environment_input && !strncmp(name, "scene_environment", 17)) {
             scene3d_fail(build->entry, "shader environment input uniforms are host-owned");
+            return nullptr;
+        }
+        if (shader->depth_input && (!strcmp(name, "scene_depth") || !strcmp(name, "scene_depth_size"))) {
+            scene3d_fail(build->entry, "shader depth input uniforms are host-owned");
             return nullptr;
         }
     }
@@ -3451,7 +3456,8 @@ static constexpr unsigned SCENE_GL_FLOAT = 0x1406, SCENE_GL_VEC2 = 0x8B50, SCENE
 // every active uniform the program declares beyond those the host binds (`host`) needs an authored value of its type
 static bool scene3d_shader_validate(Scene3dBuild* build, Scene3dShaderUniform* uniforms, unsigned uniform_count,
                                     NativeGlResource program, const char* const* host, unsigned host_count,
-                                    bool shadow_host = false, bool caster_host = false, bool post_host = false) {
+                                    bool shadow_host = false, bool caster_host = false, bool post_host = false,
+                                    bool depth_host = false) {
     NativeGlContext* graphics = build->entry->graphics;
     char message[160];
     for (unsigned i = 0, count = native_gl_uniform_count(graphics, program); i < count; i++) {
@@ -3474,7 +3480,10 @@ static bool scene3d_shader_validate(Scene3dBuild* build, Scene3dShaderUniform* u
         }
         if (bound && caster_host && !strcmp(name, "scene_shadow_pass") && (type != SCENE_GL_FLOAT || size != 1))
             return scene3d_fail(build->entry, "shader shadow caster scene_shadow_pass has an invalid type");
-        if (bound && post_host && !strncmp(name, "scene_", 6) && !scene3d_shader_shadow_name(name)) {
+        // SH18: a material's depth input declares the effects' depth names, with the same types
+        bool depth_name = !strcmp(name, "scene_depth") || !strcmp(name, "scene_depth_size");
+        if (bound && ((post_host && !strncmp(name, "scene_", 6) && !scene3d_shader_shadow_name(name)) ||
+                      (depth_host && depth_name))) {
             // GL_SAMPLER_2D_MULTISAMPLE, or a plain sampler for a one-sample scene (SH17)
             unsigned expected = !strcmp(name, "scene_depth") ? (build->entry->projection.antialias ? 0x9108u : SCENE_GL_SAMPLER_2D) :
                                 !strcmp(name, "scene_half_a") || !strcmp(name, "scene_half_b") ||
@@ -3483,7 +3492,8 @@ static bool scene3d_shader_validate(Scene3dBuild* build, Scene3dShaderUniform* u
                                 !strcmp(name, "scene_depth_size") ? SCENE_GL_VEC2 :
                                 !strcmp(name, "scene_camera_position") ? SCENE_GL_VEC3 : SCENE_GL_MAT4;
             if (type != expected || size != 1) {
-                snprintf(message, sizeof(message), "postprocessing input %s has an invalid type", name);
+                snprintf(message, sizeof(message), "%s input %s has an invalid type",
+                         post_host ? "postprocessing" : "shader depth", name);
                 return scene3d_fail(build->entry, message);
             }
         }
@@ -3686,6 +3696,10 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
         host[host_count++] = "scene_environment_active";
     }
     if (shader->shadow_caster) host[host_count++] = "scene_shadow_pass";
+    if (shader->depth_input) {
+        host[host_count++] = "scene_depth";
+        host[host_count++] = "scene_depth_size";
+    }
     if (shader->skin_input) {
         host[host_count++] = "scene_skin_palette";
         host[host_count++] = "scene_skin_active";
@@ -3706,7 +3720,7 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
                 return program;
         }
         if (!scene3d_shader_validate(build, shader->uniforms, shader->uniform_count, program, host, host_count,
-                                     shader->shadow_input, shader->shadow_caster))
+                                     shader->shadow_input, shader->shadow_caster, false, shader->depth_input))
             return {};
         if (shader->validated_program_count == SIZE_MAX ||
             !lam::pool_grow_array(entry->projection.pool, &shader->validated_programs,
@@ -3826,6 +3840,25 @@ static bool scene3d_effect_numbers(Scene3dEntry* entry, DomElement* node, bool u
             (!unreal || *radius <= 1)) ||
            scene3d_fail(entry, "bloom strength, threshold and radius must be finite nonnegative numbers");
 }
+// SH16/SH18: a target's size, a `resolution-scale` of the view's raster in (0, 1] (default 1) or an integer
+// `width` and `height` from 1 to 4096, never both; `scale` is 0 for a fixed size
+static bool scene3d_target_size(DomElement* node, float* scale, unsigned* width, unsigned* height) {
+    bool sized = scene3d_present(node, "width") || scene3d_present(node, "height");
+    float s = 1, w = 0, h = 0;
+    if ((sized && scene3d_present(node, "resolution-scale")) || !scene3d_number(node, "resolution-scale", 1, &s) ||
+        !(s > 0 && s <= 1) ||
+        (sized && (!scene3d_number(node, "width", 0, &w) || !scene3d_number(node, "height", 0, &h) || w < 1 ||
+                   h < 1 || w > 4096 || h > 4096 || floorf(w) != w || floorf(h) != h)))
+        return false;
+    *scale = sized ? 0 : s;
+    *width = (unsigned)w; // INT_CAST_OK: validated integer texel counts
+    *height = (unsigned)h;
+    return true;
+}
+// texels along one axis: a share of the raster (at least one), or the fixed size
+static unsigned scene3d_target_extent(float scale, unsigned fixed, unsigned raster) {
+    return scale ? (unsigned)fmaxf(1.f, floorf(scale * (float)raster)) : fixed; // INT_CAST_OK: texel count
+}
 // SH16: the chain's <target> children, found before materials, simulations and effects resolve their samplers:
 // an ID without dots unique among pictures and targets, `resolution-scale` of the postprocessing raster in (0, 1]
 // (default 1) or an integer `width` and `height` from 1 to 4096, and `mipmaps`
@@ -3843,20 +3876,12 @@ static bool scene3d_find_post_targets(Scene3dBuild* build) {
             return scene3d_fail(build->entry, "postprocessing holds at most sixteen targets");
         Scene3dPostTarget* target = &p->post_targets[p->post_target_count];
         const char* id = scene3d_text(node, "id");
-        bool sized = scene3d_present(node, "width") || scene3d_present(node, "height");
-        float scale = 1, width = 0, height = 0;
         if (!id || !*id || strchr(id, '.') || strlen(id) >= sizeof(target->id) || scene3d_picture_find(build, id) ||
-            scene3d_post_target_find(build, id) || node->first_child || (sized && scene3d_present(node, "resolution-scale")) ||
-            !scene3d_number(node, "resolution-scale", 1, &scale) || !(scale > 0 && scale <= 1) ||
-            (sized && (!scene3d_number(node, "width", 0, &width) || !scene3d_number(node, "height", 0, &height) ||
-                       width < 1 || height < 1 || width > 4096 || height > 4096 || floorf(width) != width ||
-                       floorf(height) != height)) ||
+            scene3d_post_target_find(build, id) || node->first_child ||
+            !scene3d_target_size(node, &target->scale, &target->width, &target->height) ||
             !scene3d_flag(node, "mipmaps", false, &target->mipmaps))
             return scene3d_fail(build->entry, "postprocessing target requires an ID without dots and a resolution-scale in (0, 1] or integer width and height from 1 to 4096");
         str_copy(target->id, sizeof(target->id), id, strlen(id));
-        target->scale = sized ? 0 : scale;
-        target->width = (unsigned)width;
-        target->height = (unsigned)height;
         target->writer = -1;
         p->post_target_count++;
     }
@@ -4260,7 +4285,8 @@ static bool scene3d_build_simulations(Scene3dBuild* build) {
     return true;
 }
 // Every <picture> first, wherever it stands, so material uniforms can name one before its content is
-// projected: an ID, an integer size of 1 to 4096 texels, `mipmaps` and the `background` it clears to.
+// projected: an ID, an integer size of 1 to 4096 texels or (SH18) a `resolution-scale` of the view's raster,
+// `mipmaps`, the `background` it clears to, `depth-buffer` (SH17) and `after-view` (SH18).
 static bool scene3d_find_pictures(Scene3dBuild* build, DomElement* node, bool enclosed) {
     Scene3dProjection* p = &build->entry->projection;
     for (DomNode* child = node->first_child; child; child = child->next_sibling) {
@@ -4272,24 +4298,22 @@ static bool scene3d_find_pictures(Scene3dBuild* build, DomElement* node, bool en
             if (enclosed)
                 return scene3d_fail(build->entry, "pictures cannot sit inside environments, LODs or pictures");
             if (p->picture_count >= SCENE_PICTURE_LIMIT)
-                return scene3d_fail(build->entry, "a scene holds at most four pictures");
+                return scene3d_fail(build->entry, "a scene holds at most eight pictures");
             Scene3dPicture* record = &p->pictures[p->picture_count];
             const char* id = scene3d_text(element, "id");
-            float width, height;
-            // a dotted sampler name is a simulation variable, so a picture ID holds no dot
+            // a dotted sampler name is a simulation variable, so a picture ID holds no dot; unlike a target, a
+            // picture states its size
             if (!id || !*id || strchr(id, '.') || strlen(id) >= sizeof(record->id) || scene3d_picture_find(build, id) ||
-                !scene3d_number(element, "width", 0, &width) || !scene3d_number(element, "height", 0, &height) ||
-                width < 1 || height < 1 || width > 4096 || height > 4096 || floorf(width) != width ||
-                floorf(height) != height)
-                return scene3d_fail(build->entry, "picture requires a unique ID without dots and integer width and height from 1 to 4096");
+                !(scene3d_present(element, "width") || scene3d_present(element, "resolution-scale")) ||
+                !scene3d_target_size(element, &record->scale, &record->width, &record->height))
+                return scene3d_fail(build->entry, "picture requires a unique ID without dots and integer width and height from 1 to 4096, or a resolution-scale in (0, 1]");
             if (!scene3d_flag(element, "mipmaps", false, &record->mipmaps) ||
                 !scene3d_flag(element, "depth-buffer", true, &record->depth_buffer) ||
+                !scene3d_flag(element, "after-view", false, &record->after_view) ||
                 !scene3d_color(element, "background", "transparent", record->background))
-                return scene3d_fail(build->entry, "invalid picture mipmaps flag or background, or depth-buffer flag");
+                return scene3d_fail(build->entry, "invalid picture mipmaps flag or background, or depth-buffer or after-view flag");
             record->source = dom_node_ref(element);
             str_copy(record->id, sizeof(record->id), id, strlen(id));
-            record->width = (unsigned)width;
-            record->height = (unsigned)height;
             p->picture_count++;
         }
         // an environment is captured on its own and an LOD draws one level, so neither holds a picture
@@ -4566,9 +4590,16 @@ static NativeGlResource scene3d_mesh_vertices(NativeGlContext* graphics, const S
                                    lane == 3 && !geometry.rgba ? 3 : field.components,
                                    geometry.vertex_stride, geometry.offsets[lane], 0};
         }
-    for (unsigned i = 0; i < 4; i++)
-        attributes[count++] = {mesh.instances, i + 4, 4, 16 * sizeof(float), i * 4 * sizeof(float),
-                               mesh.instance_divisor};
+    // SH3: a mesh without instance matrices reads the identity as constant columns. A one-matrix buffer
+    // stepped once over all instances (a divisor above 1) sends the draw down macOS GL's CPU vertex path (RI-325).
+    for (unsigned i = 0; i < 4; i++) {
+        if (mesh.instances.id) {
+            attributes[count++] = {mesh.instances, i + 4, 4, 16 * sizeof(float), i * 4 * sizeof(float), 1};
+            continue;
+        }
+        attributes[count] = {{}, i + 4, 4};
+        attributes[count++].value[i] = 1.f;
+    }
     // SH9: attribute lanes take the shader inputs from location 8, then instance data follows
     unsigned location = 8;
     for (unsigned i = 0; i < geometry.attribute_count; i++)
@@ -4580,9 +4611,7 @@ static NativeGlResource scene3d_mesh_vertices(NativeGlContext* graphics, const S
 }
 
 static bool scene3d_shared_unit(Scene3dBuild* build, Scene3dGeometry* geometry, Scene3dMesh* mesh) {
-    auto& projection = build->entry->projection;
     if (geometry->unit_vertices.id) {
-        mesh->instances = projection.identity;
         mesh->vertices = geometry->unit_vertices;
         mesh->vertex_owner = geometry->unit_owner;
         return true;
@@ -4590,14 +4619,6 @@ static bool scene3d_shared_unit(Scene3dBuild* build, Scene3dGeometry* geometry, 
     Scene3dDrawStorage* staged = build->patching ? scene3d_shared_asset_storage(build) : nullptr;
     if (build->patching && !staged)
         return false;
-    auto& identity = staged && !projection.identity.id ? staged->identity : projection.identity;
-    if (!identity.id) {
-        const auto matrix = scene3d_identity();
-        identity = native_gl_buffer(build->entry->graphics, matrix.v, sizeof(matrix.v), false);
-        if (!scene3d_resource(build, identity, false, nullptr, staged))
-            return false;
-    }
-    mesh->instances = identity;
     if (const auto* binding = build->staged_units.get({geometry, nullptr})) {
         mesh->vertices = binding->staged->value;
         mesh->vertex_owner = geometry->unit_owner ? geometry->unit_owner : binding->staged;
@@ -4680,6 +4701,10 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
         for (unsigned u = 0; u < material->shader->uniform_count; u++)
             if (material->shader->uniforms[u].picture == mesh->picture + 1u)
                 return scene3d_fail(build->entry, "a picture's content cannot sample its own picture");
+    // SH18: the view's depth is complete, and not being drawn, only once the view's draws are done
+    if (material->shader && material->shader->depth_input &&
+        !(mesh->layer == SCENE_LAYER_PICTURE && build->entry->projection.pictures[mesh->picture].after_view))
+        return scene3d_fail(build->entry, "shader depth input requires after-view picture content");
     mesh->instance_hash = matrices ? hashmap_xxhash3(matrices, count * 16 * sizeof(float), count, 0) : 0;
     for (unsigned i = 0; i < data_count; i++)
         mesh->instance_hash =
@@ -4790,21 +4815,12 @@ static bool scene3d_mesh_record(Scene3dBuild* build, Scene3dGeometry* geometry, 
     }
     bool unit = !matrices;
     const bool shared_unit = unit && count == 1 && !data_count;
-    // SH3: instanced draws without matrices advance the identity once over their capacity.
-    mesh->instance_divisor = unit && data_count ? mesh->retained_data_capacity : unit && count > 1 ? count : 1;
     if (shared_unit && (geometry->vertex_owner || (!build->patching && !geometry->branch_local))) {
         if (!scene3d_shared_unit(build, geometry, mesh))
             return false;
     } else {
-        auto& identity = build->patching && !p->identity.id ? build->draws->identity : p->identity;
-        if (unit && !identity.id) {
-            Scene3dMatrix matrix = scene3d_identity();
-            identity = native_gl_buffer(build->entry->graphics, matrix.v, sizeof(matrix.v), false);
-            if (!scene3d_resource(build, identity, build->patching))
-                return false;
-        }
         mesh->instances =
-            unit ? identity : ring ? native_gl_instance_ring(build->entry->graphics, matrices, count,
+            unit ? NativeGlResource{} : ring ? native_gl_instance_ring(build->entry->graphics, matrices, count,
                                                              geometry->index_count, ring)
                                    : native_gl_buffer(build->entry->graphics, matrices, count * 16 * sizeof(float), false);
         if (!unit && !scene3d_resource(build, mesh->instances, true))
@@ -8660,8 +8676,6 @@ static unsigned scene3d_commit_asset_batch(Scene3dBuild& build) {
         return 0;
     const unsigned acquired = batch->storage.resource_count + batch->storage.resource_slot_count;
     auto& projection = build.entry->projection;
-    if (batch->storage.identity.id)
-        projection.identity = batch->storage.identity;
     size_t cursor = 0;
     Scene3dUnitBinding* binding;
     while (build.staged_units.next(&cursor, &binding)) {
@@ -9382,8 +9396,6 @@ struct Scene3dGeometryBindingPatch {
         }
         if (live.unit_vertices.id) {
             Scene3dMesh unit = {};
-            unit.instances = entry->projection.identity;
-            unit.instance_divisor = 1;
             shared_unit = scene3d_mesh_vertices(graphics, next, unit);
             if (!shared_unit.id)
                 return scene3d_fail(entry, native_gl_diagnostic(graphics));
@@ -10922,6 +10934,8 @@ struct Scene3dPass {
     const Scene3dFog* fog = nullptr;
     bool wireframe = false;
     bool display_output = false;
+    NativeGlResource depth = {}; // SH18: the view's depth, for an after-view picture's depth-input content
+    float depth_size[2] = {};
 };
 static bool scene3d_mesh_in_view(Scene3dEntry* entry, const Scene3dMesh* mesh, const Scene3dMatrix& lens,
                                  const Scene3dMatrix& view, const float viewport[2]);
@@ -10990,6 +11004,13 @@ static bool scene3d_draw_shader(Scene3dEntry* entry, const Scene3dPass& pass, Sc
         !scene3d_bind_shader_shadow(entry, program, mesh->receive_shadow ? pass.shadows : nullptr,
                                     shader->shadow_cascades, &draw))
         return false;
+    if (shader->depth_input && !shadow_depth) {
+        if (!pass.depth.id) return scene3d_fail(entry, "shader depth input outside an after-view picture");
+        if (!scene3d_uniform(entry, program, "scene_depth_size", pass.depth_size, 2)) return false;
+        if (draw.binding_count >= NATIVE_GL_BINDING_LIMIT)
+            return scene3d_fail(entry, "shader sampler quota exceeded");
+        draw.bindings[draw.binding_count++] = {"scene_depth", pass.depth, NATIVE_GL_BIND_DEPTH_MULTISAMPLE};
+    }
     if (shader->environment_input) {
         // an environment capture is building the atlas, so its passes read none
         bool lit = pass.environment && entry->environment_atlas.id;
@@ -12350,9 +12371,8 @@ static bool scene3d_post_targets_prepare(Scene3dEntry* entry) {
         const Scene3dPostTarget* target = k < p->post_target_count ? &p->post_targets[k] : nullptr;
         unsigned width = 0, height = 0;
         if (target) {
-            // INT_CAST_OK: texel counts of a GPU target
-            width = target->scale ? (unsigned)fmaxf(1.f, floorf(target->scale * (float)entry->post_width)) : target->width;
-            height = target->scale ? (unsigned)fmaxf(1.f, floorf(target->scale * (float)entry->post_height)) : target->height;
+            width = scene3d_target_extent(target->scale, target->width, entry->post_width);
+            height = scene3d_target_extent(target->scale, target->height, entry->post_height);
         }
         if (target && texture->target.id && texture->width == width && texture->height == height &&
             texture->mipmaps == target->mipmaps)
@@ -12371,44 +12391,55 @@ static bool scene3d_post_targets_prepare(Scene3dEntry* entry) {
     return true;
 }
 // Each picture's retained RGBA16F target (with depth, and a mip chain when asked), kept while its size
-// and mipmaps are unchanged; targets no picture uses any more are released.
-static bool scene3d_picture_prepare(Scene3dEntry* entry) {
+// (fixed, or SH18 a share of the view's `raster`) and options are unchanged; targets no picture uses any
+// more are released.
+static bool scene3d_picture_prepare(Scene3dEntry* entry, unsigned raster_width, unsigned raster_height) {
     const Scene3dProjection* p = &entry->projection;
     for (unsigned k = 0; k < SCENE_PICTURE_LIMIT; k++) {
         Scene3dPictureTarget* target = &entry->picture_targets[k];
         const Scene3dPicture* picture = k < p->picture_count ? &p->pictures[k] : nullptr;
-        if (picture && target->target.id && target->width == picture->width && target->height == picture->height &&
+        unsigned width = picture ? scene3d_target_extent(picture->scale, picture->width, raster_width) : 0;
+        unsigned height = picture ? scene3d_target_extent(picture->scale, picture->height, raster_height) : 0;
+        if (picture && target->target.id && target->width == width && target->height == height &&
             target->mipmaps == picture->mipmaps && target->depth_buffer == picture->depth_buffer)
             continue;
         native_gl_release(entry->graphics, target->target);
         *target = {};
         if (!picture)
             continue;
-        target->target = native_gl_float_target(entry->graphics, picture->width, picture->height,
-                                                picture->depth_buffer, false, picture->mipmaps);
+        target->target = native_gl_float_target(entry->graphics, width, height, picture->depth_buffer, false,
+                                                picture->mipmaps);
         if (!target->target.id)
             return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
-        target->width = picture->width;
-        target->height = picture->height;
+        target->width = width;
+        target->height = height;
         target->mipmaps = picture->mipmaps;
         target->depth_buffer = picture->depth_buffer;
     }
     return true;
 }
-// Every rendered frame, after the shadow maps and before the view: each picture's visible content, opaque
-// then transparent, drawn into its target with the view's camera and lights (its vertex shaders may place
-// it as they please, so nothing is culled), then its mip chain rebuilt.
-static bool scene3d_draw_pictures(Scene3dEntry* entry, const Scene3dPass& view) {
+// Every rendered frame, after the shadow maps and before the view (or SH18, with `after_view`, after the
+// view's draws and before the postprocessing chain): each picture's visible content, opaque then
+// transparent, drawn into its target with the view's camera and lights (its vertex shaders may place it
+// as they please, so nothing is culled), then its mip chain rebuilt. An after-view picture's content may
+// read the view's depth (`depth`, the HDR target).
+static bool scene3d_draw_pictures(Scene3dEntry* entry, const Scene3dPass& view, bool after_view = false,
+                                  NativeGlResource depth = {}, unsigned depth_width = 0, unsigned depth_height = 0) {
     const Scene3dProjection* p = &entry->projection;
     for (unsigned k = 0; k < p->picture_count; k++) {
         const Scene3dPicture* picture = &p->pictures[k];
-        NativeGlResource target = entry->picture_targets[k].target;
-        if (!native_gl_begin_region(entry->graphics, target, 0, 0, picture->width, picture->height,
+        if (picture->after_view != after_view)
+            continue;
+        const Scene3dPictureTarget* target = &entry->picture_targets[k];
+        if (!native_gl_begin_region(entry->graphics, target->target, 0, 0, target->width, target->height,
                                     picture->background))
             return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
         Scene3dPass pass = view;
-        pass.viewport[0] = (float)picture->width;
-        pass.viewport[1] = (float)picture->height;
+        pass.viewport[0] = (float)target->width;
+        pass.viewport[1] = (float)target->height;
+        pass.depth = depth;
+        pass.depth_size[0] = (float)depth_width;
+        pass.depth_size[1] = (float)depth_height;
         memcpy(pass.background, picture->background, sizeof(pass.background));
         for (int blended = 0; blended < 2; blended++) {
             pass.frame = ++entry->frame;
@@ -12419,7 +12450,7 @@ static bool scene3d_draw_pictures(Scene3dEntry* entry, const Scene3dPass& view) 
                     return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
             }
         }
-        if (picture->mipmaps && !native_gl_float_target_mipmaps(entry->graphics, target))
+        if (picture->mipmaps && !native_gl_float_target_mipmaps(entry->graphics, target->target))
             return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
     }
     return true;
@@ -13087,6 +13118,9 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     bool sampled_depth = false;
     // the history effect's depth capture reads the scene's depth as a depth input does
     for (unsigned i = 0; i < p->effect_count; i++) sampled_depth |= p->effects[i].depth_input || p->effects[i].history_input;
+    // SH18: so does an after-view picture's depth-input content (only such content takes the flag)
+    for (int i = 0; i < p->mesh_count; i++)
+        sampled_depth |= p->meshes[i]->material->shader && p->meshes[i]->material->shader->depth_input;
     // SH17: antialias:false renders one-sample targets (a scene that antialiases in its post chain)
     unsigned samples = p->antialias ? 4 : 1;
     if (!entry->target.id || entry->direct_color_target != direct_color ||
@@ -13131,7 +13165,8 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         transmission_active |= mesh->visible && mesh->material->physical_values[SCENE_TRANSMISSION] > 0;
     }
     if (!scene3d_post_prepare(entry, (unsigned)pixel_width, (unsigned)pixel_height) ||
-        !scene3d_post_targets_prepare(entry) || !scene3d_picture_prepare(entry) ||
+        !scene3d_post_targets_prepare(entry) ||
+        !scene3d_picture_prepare(entry, (unsigned)pixel_width, (unsigned)pixel_height) ||
         !scene3d_transmission_prepare(entry, (unsigned)pixel_width, (unsigned)pixel_height, transmission_needed)) {
         scene3d_retire_snapshot(entry);
         return nullptr;
@@ -13292,6 +13327,10 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
             if (p->meshes[i]->view_visible && scene3d_transparent(p->meshes[i]) && !p->meshes[i]->material->transmission)
                 rendered = scene3d_draw_mesh(entry, pass, p->meshes[i]);
     }
+    // SH18: after-view pictures read the finished view's depth, and the chain reads them
+    if (rendered)
+        rendered = scene3d_draw_pictures(entry, pass, true, entry->hdr_target, (unsigned)pixel_width,
+                                         (unsigned)pixel_height);
     NativeGlResource processed = {};
     if (rendered)
         rendered = scene3d_post_linear(entry, root, render_scale, pass, &processed) && scene3d_output(entry, p, processed);

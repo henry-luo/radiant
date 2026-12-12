@@ -1094,10 +1094,12 @@ NativeGlResource native_gl_vertices(NativeGlContext* context, const NativeGlAttr
     unsigned locations = 0;
     for (unsigned i = 0; i < count; i++) {
         const NativeGlAttribute& a = attributes[i];
-        NativeGlSlot* buffer = native_gl_slot(context, a.buffer, NATIVE_GL_BUFFER);
-        if (!buffer || a.location >= 16 || !a.components || a.components > 4 ||
-            a.offset > buffer->length || a.components * sizeof(float) > buffer->length - a.offset ||
-            a.stride > 2048 || (locations & (1u << a.location))) { native_gl_error(context, "invalid vertex attribute upload"); return {}; }
+        NativeGlSlot* buffer = a.buffer.id ? native_gl_slot(context, a.buffer, NATIVE_GL_BUFFER) : nullptr;
+        bool invalid_array = a.buffer.id && (!buffer || !a.components || a.components > 4 ||
+            a.offset > buffer->length || a.components * sizeof(float) > buffer->length - a.offset || a.stride > 2048);
+        if (invalid_array || a.location >= 16 || (locations & (1u << a.location))) {
+            native_gl_error(context, "invalid vertex attribute upload"); return {};
+        }
         locations |= 1u << a.location;
     }
     NativeGlSlot* slot = native_gl_allocate(context, NATIVE_GL_VERTEX_ARRAY, 0); if (!slot) return {};
@@ -1106,6 +1108,7 @@ NativeGlResource native_gl_vertices(NativeGlContext* context, const NativeGlAttr
     NativeGlFunctions& gl = context->gl; gl.GenVertexArrays(1, &slot->name); gl.BindVertexArray(slot->name);
     for (unsigned i = 0; i < count; i++) {
         const NativeGlAttribute& a = attributes[i];
+        if (!a.buffer.id) continue; // constant: native_gl_draw sets its value
         gl.BindBuffer(GL_ARRAY_BUFFER, native_gl_slot(context, a.buffer, NATIVE_GL_BUFFER)->name);
         gl.EnableVertexAttribArray(a.location);
         gl.VertexAttribPointer(a.location, a.components, GL_FLOAT, GL_FALSE, a.stride, (const void*)(uintptr_t)a.offset);
@@ -1931,6 +1934,7 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
     NativeGlSlot* ring = nullptr;
     for (unsigned i = 0; i < vertices->attribute_count; i++) {
         const NativeGlAttribute& a = vertices->attributes[i];
+        if (!a.buffer.id) continue; // a constant reads no buffer
         NativeGlSlot* buffer = native_gl_slot(context, a.buffer, NATIVE_GL_BUFFER);
         if (buffer && buffer->ring_capacity) {
             if (!a.divisor || !draw->indexed || buffer->ring_indices != draw->count ||
@@ -1959,6 +1963,9 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
     }
     native_gl_use_program(context, program);
     gl.BindVertexArray(vertices->name);
+    // generic attribute values are context state, not vertex array state
+    for (unsigned i = 0; i < vertices->attribute_count; i++)
+        if (!vertices->attributes[i].buffer.id) gl.VertexAttrib4fv(vertices->attributes[i].location, vertices->attributes[i].value);
     for(unsigned unit=0;unit<used;unit++) {gl.ActiveTexture(GL_TEXTURE0+unit);gl.BindTexture(unit_targets[unit],unit_names[unit]);}
     for(unsigned i=0;i<draw->binding_count;i++) if(locations[i]>=0) gl.Uniform1i(locations[i],units[i]);
     gl.ActiveTexture(GL_TEXTURE0);
