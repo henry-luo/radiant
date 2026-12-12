@@ -20,22 +20,45 @@ static Rect marker_image_rect(ViewSpan* marker, const MarkerProp* prop,
         width, height};
 }
 
+static Rect marker_used_image_rect(ViewSpan* marker, DomElement* element, const MarkerProp* prop,
+        float origin_x, float origin_y, FontBox* font) {
+    float font_size = element->font ? font_prop_used_size(element->font)
+        : font && font->style ? font_prop_used_size(font->style) : 16.0f;
+    return marker_image_rect(marker, prop, origin_x, origin_y, font_size, 1.0f);
+}
+
+static bool marker_url_image_box(UiContext* ui, ViewSpan* marker, DomElement* element,
+        const MarkerProp* prop, float origin_x, float origin_y, FontBox* font, PaintImageBox* box) {
+    if (!prop->image.url || strcmp(prop->image.url, "none") == 0) return false;
+    ImageSurface* image = load_document_image(ui->document, ui, prop->image.url);
+    if (!image) return false;
+    Rect rect = marker_used_image_rect(marker, element, prop, origin_x, origin_y, font);
+    *box = {lam::up(image), ui->font_ctx, rect, rect, 1.0f, 255, true};
+    return true;
+}
+
+bool render_marker_image_box(UiContext* ui, ViewSpan* marker, float origin_x, float origin_y,
+        FontBox* font, PaintImageBox* box) {
+    if (!ui || !marker || !marker->is_element() || !box) return false;
+    DomElement* element = lam::dom_require_element(lam::view_dom_node(marker));
+    MarkerProp* prop = element->marker_prop();
+    return prop && !prop->is_image_marker &&
+        marker_url_image_box(ui, marker, element, prop, origin_x, origin_y, font, box);
+}
+
 bool render_paint_marker_image(PaintList* paint, UiContext* ui, ViewSpan* marker,
                               float origin_x, float origin_y, FontBox* font) {
     if (!paint || !ui || !marker || !marker->is_element()) return false;
     DomElement* element = lam::dom_require_element(lam::view_dom_node(marker));
     MarkerProp* prop = element->marker_prop();
     if (!prop) return false;
-    float font_size = element->font ? font_prop_used_size(element->font)
-        : font && font->style ? font_prop_used_size(font->style) : 16.0f;
-    Rect rect = marker_image_rect(marker, prop, origin_x, origin_y, font_size, 1.0f);
-    if (prop->is_image_marker)
+    if (prop->is_image_marker) {
+        Rect rect = marker_used_image_rect(marker, element, prop, origin_x, origin_y, font);
         return render_paint_gradient_image(paint, &prop->image, rect, ui_context_raster_scale(ui), nullptr, true);
-    if (!prop->image.url || strcmp(prop->image.url, "none") == 0) return false;
-    ImageSurface* image = load_document_image(ui->document, ui, prop->image.url);
-    if (!image) return false;
-    PaintImageBox box = {lam::up(image), ui->font_ctx, rect, rect, 1.0f, 255, true};
-    return render_paint_image_box(paint, &box);
+    }
+    PaintImageBox box = {};
+    return marker_url_image_box(ui, marker, element, prop, origin_x, origin_y, font, &box) &&
+        render_paint_image_box(paint, &box);
 }
 
 static RdtPath* marker_shape_path(CssEnum type, float cx, float cy, float size, float stroke) {

@@ -35,6 +35,8 @@ struct SvgRenderContext : RenderContext {
     int indent_level;
     float viewport_width;
     float viewport_height;
+    View* root_view;
+    unsigned open_viewport_axes;
     PaintList paint_list;
     RenderEffectRasterFallback effect_fallback;
     Arena* page_backdrop_arena;
@@ -827,7 +829,8 @@ static bool svg_cb_begin_clip(RenderContext* vctx, ViewElement* element,
     SvgRenderContext* ctx = (SvgRenderContext*)vctx;
     if (!ctx || !render_clip_push_vector(svg_active_paint_list(ctx), element,
             abs_x, abs_y, kind, {0.0f, 0.0f, ctx->viewport_width, ctx->viewport_height},
-            ctx->has_overflow_clip_transform ? &ctx->overflow_clip_transform : nullptr)) return false;
+            ctx->has_overflow_clip_transform ? &ctx->overflow_clip_transform : nullptr,
+            element == ctx->root_view ? ctx->open_viewport_axes : 0)) return false;
     svg_lower_paint_list(ctx);
     return true;
 }
@@ -1005,7 +1008,8 @@ static RenderBackend svg_make_backend(SvgRenderContext* ctx) {
 // export extents follow the same accumulated transforms and overflow clips as painting.
 static void calculate_visible_content_bounds(View* view, Bound clip,
                                                RdtMatrix transform,
-                                               bool apply_clips, Bound* extent) {
+                                               bool apply_clips, Bound* extent,
+                                               unsigned open_axes = 0) {
     // top-layer geometry is painted against the viewport and adds no document overflow.
     if (!view || layout_is_top_layer_box(view->as_element())) return;
     RdtLogicalPoint origin = {};
@@ -1038,7 +1042,7 @@ static void calculate_visible_content_bounds(View* view, Bound clip,
         if (view_contents_are_skipped(block)) return;
         Bound overflow; Corner radius;
         if (apply_clips && render_clip_overflow_bounds(block, origin.x, origin.y,
-                1.0f, clip, &transform, &overflow, &radius)) {
+                1.0f, clip, &transform, &overflow, &radius, open_axes)) {
             rdt_matrix_project_rect_bounds(&transform, overflow.left, overflow.top,
                 overflow.right, overflow.bottom, &overflow.left, &overflow.top,
                 &overflow.right, &overflow.bottom);
@@ -1051,14 +1055,20 @@ static void calculate_visible_content_bounds(View* view, Bound clip,
         calculate_visible_content_bounds(child, clip, transform, apply_clips, extent);
 }
 
-void calculate_content_bounds(View* view, int* max_x, int* max_y) {
+static void calculate_export_content_bounds(View* view, int* max_x, int* max_y,
+        unsigned open_viewport_axes) {
     Bound initial = {0.0f, 0.0f, (float)*max_x, (float)*max_y}, uncut = initial, visible = initial;
     // first bound open axes by actual descendant geometry, then apply the owner-space strips.
     calculate_visible_content_bounds(view,
         {-INFINITY, -INFINITY, INFINITY, INFINITY}, rdt_matrix_identity(), false, &uncut);
-    calculate_visible_content_bounds(view, uncut, rdt_matrix_identity(), true, &visible);
+    calculate_visible_content_bounds(view, uncut, rdt_matrix_identity(), true, &visible,
+        open_viewport_axes);
     *max_x = (int)ceilf(visible.right); // INT_CAST_OK: the legacy export API uses integral surface extents.
     *max_y = (int)ceilf(visible.bottom); // INT_CAST_OK: the legacy export API uses integral surface extents.
+}
+
+void calculate_content_bounds(View* view, int* max_x, int* max_y) {
+    calculate_export_content_bounds(view, max_x, max_y, 0);
 }
 
 // Render caret to SVG
@@ -1090,7 +1100,8 @@ static void render_caret_svg(SvgRenderContext* ctx, DocState* state) {
 }
 
 // Main SVG rendering function
-char* render_view_tree_to_svg(UiContext* uicon, View* root_view, float width, float height, DocState* state, float output_scale) {
+static char* render_view_tree_to_svg_with_clip(UiContext* uicon, View* root_view,
+        float width, float height, DocState* state, float output_scale, unsigned open_viewport_axes) {
     if (!root_view || !uicon || !isfinite(output_scale) || output_scale <= 0) {
         return NULL;
     }
@@ -1101,6 +1112,8 @@ char* render_view_tree_to_svg(UiContext* uicon, View* root_view, float width, fl
     ctx.indent_level = 0;
     ctx.viewport_width = width;
     ctx.viewport_height = height;
+    ctx.root_view = root_view;
+    ctx.open_viewport_axes = open_viewport_axes;
     ctx.ui_context = lam::up(uicon);
     paint_list_init(&ctx.paint_list, nullptr);
     paint_list_init(&ctx.effect_fallback.paint_list, nullptr);
@@ -1189,6 +1202,11 @@ char* render_view_tree_to_svg(UiContext* uicon, View* root_view, float width, fl
     if (ctx.page_backdrop_arena) mem_arena_destroy(ctx.page_backdrop_arena);
 
     return result;
+}
+
+char* render_view_tree_to_svg(UiContext* uicon, View* root_view, float width, float height,
+        DocState* state, float output_scale) {
+    return render_view_tree_to_svg_with_clip(uicon, root_view, width, height, state, output_scale, 0);
 }
 
 // Function to save SVG to file
@@ -1502,19 +1520,35 @@ int render_export_session_to_svg(RenderExportSession* session, const char* svg_f
 
     if (doc->services.svg_source_document)
         return render_svg_source_document_to_file(ui_context, svg_file);
-    // Render to SVG (apply scale to output dimensions)
     if (doc->view_tree && doc->view_tree->root) {
-        // only the outer dimensions scale; the viewBox retains CSS coordinates for every subscene.
-        lam::Temp<char> svg_content(render_view_tree_to_svg(ui_context, doc->view_tree->root,
-            (float)session->content_width, (float)session->content_height, doc->state, session->output_scale));
-        if (svg_content) {
-            if (save_svg_to_file(svg_content.get(), svg_file)) {
-                log_info("Successfully rendered HTML to SVG: %s", svg_file);
-                return 0;
-            }
-        } else {
+        View* root = doc->view_tree->root;
+        ViewBlock* block = lam::view_as_block(root);
+        unsigned open_axes = 0;
+        if (!session->has_page_geometry && (session->auto_width || session->auto_height) &&
+                block && block->scroller && block->scroll()->has_clip &&
+                !(block->blk && block->block()->containment().contain_paint)) {
+            // measure and paint scrollable root content on auto axes while preserving authored clips.
+            CssEnum overflow_x, overflow_y;
+            layout_viewport_overflow(doc, &overflow_x, &overflow_y);
+            if (session->auto_width && (overflow_x == CSS_VALUE_AUTO || overflow_x == CSS_VALUE_SCROLL))
+                open_axes |= RENDER_OPEN_CLIP_X;
+            if (session->auto_height && (overflow_y == CSS_VALUE_AUTO || overflow_y == CSS_VALUE_SCROLL))
+                open_axes |= RENDER_OPEN_CLIP_Y;
         }
-    } else {
+        int width = session->content_width, height = session->content_height;
+        if (open_axes) {
+            int right = 0, bottom = 0;
+            calculate_export_content_bounds(root, &right, &bottom, open_axes);
+            if (open_axes & RENDER_OPEN_CLIP_X) width = max(width, right + 50);
+            if (open_axes & RENDER_OPEN_CLIP_Y) height = max(height, bottom + 50);
+        }
+        // only the outer dimensions scale; the viewBox retains CSS coordinates for every subscene.
+        lam::Temp<char> svg_content(render_view_tree_to_svg_with_clip(ui_context, root,
+            (float)width, (float)height, doc->state, session->output_scale, open_axes));
+        if (svg_content && save_svg_to_file(svg_content.get(), svg_file)) {
+            log_info("Successfully rendered HTML to SVG: %s", svg_file);
+            return 0;
+        }
     }
 
     return 1;

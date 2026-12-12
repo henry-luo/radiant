@@ -4190,11 +4190,16 @@ RenderClipScope render_clip_push_css_scope(RasterRenderContext* rdcon, ViewBlock
 bool render_clip_push_vector_css(PaintList* paint, ViewElement* element,
                                  float abs_x, float abs_y);
 bool render_clip_overflow_geometry(ViewBlock* block, Bound* clip, Corner* radius);
+enum RenderOpenClipAxis : unsigned {
+    RENDER_OPEN_CLIP_X = 1u,
+    RENDER_OPEN_CLIP_Y = 2u
+};
 bool render_clip_overflow_bounds(ViewBlock* block, float origin_x, float origin_y,
-    float scale, Bound visible, const RdtMatrix* transform, Bound* clip, Corner* radius);
+    float scale, Bound visible, const RdtMatrix* transform, Bound* clip, Corner* radius,
+    unsigned open_axes = 0);
 bool render_clip_push_vector(PaintList* paint, ViewElement* element,
     float abs_x, float abs_y, RenderClipKind kind, Bound visible,
-    const RdtMatrix* transform);
+    const RdtMatrix* transform, unsigned open_axes = 0);
 RenderClipScope render_clip_push_rect_scope(RasterRenderContext* rdcon, const Bound* clip,
                                            const RdtMatrix* transform = nullptr);
 RenderClipScope render_clip_push_overflow_scope(RasterRenderContext* rdcon, ViewBlock* block,
@@ -4698,6 +4703,8 @@ struct PaintImageBox {
     bool overflow_visible;
     Corner content_radius = {}; // resolved values outlive the source style in paged editions (D5.5.1).
 };
+bool render_marker_image_box(UiContext* ui, ViewSpan* marker, float origin_x, float origin_y,
+    FontBox* font, PaintImageBox* box);
 bool render_paint_image_box(PaintList* paint, const PaintImageBox* box, UiContext* ui = nullptr);
 Corner render_media_content_corners(ViewBlock* view, Rect content_rect, float raster_scale);
 

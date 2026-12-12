@@ -180,6 +180,8 @@ static void render_text_paint_collect_rect(RenderTextPaintData* data, RenderCont
     if (bidi_run) {
         projection.x += source->x;
         projection.y += source->y;
+        // line finalization publishes the clamp after bidi has made its paint runs.
+        if (!bidi_run->next) projection.has_trailing_ellipsis = source->has_trailing_ellipsis;
     }
     projection.bidi_runs = nullptr;
     projection.next = nullptr;
@@ -407,19 +409,24 @@ RenderTextPaintScope::RenderTextPaintScope(RenderContext* context, ViewBlock* bl
         int end = begin;
         RenderTextPaintEntry* first = (RenderTextPaintEntry*)data->entries->data[begin];
         bool truncated = false;
+        bool clamped_line = false, remaining_source = false;
         while (end < data->entries->length) {
             RenderTextPaintEntry* entry = (RenderTextPaintEntry*)data->entries->data[end];
             if (entry->rect->line_number != first->rect->line_number) break;
-            bool discarded = end + 1 < data->entries->length ||
-                (entry->text && (size_t)(entry->rect->start_index + entry->rect->length) < entry->text->length);
             bool end_overflow = data->inline_from_end ? text_rect_inline_start(entry->rect) < left - 0.001f
                 : text_rect_inline_start(entry->rect) + text_rect_inline_extent(entry->rect) > right + 0.001f;
-            truncated |= (ellipsis && end_overflow) ||
-                (clamp && entry->rect->has_trailing_ellipsis && discarded);
+            truncated |= ellipsis && end_overflow;
             // reaching the clamp count alone does not prove that any content was discarded.
-            if (entry->rect->has_trailing_ellipsis) entry->projected = true;
+            if (entry->rect->has_trailing_ellipsis) {
+                entry->projected = true;
+                clamped_line = true;
+                const TextRect* source = entry->source_rect;
+                remaining_source |= entry->text &&
+                    (size_t)(source->start_index + source->length) < entry->text->length;
+            }
             end++;
         }
+        truncated |= clamp && clamped_line && (remaining_source || end < data->entries->length);
         if (truncated) {
             RenderTextPaintEntry* visual_first = data->inline_from_end
                 ? (RenderTextPaintEntry*)data->entries->data[end - 1] : first;

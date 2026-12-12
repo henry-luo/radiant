@@ -809,6 +809,8 @@ CssStylesheet* radiant_ua_stylesheet(DomDocument* doc, CssEngine* engine) {
         if (!source) return nullptr;
         strbuf_append_str(source, "@namespace html \"http://www.w3.org/1999/xhtml\";");
         strbuf_append_str(source, layout_html_ua_focus_css());
+        // HTML's explicit directional override must outrank the generic dir isolation hint.
+        strbuf_append_str(source, "html|bdo,html|bdo[dir]{unicode-bidi:isolate-override}");
         // Until-found retains the element's own box and skips its contents.
         strbuf_append_str(source, "html|*[hidden=\"until-found\" i]:not(html|embed){content-visibility:hidden}");
         CssStylesheet* sheet = css_parse_stylesheet(engine, source->str, nullptr);

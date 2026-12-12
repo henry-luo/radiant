@@ -734,16 +734,19 @@ bool render_clip_overflow_geometry(ViewBlock* block, Bound* clip, Corner* radius
 }
 
 bool render_clip_overflow_bounds(ViewBlock* block, float origin_x, float origin_y,
-        float scale, Bound visible, const RdtMatrix* transform, Bound* clip, Corner* radius) {
+        float scale, Bound visible, const RdtMatrix* transform, Bound* clip, Corner* radius,
+        unsigned open_axes) {
     if (!render_clip_overflow_geometry(block, clip, radius)) return false;
+    bool clip_x = !(open_axes & RENDER_OPEN_CLIP_X) && layout_block_clips_overflow_axis(block, true);
+    bool clip_y = !(open_axes & RENDER_OPEN_CLIP_Y) && layout_block_clips_overflow_axis(block, false);
+    if (open_axes && !clip_x && !clip_y) return false;
     clip->left = origin_x + clip->left * scale;
     clip->right = origin_x + clip->right * scale;
     clip->top = origin_y + clip->top * scale;
     clip->bottom = origin_y + clip->bottom * scale;
     *radius = radiant_corner_scaled(radius, scale);
-    bool clip_x = layout_block_clips_overflow_axis(block, true);
-    bool clip_y = layout_block_clips_overflow_axis(block, false);
     if (clip_x && clip_y) return true;
+    *radius = {};
     // bound an open strip by the destination clip in owner space, without imposing a box edge.
     if (transform) {
         RdtMatrix inverse;
@@ -762,7 +765,7 @@ bool render_clip_overflow_bounds(ViewBlock* block, float origin_x, float origin_
 
 bool render_clip_push_vector(PaintList* paint, ViewElement* element,
         float abs_x, float abs_y, RenderClipKind kind, Bound visible,
-        const RdtMatrix* transform) {
+        const RdtMatrix* transform, unsigned open_axes) {
     if (kind == RENDER_CLIP_SHAPE) return render_clip_push_vector_css(paint, element, abs_x, abs_y);
     ViewBlock* block = lam::view_as_block(element);
     Bound clip; Corner radius;
@@ -772,7 +775,7 @@ bool render_clip_push_vector(PaintList* paint, ViewElement* element,
         clip = {abs_x + clip.left, abs_y + clip.top, abs_x + clip.right, abs_y + clip.bottom};
         radius = {};
     } else if (!render_clip_overflow_bounds(block, abs_x, abs_y, 1.0f,
-            visible, transform, &clip, &radius)) return false;
+            visible, transform, &clip, &radius, open_axes)) return false;
     RdtPath* path = render_path_create_rounded_rect(
         {clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top}, &radius);
     if (!path) return false;
