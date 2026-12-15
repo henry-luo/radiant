@@ -19,6 +19,7 @@
 #include "lib/mem.h"
 #include "lib/mem_factory.h"
 #include "lib/mem_grow.hpp"
+#include "lib/memtrack.h"
 #include "lib/mesh_primitive.h"
 #include "lib/scene3d_drawable.h"
 #include "lib/scene3d_material.h"
@@ -777,7 +778,7 @@ struct Scene3dBuild {
     DomElement* root;
     Scene3dDefinition* definitions;
     unsigned definition_count;
-    lam::Own<hashmap> inline_texture_images;
+    lam::Own<hashmap> upload_images;
     TypedHashMap<Scene3dDefinitionRef, HashMapCStrMemberKeyOps<Scene3dDefinitionRef, &Scene3dDefinitionRef::id>> by_id;
     TypedHashMap<Scene3dDefinitionRef, HashMapPointerMemberKeyOps<Scene3dDefinitionRef, &Scene3dDefinitionRef::source>> by_node;
     const char* camera;
@@ -810,8 +811,18 @@ struct Scene3dBuild {
         return draws ? draws->pool : entry->projection.pool;
     }
 
+    ImageSurface* texture_image(const char* source, unsigned raster_limit) {
+        // local base levels and authored mips share decoded pixels during upload.
+        // the projection retains only GPU textures. Keep live network requests on the UI cache.
+        DomDocument* doc = root->doc;
+        if (!doc) return nullptr;
+        if (strncmp(source, "data:", 5) && (radiant_url_is_http(source) || radiant_url_is_http(doc->url)))
+            return load_document_image(doc, ui, source, raster_limit);
+        return load_document_image_resource(doc, &upload_images, source, raster_limit);
+    }
+
     ~Scene3dBuild() {
-        if (inline_texture_images) image_resource_cache_cleanup(&inline_texture_images);
+        if (upload_images) image_resource_cache_cleanup(&upload_images);
         by_node.destroy();
         by_id.destroy();
         scene3d_destroy_index_map(entry, staged_indices);
@@ -2470,11 +2481,11 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         sampler.max_size = raster_limit;
     }
     if (!mip_value.isNull()) raster_limit = 0; // preserve the authored base dimensions for chain validation
-    // embedded pixels can be shared across maps during upload, then released with the build.
-    // the projection retains the GPU textures and has no borrow of the decoded image.
-    ImageSurface* image = !strncmp(source, "data:", 5)
-        ? load_document_image_resource(build->root->doc, &build->inline_texture_images, source, raster_limit)
-        : load_document_image(build->root->doc, build->ui, source, raster_limit);
+    // only a single upload borrows the base and its mip chain. Under pressure,
+    // discard completed uploads before starting the next, never between levels.
+    if (build->upload_images && memtrack_get_pressure_level() >= MEM_PRESSURE_HIGH)
+        image_resource_cache_cleanup(&build->upload_images);
+    ImageSurface* image = build->texture_image(source, raster_limit);
     if (!image || image->width <= 0 || image->height <= 0) {
         scene3d_fail(build->entry, "texture acquisition or format failed");
         return {};
@@ -2520,7 +2531,6 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
         scene3d_fail(build->entry, "texture acquisition or format failed");
         return {};
     }
-    // Decode explicit mip levels through the same document image cache as the base.
     const ImageSurface* mip_images[12] = {};
     unsigned mip_count = 0;
     if (!mip_value.isNull()) {
@@ -2536,9 +2546,7 @@ static NativeGlResource scene3d_texture(Scene3dBuild* build, Scene3dDefinition* 
                 scene3d_fail(build->entry, "texture mipmaps require image sources"); return {};
             }
             const char* mip_source = value.cstring();
-            ImageSurface* mip = !strncmp(mip_source, "data:", 5)
-                ? load_document_image_resource(build->root->doc, &build->inline_texture_images, mip_source, 0)
-                : load_document_image(build->root->doc, build->ui, mip_source, 0);
+            ImageSurface* mip = build->texture_image(mip_source, 0);
             if (!mip || mip->format == IMAGE_FORMAT_SVG || mip->width <= 0 || mip->height <= 0 ||
                 mip->width > 4096 || mip->height > 4096) {
                 scene3d_fail(build->entry, "texture mip acquisition or format failed"); return {};
