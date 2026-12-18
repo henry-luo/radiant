@@ -3767,6 +3767,48 @@ TEST_F(DynamicLayoutTest, OmittedFlexBasisRetainsContentAcrossLiveShorthandChang
     }
 }
 
+TEST_F(DynamicLayoutTest, ButtonCentersWrappedTextAndBlockChildTogether) {
+    load("<!doctype html><style>body{margin:0}"
+         ".row{display:block;box-sizing:border-box;width:168px;margin:0;text-align:left;"
+         "font:16px/24px monospace;padding:8px 10px;border:2px solid green}"
+         ".row small{display:block;font:inherit}.tall{min-height:124px}</style>"
+         "<div class='row' id='reference'>Pachypodium brevicaule"
+         "<small id='reference-family'>Apocynaceae</small></div>"
+         "<button class='row' id='auto'>Pachypodium brevicaule"
+         "<small id='auto-family'>Apocynaceae</small></button>"
+         "<button class='row tall' id='tall'>Pachypodium brevicaule"
+         "<small id='tall-family'>Apocynaceae</small></button>");
+
+    DomElement* reference = element("reference");
+    ASSERT_NE(reference, nullptr);
+    const TextRect* reference_title = lam::view_require<RDT_VIEW_TEXT>(reference->first_child)->rect;
+    ASSERT_NE(reference_title, nullptr);
+    ASSERT_NE(reference_title->next, nullptr);
+    DomElement* reference_family = element("reference-family");
+    ASSERT_NE(reference_family, nullptr);
+
+    struct ButtonCase { const char* id; const char* family; };
+    for (const auto& [id, family_id] : {ButtonCase{"auto", "auto-family"},
+                                        ButtonCase{"tall", "tall-family"}}) {
+        SCOPED_TRACE(id);
+        DomElement* button = element(id);
+        ASSERT_NE(button, nullptr);
+        const TextRect* title = lam::view_require<RDT_VIEW_TEXT>(button->first_child)->rect;
+        ASSERT_NE(title, nullptr);
+        ASSERT_NE(title->next, nullptr);
+        DomElement* family = element(family_id);
+        ASSERT_NE(family, nullptr);
+        float offset = (button->height - reference->height) / 2.0f;
+        EXPECT_NEAR(title->y, reference_title->y + offset, 0.1f);
+        EXPECT_NEAR(title->next->y, reference_title->next->y + offset, 0.1f);
+        EXPECT_NEAR(family->y, reference_family->y + offset, 0.1f);
+        DomNode* hit = hit_at(button->x + title->x + title->width / 2.0f,
+                              button->y + title->y + title->height / 2.0f);
+        while (hit && hit != button) hit = hit->parent;
+        EXPECT_EQ(hit, button);
+    }
+}
+
 TEST_F(DynamicLayoutTest, InlineButtonWhitespaceStaysInsideItsAtomicContext) {
     load("<!doctype html><style>body{margin:0}#host{display:inline-block;font:16px/16px Arial;"
          "padding:5.6px 3.2px 4.8px;border-right:1px solid;box-sizing:border-box}"
