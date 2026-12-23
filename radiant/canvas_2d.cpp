@@ -324,8 +324,14 @@ static void canvas_request_repaint(CanvasEntry* entry) {
     doc_state_request_repaint(state);
 }
 
-static void canvas_note_pixels_changed(CanvasEntry* entry) {
+static void canvas_advance_pixel_generation(CanvasEntry* entry) {
     if (entry && entry->surface) image_surface_bump_generation(entry->surface);
+    // A canvas inside foreignObject also changes the enclosing SVG raster.
+    if (entry) dom_layer_note_mutation(entry->element);
+}
+
+static void canvas_note_pixels_changed(CanvasEntry* entry) {
+    canvas_advance_pixel_generation(entry);
     canvas_request_repaint(entry);
 }
 
@@ -345,7 +351,7 @@ static bool canvas_effects_spread(DomElement* element) {
 // repaints in full.
 static void canvas_note_region_changed(CanvasEntry* entry, uint32_t x, uint32_t y,
                                        uint32_t width, uint32_t height) {
-    image_surface_bump_generation(entry->surface);
+    canvas_advance_pixel_generation(entry);
     DomElement* element = entry->element;
     DocState* state = element && element->doc ? element->doc->state : nullptr;
     if (!state) return;

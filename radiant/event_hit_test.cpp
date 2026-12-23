@@ -272,9 +272,20 @@ void target_inline_view(EventContext* evcon, ViewSpan* view_span) {
         if (view_span->font) {
             setup_font(evcon->ui_context, &evcon->font, view_span->font);
         }
-        if (evcon->stacking_path) target_stacking_view(evcon,
-            radiant_stack_path_child(view_span, evcon->stacking_path));
-        else target_children(evcon, view);
+        if (evcon->stacking_path) {
+            target_stacking_view(evcon, radiant_stack_path_child(view_span, evcon->stacking_path));
+        } else if (radiant_stack_is_context(view_span)) {
+            // reverse the inline context's own paint order, including positioned layers.
+            ViewBlock* box = lam::unsafe_view_block_api_span(view_span);
+            if (render_paint_phase_has_content(evcon->paint_phase)) {
+                target_positive_z_descendants(evcon, view_span);
+                if (!evcon->target) target_positioned_children(evcon, box);
+            }
+            if (!evcon->target) target_children(evcon, view, true);
+            if (render_paint_phase_has_content(evcon->paint_phase)) target_negative_z_descendants(evcon, box);
+        } else {
+            target_children(evcon, view);
+        }
     }
     evcon->font = pa_font;
     log_leave();

@@ -79,6 +79,18 @@ static bool image_source_pending(DomDocumentResourceData* data) {
     return false;
 }
 
+extern "C" bool dom_engine_poll_snapshot_image_work(DomDocument* doc) {
+    if (!doc) return false;
+    bool had_work = false;
+    for (DomImageSource* source = image_sources; source; source = source->next) {
+        if (source->document != doc || !source->pending) continue;
+        // a newly completed image still needs its queued load task in this frame.
+        image_source_pending(source);
+        had_work = true;
+    }
+    return had_work;
+}
+
 bool radiant_document_has_pending_image_load_blockers(DomDocument* doc) {
     for (DomImageSource* source = image_sources; source; source = source->next) {
         if (source->document != doc || !source->pending) continue;

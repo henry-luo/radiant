@@ -47,21 +47,28 @@ static DomJsMutationAttribute dom_mutation_attribute_from_name(DomDocument* doc,
             dom_element_is_html_tag(target->as_element(), MARKUP_NAME_SLOT)))) {
         return DOM_JS_MUTATION_ATTRIBUTE_SLOT_DISTRIBUTION;
     }
-    if (doc->js.has_shadow_roots && name && str_ieq_cstr(name, "style")) {
-        DomElement* element = target ? target->as_element() : nullptr;
-        if (element && radiant_css_shadow_style_selector_changes(doc, old_value, element->get_attribute_view(name)))
-            return DOM_JS_MUTATION_ATTRIBUTE_SHADOW_SELECTOR;
-    }
-    const bool image_dimension = name && target &&
+    const bool image_attribute = name && target &&
         dom_element_is_html_tag(target->as_element(), MARKUP_NAME_IMG) &&
-        (str_ieq_cstr(name, "width") || str_ieq_cstr(name, "height"));
-    // image dimensions still invalidate local layout. Only selectors that
-    // read the attribute can turn a dimension edit into a relational change.
+        (str_ieq_cstr(name, "width") || str_ieq_cstr(name, "height") ||
+         str_ieq_cstr(name, "src") || str_ieq_cstr(name, "srcset") || str_ieq_cstr(name, "sizes"));
+    // image source and dimension edits still invalidate local layout.
+    // only selectors that read the attribute can change a relational match.
     if (name && (strncmp(name, "data-", 5) == 0 || strncmp(name, "aria-", 5) == 0 ||
-        str_ieq_cstr(name, "style") || image_dimension ||
-        (dom_mutation_is_script_loading_attribute(target, name) && !dom_shadow_root(target))) &&
-        !dom_engine_attribute_has_relational_css_dependency(doc, name))
-        return DOM_JS_MUTATION_ATTRIBUTE_LOCAL;
+        str_ieq_cstr(name, "style") || image_attribute ||
+        (dom_mutation_is_script_loading_attribute(target, name) && !dom_shadow_root(target)))) {
+        DomElement* element = target ? target->as_element() : nullptr;
+        StrView new_value = element ? element->get_attribute_view(name) : StrView{};
+        // an unrelated shadow sheet does not invalidate the document's value comparison.
+        if (doc->js.has_shadow_roots && element &&
+            radiant_css_shadow_attribute_selector_changes(doc, name, old_value, new_value))
+            return DOM_JS_MUTATION_ATTRIBUTE_SHADOW_SELECTOR;
+        // a value change needs a broad cascade only if a relational predicate can change truth value.
+        bool can_compare = element && old_value.length != SIZE_MAX && doc->stylesheet_count > 0;
+        bool changes_match = can_compare
+            ? radiant_css_document_relational_attribute_match_changes(doc, name, old_value, new_value)
+            : dom_engine_attribute_has_relational_css_dependency(doc, name);
+        if (!changes_match) return DOM_JS_MUTATION_ATTRIBUTE_LOCAL;
+    }
     return DOM_JS_MUTATION_ATTRIBUTE_UNKNOWN;
 }
 

@@ -249,13 +249,9 @@ static void apply_rule_to_element(DomElement* element, CssRule* rule,
     if (nested_rule) {
         // Conditional and layer blocks preserve source order while applying
         // their nested selector rules.
-        bool enabled = (rule->type == CSS_RULE_LAYER &&
-                !rule->data.conditional_rule.invalid_layer) ||
-            (rule->type == CSS_RULE_CONTAINER
-                ? css_evaluate_container_query(engine, element, rule->data.conditional_rule.condition)
-                : rule->type == CSS_RULE_MEDIA
-                ? css_evaluate_media_query(engine, rule->data.conditional_rule.condition)
-                : css_evaluate_supports_condition(engine, rule->data.conditional_rule.condition));
+        bool enabled = rule->type == CSS_RULE_CONTAINER
+            ? css_evaluate_container_query(engine, element, rule->data.conditional_rule.condition)
+            : radiant_css_conditional_rule_is_active(rule, engine);
         if (enabled) {
             for (size_t i = 0; i < rule->data.conditional_rule.rule_count; i++) {
                 CssRule* nested = rule->data.conditional_rule.rules[i];
@@ -345,7 +341,7 @@ void radiant_apply_css_rule_to_element(DomElement* element, CssRule* rule,
     apply_rule_to_element_with_nested(element, rule, matcher, pool, engine, 0);
 }
 
-static bool conditional_rule_is_active(CssRule* rule, CssEngine* engine) {
+bool radiant_css_conditional_rule_is_active(const CssRule* rule, CssEngine* engine) {
     if (!rule) return false;
     if (rule->type == CSS_RULE_LAYER)
         return !rule->data.conditional_rule.invalid_layer;
@@ -381,7 +377,7 @@ static size_t active_rule_count(CssRule* rule, CssEngine* engine) {
         }
         return count;
     }
-    if (!conditional_rule_is_active(rule, engine)) return 0;
+    if (!radiant_css_conditional_rule_is_active(rule, engine)) return 0;
     size_t count = 0;
     for (size_t i = 0; i < rule->data.conditional_rule.rule_count; i++) {
         count += active_rule_count(rule->data.conditional_rule.rules[i], engine);
@@ -419,7 +415,7 @@ static void active_rule_collect(CssRule* rule, CssEngine* engine,
         }
         return;
     }
-    if (!conditional_rule_is_active(rule, engine)) return;
+    if (!radiant_css_conditional_rule_is_active(rule, engine)) return;
     for (size_t i = 0; i < rule->data.conditional_rule.rule_count; i++) {
         active_rule_collect(rule->data.conditional_rule.rules[i], engine,
                             rules, capacity, count);
@@ -719,32 +715,73 @@ static void apply_shadow_rules_for_element(DomElement* element, SelectorMatcher*
     }
 }
 
-static void apply_active_rules_to_tree(DomElement* root, CssRule** rules,
-                                       size_t rule_count, SelectorMatcher* matcher,
-                                       Pool* pool, CssEngine* engine, int depth,
-                                       CascadeRuleIndex* index, bool include_shadow_hosts) {
-    if (!root || !rules || !matcher || !pool || depth > MAX_RADIANT_CSS_TREE_DEPTH) return;
+struct CascadeRuleProgram {
+    Arena* scratch = nullptr;
+    CssRule** rules = nullptr;
+    CascadeRuleIndex* index = nullptr;
+    size_t rule_count = 0;
 
-    // generated boxes read their host cascade rather than matching authored selectors.
-    if (!root->is_synthetic() && !root->shadow_host_element()) {
+    ~CascadeRuleProgram() {
+        cascade_rule_index_free(index);
+        if (scratch) mem_arena_destroy(scratch);
+    }
+
+    bool prepare(DomDocument* doc, CssStylesheet** sheets, int count,
+                 CssEngine* engine, bool include_import_child) {
+        size_t capacity = 0;
+        for (int sheet = 0; sheet < count; sheet++) {
+            CssStylesheet* stylesheet = sheets[sheet];
+            if (!cascade_stylesheet_is_active(stylesheet, engine, include_import_child)) continue;
+            for (size_t i = 0; i < stylesheet->rule_count; i++) {
+                capacity += active_rule_count(stylesheet->rules[i], engine);
+            }
+        }
+        if (!capacity) return true;
+        auto* memory = doc ? (MemContext*)doc->services.mem_ctx : nullptr;
+        scratch = mem_arena_create(memory, MEM_ROLE_TEMP, "css.active_rule_program");
+        if (!scratch) return false;
+        rules = (CssRule**)arena_alloc(scratch, capacity * sizeof(CssRule*));
+        if (!rules) return false;
+        for (int sheet = 0; sheet < count; sheet++) {
+            CssStylesheet* stylesheet = sheets[sheet];
+            if (!cascade_stylesheet_is_active(stylesheet, engine, include_import_child)) continue;
+            for (size_t i = 0; i < stylesheet->rule_count; i++) {
+                active_rule_collect(stylesheet->rules[i], engine, rules, capacity, &rule_count);
+            }
+        }
+        index = cascade_rule_index_build(scratch, rules, rule_count);
+        return true;
+    }
+
+    void apply(DomElement* element, SelectorMatcher* matcher, Pool* pool, CssEngine* engine) const {
         if (index) {
-            uint32_t count = cascade_rule_index_candidates(index, root);
+            uint32_t count = cascade_rule_index_candidates(index, element);
             for (uint32_t i = 0; i < count; i++) {
-                apply_rule_to_element(root, rules[index->candidates[i]], matcher, pool, engine);
+                apply_rule_to_element(element, rules[index->candidates[i]], matcher, pool, engine);
             }
         } else {
             for (size_t i = 0; i < rule_count; i++) {
-                apply_rule_to_element(root, rules[i], matcher, pool, engine);
+                apply_rule_to_element(element, rules[i], matcher, pool, engine);
             }
         }
+    }
+};
+
+static void apply_active_rules_to_tree(DomElement* root, const CascadeRuleProgram& program,
+                                       SelectorMatcher* matcher, Pool* pool, CssEngine* engine,
+                                       int depth, bool include_shadow_hosts) {
+    if (depth > MAX_RADIANT_CSS_TREE_DEPTH) return;
+
+    // generated boxes read their host cascade rather than matching authored selectors.
+    if (!root->is_synthetic() && !root->shadow_host_element()) {
+        program.apply(root, matcher, pool, engine);
         if (include_shadow_hosts) apply_shadow_rules_for_element(root, matcher, pool, engine);
     }
 
     for (DomNode* child = root->first_child; child; child = child->next_sibling) {
         if (child->is_element()) {
-            apply_active_rules_to_tree(lam::dom_require_element(child), rules,
-                                       rule_count, matcher, pool, engine, depth + 1, index,
-                                       include_shadow_hosts);
+            apply_active_rules_to_tree(lam::dom_require_element(child), program,
+                                       matcher, pool, engine, depth + 1, include_shadow_hosts);
         }
     }
 }
@@ -775,45 +812,16 @@ static void apply_stylesheets_to_tree(DomElement* root, CssStylesheet** sheets, 
                                      SelectorMatcher* matcher, Pool* pool,
                                      CssEngine* engine, bool include_import_child, bool include_shadow_hosts) {
     if (!root || !sheets || !matcher || !pool || !engine) return;
-    size_t count = 0;
-    for (int sheet = 0; sheet < sheet_count; sheet++) {
-        CssStylesheet* stylesheet = sheets[sheet];
-        if (!cascade_stylesheet_is_active(stylesheet, engine, include_import_child)) continue;
-        for (size_t i = 0; i < stylesheet->rule_count; i++) {
-            count += active_rule_count(stylesheet->rules[i], engine);
-        }
-    }
-    if (count == 0 && !include_shadow_hosts) return;
-    MemContext* context = root->doc ? (MemContext*)root->doc->services.mem_ctx : nullptr;
-    Arena* scratch = count ? mem_arena_create(context, MEM_ROLE_TEMP, "css.active_rule_program") : nullptr;
-    if (!scratch) {
+    CascadeRuleProgram program;
+    if (!program.prepare(root->doc, sheets, sheet_count, engine, include_import_child)) {
         // Allocation pressure must preserve the reference cascade semantics.
         apply_stylesheets_reference_to_tree(root, sheets, sheet_count, matcher, pool, engine,
                                            0, include_import_child, include_shadow_hosts);
         return;
     }
-    CssRule** rules = (CssRule**)arena_alloc(scratch, count * sizeof(CssRule*));
-    if (!rules) {
-        mem_arena_destroy(scratch);
-        // The optimized rule program is optional scratch storage.
-        apply_stylesheets_reference_to_tree(root, sheets, sheet_count, matcher, pool, engine,
-                                           0, include_import_child, include_shadow_hosts);
-        return;
-    }
-    size_t written = 0;
-    for (int sheet = 0; sheet < sheet_count; sheet++) {
-        CssStylesheet* stylesheet = sheets[sheet];
-        if (!cascade_stylesheet_is_active(stylesheet, engine, include_import_child)) continue;
-        for (size_t i = 0; i < stylesheet->rule_count; i++) {
-            active_rule_collect(stylesheet->rules[i], engine, rules, count, &written);
-        }
-    }
-    // an index allocation failure keeps the unindexed program walk.
-    CascadeRuleIndex* index = cascade_rule_index_build(scratch, rules, written);
     // finish every ancestor's cascade before a descendant reads its query font or variables.
-    apply_active_rules_to_tree(root, rules, written, matcher, pool, engine, 0, index, include_shadow_hosts);
-    cascade_rule_index_free(index);
-    mem_arena_destroy(scratch);
+    if (program.rule_count || include_shadow_hosts)
+        apply_active_rules_to_tree(root, program, matcher, pool, engine, 0, include_shadow_hosts);
 }
 
 void radiant_apply_css_stylesheet_to_tree(DomElement* root,
@@ -979,8 +987,8 @@ void radiant_recascade_document(DomDocument* doc) {
     radiant_recascade_document_styles(doc, doc->root, &matcher);
 }
 
-void radiant_cascade_styles_for_element_with_matcher(DomElement* element,
-                                                      SelectorMatcher* matcher) {
+static void cascade_styles_for_element(DomElement* element, SelectorMatcher* matcher,
+                                       const CascadeRuleProgram* document_program) {
     if (!element || !element->doc || !element->doc->document_pool || !matcher ||
         element->is_synthetic()) return;
 
@@ -1004,15 +1012,39 @@ void radiant_cascade_styles_for_element_with_matcher(DomElement* element,
         sheets = scoped.data();
         count = (int)scoped.size(); // INT_CAST_OK: stylesheet count.
     }
-    css_layer_rank_stylesheets(doc, sheets, count, engine);
+    bool indexed = document_program && !shadow;
+    if (!indexed) css_layer_rank_stylesheets(doc, sheets, count, engine);
     // CSSOM reads must see the same live form and interaction state as layout.
     state_configure_selector_matcher((DocState*)doc->state, matcher);
     CascadeShadowTree scope(matcher, shadow);
 
     CssStylesheet* defaults = radiant_ua_stylesheet(doc, engine);
     apply_stylesheet_rules_to_element(element, &defaults, 1, matcher, pool, engine);
-    apply_stylesheet_rules_to_element(element, sheets, count, matcher, pool, engine);
+    if (indexed) document_program->apply(element, matcher, pool, engine);
+    else apply_stylesheet_rules_to_element(element, sheets, count, matcher, pool, engine);
     apply_shadow_rules_for_element(element, matcher, pool, engine);
+}
+
+void radiant_cascade_styles_for_element_with_matcher(DomElement* element, SelectorMatcher* matcher) {
+    cascade_styles_for_element(element, matcher, nullptr);
+}
+
+void radiant_cascade_styles_for_chain(const ArrayList* chain, SelectorMatcher* matcher) {
+    if (!chain || !chain->length) return;
+    auto* leaf = (DomElement*)chain->data[0];
+    DomDocument* doc = leaf->doc;
+    CssEngine* engine = (CssEngine*)doc->services.cached_css_engine;
+    CascadeRuleProgram program;
+    const CascadeRuleProgram* prepared = nullptr;
+    // A synchronous query sees one stylesheet environment along its ancestor chain.
+    if (chain->length > 1 && engine && program.prepare(doc, doc->stylesheets, doc->stylesheet_count,
+            engine, /*include_import_child=*/false)) {
+        css_layer_rank_stylesheets(doc, doc->stylesheets, doc->stylesheet_count, engine);
+        prepared = &program;
+    }
+    for (int index = chain->length - 1; index >= 0; index--) {
+        cascade_styles_for_element((DomElement*)chain->data[index], matcher, prepared);
+    }
 }
 
 void radiant_cascade_styles_for_element(DomElement* element) {

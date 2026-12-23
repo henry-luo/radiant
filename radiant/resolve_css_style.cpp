@@ -5455,7 +5455,9 @@ bool layout_cached_inheritance_excludes(DomElement* element, CssPropertyCode pro
 static uint64_t inherited_declaration_mask(LayoutContext* context, DomElement* element) {
     DomDocument* doc = context->doc;
     uint32_t generation = doc && doc->view_tree ? doc->view_tree->measurement_cache_generation : 0;
-    if (!generation || context->css_query_probe || !element || element->doc != doc ||
+    // this mask describes the active cascade within a measurement generation.
+    // probe recascades advance the style epoch before any further reads.
+    if (!generation || !element || element->doc != doc ||
         (context->selected_view_tree && context->selected_view_tree != doc->view_tree) ||
         !dom_element_is_connected(element)) return UINT64_MAX;
     // wrappers above the root survive view-prop retirement and cannot retain a cache (D5.5.1).

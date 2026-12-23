@@ -28,10 +28,9 @@ void radiant_deliver_link_stylesheet(NetworkResource* res, DomDocument* doc, Dom
 void process_image_resource(NetworkResource* res, struct DomElement* img_element);
 void process_font_resource(NetworkResource* res, const struct CssFontFaceDescriptor* font_face);
 bool radiant_install_downloaded_font_face(struct UiContext* ui, NetworkResourceManager* manager,
-    const char* local_path, const struct CssFontFaceDescriptor* font_face);
+    const char* local_path, const struct CssFontFaceDescriptor* font_face, bool explicitly_loaded = false);
 void process_svg_resource(NetworkResource* res, struct DomElement* use_element);
 void process_html_resource(NetworkResource* res, struct DomDocument* doc);
-void process_script_resource(NetworkResource* res, struct DomDocument* doc);
 
 // Visit authored CSS url() values without changing their consumer-relative spelling.
 // Values are borrowed only for the duration of the visitor call.

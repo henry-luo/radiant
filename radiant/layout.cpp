@@ -6154,6 +6154,12 @@ static LayoutContainerMeasurements layout_container_measurements(DomNode* root, 
     return result;
 }
 
+LayoutContainerBaseline layout_capture_container_baseline(DomDocument* doc) {
+    CssEngine* engine = doc ? (CssEngine*)doc->services.cached_css_engine : nullptr;
+    if (!engine || !engine->container_dependencies || !doc->view_tree || !doc->view_tree->root) return {};
+    return {layout_container_measurements(doc->root).key, true};
+}
+
 // Apply the queued viewport scroll (from scrollIntoView or a script) to the root pane.
 static void layout_apply_pending_viewport_scroll(DomDocument* doc, ViewBlock* root_block,
                                                  bool smooth_viewport_scroll,
@@ -6374,7 +6380,7 @@ struct LayoutScriptBudgetScope {
 enum class DocumentLayoutMode { Initial, Reflow, Rebuild };
 
 static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLayoutMode mode,
-                                 PagedFlowState* paged) {
+                                 PagedFlowState* paged, LayoutContainerBaseline containers = {}) {
     uint64_t t_start = time_now_ns();
 
     reset_layout_timing();
@@ -6456,10 +6462,14 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
         bool media_changed = radiant_update_stylesheet_viewport(doc, engine, viewport.width, viewport.height);
         if (environment_changed || media_changed) {
             radiant_recascade_document_styles(doc, doc->root);
+            // this cascade read the boxes available under the new environment.
+            containers.valid = false;
         }
     }
-    LayoutContainerMeasurements previous = engine && engine->container_dependencies
-        ? layout_container_measurements(root_node) : LayoutContainerMeasurements{};
+    uint64_t previous = 0;
+    if (engine && engine->container_dependencies) {
+        previous = containers.valid ? containers.key : layout_container_measurements(root_node).key;
+    }
     // a broad recascade read the old container boxes. Compare against those
     // measurements even though the rebuild releases their view properties.
     if (mode == DocumentLayoutMode::Rebuild) view_pool_reset_retained(doc->view_tree);
@@ -6514,12 +6524,12 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
         LayoutContainerMeasurements current = container_dependencies
             ? layout_container_measurements(root_node, lycon.profiler.enabled &&
                 radiant::layout_debug_enabled(&lycon, radiant::LAYOUT_DEBUG_CACHE)) : LayoutContainerMeasurements{};
-        bool stable = current.key == previous.key;
+        bool stable = current.key == previous;
         if (lycon.profiler.enabled) {
             log_notice("[LAYOUT_PROFILE] settle: pass=%zu flow=%.1fms containers=%d stable=%d probe=%d visibility=%d elements=%zu previous=%llu current=%llu",
                 flow_pass, time_elapsed_ms_f(flow_start, time_now_ns()), container_dependencies,
                 stable, lycon.css_query_probe, visibility_changed, current.elements,
-                (unsigned long long)previous.key, (unsigned long long)current.key);
+                (unsigned long long)previous, (unsigned long long)current.key);
         }
         if ((!container_dependencies || stable) && !lycon.css_query_probe && !visibility_changed) {
             layout_finish_scroll_positions(&lycon, doc);
@@ -6539,7 +6549,7 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
             log_error("container-layout: size dependencies failed to converge after %zu passes", container_pass);
             return;
         }
-        previous = current;
+        previous = current.key;
         if (!stable || visibility_changed) {
             uint64_t cascade_start = lycon.profiler.enabled ? time_now_ns() : 0;
             radiant_recascade_document_styles(doc, doc->root);
@@ -6617,8 +6627,10 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
     log_info("[TIMING] layout_html_doc total: %.1fms", time_elapsed_ms_f(t_start, t_end));
 }
 
-void layout_html_doc(UiContext* ui, DomDocument* doc, bool is_reflow, PagedFlowState* paged) {
-    layout_html_document(ui, doc, is_reflow ? DocumentLayoutMode::Reflow : DocumentLayoutMode::Initial, paged);
+void layout_html_doc(UiContext* ui, DomDocument* doc, bool is_reflow, PagedFlowState* paged,
+                     LayoutContainerBaseline containers) {
+    layout_html_document(ui, doc, is_reflow ? DocumentLayoutMode::Reflow : DocumentLayoutMode::Initial,
+        paged, containers);
 }
 
 void layout_rebuild_document(UiContext* ui, DomDocument* doc) {

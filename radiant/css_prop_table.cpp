@@ -2602,16 +2602,13 @@ static void cssom_refresh_cascade_chain(DomElement* element) {
     // A declaration read inside a committed display:none subtree has no boxes to update.
     bool retain_geometry = !doc->js.mutation_count && !layout_is_active(doc) &&
         cssom_under_committed_display_none(element) && layout_document_geometry_current(ui, doc);
-    bool refreshed_style = false;
-    // inheritance and declaration-site variables need live ancestors before pointers are borrowed.
-    SelectorMatcher matcher;
-    selector_matcher_init(&matcher, element->doc->document_pool);
     // Clean computed reads never allocate a query cache.
     if (s_cssom_cascade_scope && !s_cssom_cascade_scope->refreshed)
         s_cssom_cascade_scope->refreshed = CssomRefreshedMap::create(32);
     HashMap* refreshed = s_cssom_cascade_scope ? s_cssom_cascade_scope->refreshed : nullptr;
-    for (int index = ancestors->length; index > 0; index--) {
-        DomElement* current = (DomElement*)ancestors->data[index - 1];
+    int stale = 0;
+    for (int index = 0; index < ancestors->length; index++) {
+        DomElement* current = (DomElement*)ancestors->data[index];
         CssomRefreshedElement query = {current, current->style_version, current->doc->mutation_epoch};
         const CssomRefreshedElement* cached = refreshed ? CssomRefreshedMap::get(refreshed, query) : nullptr;
         // D5.5.1: this synchronous borrow ends with the candidate walk. A
@@ -2623,12 +2620,19 @@ static void cssom_refresh_cascade_chain(DomElement* element) {
         if (!doc->js.mutation_count && current->styles_resolved() &&
             !current->needs_style_recompute()) continue;
         if (retain_geometry && !cssom_under_committed_display_none(current)) retain_geometry = false;
-        radiant_cascade_styles_for_element_with_matcher(current, &matcher);
-        refreshed_style = true;
-        query.version = current->style_version;
-        if (refreshed) CssomRefreshedMap::set(refreshed, query);
+        ancestors->data[stale++] = current;
     }
-    if (retain_geometry && refreshed_style) layout_publish_document_geometry(ui, doc, false);
+    ancestors->length = stale;
+    if (stale) {
+        SelectorMatcher matcher;
+        selector_matcher_init(&matcher, doc->document_pool);
+        radiant_cascade_styles_for_chain(ancestors, &matcher);
+        for (int index = 0; refreshed && index < stale; index++) {
+            auto* current = (DomElement*)ancestors->data[index];
+            CssomRefreshedMap::set(refreshed, {current, current->style_version, doc->mutation_epoch});
+        }
+        if (retain_geometry) layout_publish_document_geometry(ui, doc, false);
+    }
     arraylist_free(ancestors);
 }
 
@@ -2697,6 +2701,27 @@ static bool cssom_sample_skipped_motion(DomElement* element, Pool* scratch) {
     return sampled;
 }
 
+static bool cssom_unchanged_transform_none(DomElement* element, CssPropertyCode property) {
+    int component = css_individual_transform_index(property);
+    if ((property != CSS_PROPERTY_TRANSFORM && component < 0) || !element->doc ||
+        dom_element_is_svg(element) || dom_has_current_computed_style(element)) return false;
+    const TransformProp* previous = element->transformp();
+    if (component >= 0 ? previous->individual &&
+            previous->individual->values[component].type != TRANSFORM_NONE :
+            previous->functions.get() != nullptr) return false;
+
+    // an unchanged none needs neither a reference box nor a new transition baseline.
+    // refresh the cascade first so a declared transform or motion still synchronizes.
+    dom_ensure_computed(element, false);
+    CssEngine* engine = (CssEngine*)element->doc->services.cached_css_engine;
+    if (engine && engine->container_dependencies) return false;
+    CssDeclaration* declaration = layout_cascaded_physical_declaration(element, property);
+    const CssValue* value = declaration ? declaration->value : nullptr;
+    return (!declaration || (value && value->type == CSS_VALUE_TYPE_KEYWORD &&
+            value->data.keyword == CSS_VALUE_NONE)) &&
+        !css_animation_needs_computed_sample(element, property);
+}
+
 static bool serialize_computed(DomElement* element, CssPropertyCode id,
                                  int pseudo_type, StringBuf* out) {
     if (!element || !out) return false;
@@ -2731,6 +2756,8 @@ static bool serialize_computed(DomElement* element, CssPropertyCode id,
     // only actual effects add a sampling dependency to ordinary declaration reads.
     const CssPropertyRuntimeMetadata* metadata = css_property_runtime_metadata(id);
     bool needs_used = (accessor->flags & CSS_PROP_ACCESSOR_USED_VALUE) != 0;
+    if (needs_used && pseudo_type == 0 && cssom_unchanged_transform_none(element, id))
+        return accessor->serialize(accessor, element, 0, out);
     bool computed = dom_ensure_computed(element, needs_used);
     if (!computed && !needs_used && metadata && metadata->animation_type != ANIM_VAL_NONE &&
         css_animation_needs_computed_sample(element, id)) {

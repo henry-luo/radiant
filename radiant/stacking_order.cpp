@@ -295,7 +295,7 @@ bool radiant_stack_is_in_flow_positioned_step8(View* view) {
 
 bool radiant_stack_zero_layer_is_lifted(View* view) {
     for (View* ancestor = layout_render_parent(view); ancestor; ancestor = layout_render_parent(ancestor)) {
-        if (radiant_stack_is_context(ancestor)) return lam::view_as_block(ancestor) != nullptr;
+        if (radiant_stack_is_context(ancestor)) return true;
     }
     return false;
 }
@@ -317,15 +317,14 @@ static void radiant_stack_collect_zero_layers(View* first, ArrayList* out) {
     }
 }
 
-static ViewBlock* radiant_stack_positioned_paint_owner(ViewBlock* child,
-                                                       ViewBlock** containing_out = nullptr) {
+static View* radiant_stack_positioned_paint_owner(ViewBlock* child,
+                                                  ViewBlock** containing_out = nullptr) {
     ViewBlock* containing = find_containing_block(child, child->positionp()->position);
     if (containing_out) *containing_out = containing;
     // opacity and isolation own descendant paint without becoming their positioning containing block.
     for (View* ancestor = layout_render_parent(child); ancestor; ancestor = layout_render_parent(ancestor)) {
         if (ancestor == containing) return containing;
-        ViewBlock* block = lam::view_as_block(ancestor);
-        if (block && radiant_stack_is_context(ancestor)) return block;
+        if (radiant_stack_is_context(ancestor)) return ancestor;
     }
     return containing;
 }
@@ -366,7 +365,6 @@ ArrayList* radiant_stack_collect_positioned_children(ViewBlock* block, const cha
             if (!layers->length) { arraylist_free(layers); return nullptr; }
             return layers;
         }
-        // inline effect contexts retain their existing local traversal until they own block-layer collection.
         if (radiant_stack_zero_layer_is_lifted(block)) return nullptr;
     }
     bool has_in_flow = false;

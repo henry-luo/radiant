@@ -62,7 +62,7 @@ struct CssResolvedStyle {
     uint8_t dependencies;
     uint8_t preferred_percentages;
     CssStyleMiss last_miss;
-    bool valid, reusable, viewport_dependent, root_font_dependent;
+    bool valid, reusable, viewport_dependent, root_font_dependent, query_probe;
 };
 
 CssStyleMiss css_resolved_style_last_miss(DomElement* element) {
@@ -248,7 +248,7 @@ static const char* css_custom_identity(LayoutContext* context, DomElement* eleme
 bool css_resolved_style_cache_allowed(LayoutContext* context, DomElement* element) {
     if (!context || !element || !context->doc || !context->pool ||
         !context->doc->view_tree || context->pool != context->doc->view_tree->prop_pool ||
-        context->css_query_probe || context->selected_style ||
+        context->selected_style ||
         (context->anchor_frame && context->anchor_frame->active &&
          context->anchor_frame->block == element) ||
         context->doc->view_tree->model || element->doc != context->doc ||
@@ -270,6 +270,12 @@ static uint64_t css_font_generation(LayoutContext* context) {
 
 static CssStyleMiss css_style_input_change(LayoutContext* context, DomElement* element,
                                            const CssResolvedStyle* style) {
+    // provisional geometry can reuse its computed inputs within the same pass.
+    // the committed pass resolves its own inputs before it can publish effects.
+    if (style->query_probe != context->css_query_probe ||
+        (style->query_probe && style->layout_generation != context->doc->view_tree->layout_generation)) {
+        return CSS_STYLE_VIEW_RESET;
+    }
     // the document query epoch advances for any element edit. Per-element
     // versions and inherited/context keys already identify the affected styles.
     if (style->specified != element->specified_style || style->style_version != element->style_version) {
@@ -573,6 +579,7 @@ void CssStyleRecordScope::commit() {
     recording->specified = element->specified_style;
     recording->style_version = element->style_version;
     recording->layout_generation = context->doc->view_tree->layout_generation;
+    recording->query_probe = context->css_query_probe;
     recording->parent = css_style_parent(element);
     recording->parent_revision = css_parent_revision(context, element);
     recording->own_font = css_font_key(element->font);

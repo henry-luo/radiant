@@ -21,9 +21,10 @@ bool radiant_event_reconcile_apply_load(DomDocument* document, const char** reas
     return operations ? operations->apply_load_cascade(document, reason) : reconcile_unavailable(reason);
 }
 
-bool radiant_event_reconcile_prepare_layout(DomDocument* document, const char** reason) {
+bool radiant_event_reconcile_prepare_layout(DomDocument* document, const char** reason,
+                                            LayoutContainerBaseline* containers) {
     const RadiantEventReconcileHostOps* operations = lambda_provider_load(&reconcile_host_ops);
-    return operations ? operations->prepare_layout(document, reason) : reconcile_unavailable(reason);
+    return operations ? operations->prepare_layout(document, reason, containers) : reconcile_unavailable(reason);
 }
 
 bool radiant_event_reconcile_templates(UiContext* ui, DomDocument* document) {

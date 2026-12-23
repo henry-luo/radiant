@@ -4579,9 +4579,15 @@ int ui_context_init(UiContext* uicon, bool headless, float requested_device_scal
 bool ui_context_cleanup(UiContext* uicon);
 void ui_context_create_surface(UiContext* uicon, int pixel_width, int pixel_height);
 
+struct LayoutContainerBaseline {
+    uint64_t key;
+    bool valid;
+};
+
+LayoutContainerBaseline layout_capture_container_baseline(DomDocument* doc);
 // paged: lay the document out as a page flow for that composition (layout_paged.cpp)
 void layout_html_doc(UiContext* uicon, DomDocument* doc, bool is_reflow,
-                     struct PagedFlowState* paged = nullptr);
+                     struct PagedFlowState* paged = nullptr, LayoutContainerBaseline containers = {});
 // shared continuous-document checkpoint; true means a current geometry snapshot exists.
 bool layout_update_document(UiContext* uicon, DomDocument* doc);
 bool layout_document_geometry_current(UiContext* uicon, DomDocument* doc);

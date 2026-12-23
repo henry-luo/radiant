@@ -5499,8 +5499,9 @@ void rebuild_lambda_doc_incremental(UiContext* uicon, RetransformResult* results
         radiant_event_reconcile_render_events(doc, new_dom);
     }
     const char* mutation_reason = nullptr;
+    LayoutContainerBaseline containers = {};
     bool broad_mutation = doc->js.mutation_count > 0 &&
-        !radiant_event_reconcile_prepare_layout(doc, &mutation_reason);
+        !radiant_event_reconcile_prepare_layout(doc, &mutation_reason, &containers);
     // retained class writes and replaced children share one final style/layout commit (D5.5.3).
     if (stylesheet_changed || broad_mutation) {
         // stylesheet selectors can affect siblings outside the replaced template subtree.
@@ -5516,7 +5517,8 @@ void rebuild_lambda_doc_incremental(UiContext* uicon, RetransformResult* results
     if (doc->view_tree) {
         doc->incremental_layout = true;
         doc->skip_style_reset = true;
-        layout_html_doc(uicon, doc, true);
+        layout_html_doc(uicon, doc, true, nullptr,
+            stylesheet_changed || broad_mutation ? LayoutContainerBaseline{} : containers);
         doc->skip_style_reset = false;
         doc->incremental_layout = false;
         if (doc->root) set_layout_dirty_subtree(static_cast<DomNode*>(doc->root), false);

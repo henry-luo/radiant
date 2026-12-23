@@ -335,24 +335,16 @@ bool layout_replaced_flex_intrinsic_dimensions(ViewBlock* block,
         } else if (facts->has_natural_height && !facts->has_natural_width) {
             *width = *height * ratio;
         } else if (!facts->has_natural_width && !facts->has_natural_height) {
-            bool horizontal = is_main_axis_horizontal(flex_layout);
-            float available = horizontal ? flex_layout->main_axis_size
-                                         : flex_layout->cross_axis_size;
-            bool definite = horizontal
+            float available_width = main_horizontal ? flex_layout->main_axis_size
+                                                     : flex_layout->cross_axis_size;
+            bool definite_width = main_horizontal
                 ? flex_layout->main_axis_available_size_is_definite
                 : flex_layout->has_definite_cross_size;
-            if (definite && available > 0.0f) {
-                float border_size = layout_stretch_fit_border_box_size(
-                    block, available, horizontal);
-                float content_size = layout_content_size_from_border_box(
-                    block, border_size, horizontal);
-                if (horizontal) {
-                    *width = content_size;
-                    *height = content_size / ratio;
-                } else {
-                    *height = content_size;
-                    *width = content_size * ratio;
-                }
+            if (definite_width && available_width >= 0.0f) {
+                // physical width is the cross size in a column, so it still supplies the ratio's numerator.
+                float border_width = layout_stretch_fit_border_box_size(block, available_width, true);
+                *width = layout_content_size_from_border_box(block, border_width, true);
+                *height = *width / ratio;
             } else {
                 float default_width = 0.0f;
                 layout_replaced_default_size(block->tag(), &default_width, nullptr);
@@ -363,8 +355,7 @@ bool layout_replaced_flex_intrinsic_dimensions(ViewBlock* block,
     }
     if (!isfinite(*width) || !isfinite(*height) || *width < 0.0f || *height < 0.0f) return false;
 
-    bool horizontal = is_main_axis_horizontal(flex_layout);
-    bool cross_horizontal = !horizontal;
+    bool cross_horizontal = !main_horizontal;
     CssEnum cross_type = cross_horizontal
         ? block->block()->given_width_type : block->block()->given_height_type;
     if (ratio > 0.0f && cross_type == CSS_VALUE_STRETCH &&

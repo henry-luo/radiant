@@ -4114,6 +4114,10 @@ static void view_state_set_flag_internal(DocState* state, View* view, ViewStateF
     if (!view_state) view_state = view_state_get_or_create(state, view, VIEW_STATE_BASE);
     if (!view_state) return;
 
+    if (value && flag != VIEW_STATE_FLAG_FOCUSED) {
+        state->pointer_pseudo_states_seen |= flag == VIEW_STATE_FLAG_HOVERED
+            ? PSEUDO_STATE_HOVER : PSEUDO_STATE_ACTIVE;
+    }
     bool old_value = view_state_flag_value(view_state, flag);
     bool changed = false;
     uint32_t view_id = view_state_resolve_id(view);
@@ -5527,6 +5531,8 @@ void doc_state_open_dropdown(DocState* state, View* view) {
 
     form_control_open_dropdown(state, view);
     state->open_dropdown = view;
+    // popup option hover comes from the selected row, outside the view flags.
+    state->pointer_pseudo_states_seen |= PSEUDO_STATE_HOVER;
     dropdown_reset_scroll(state);
     doc_state_log_dropdown_owner_transition(state, old_owner, view);
     state->full_repaint_requests++; state->is_dirty = true;

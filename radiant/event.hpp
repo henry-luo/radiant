@@ -71,7 +71,9 @@ bool radiant_urls_match_without_fragment(const Url* first, const Url* second);
 void radiant_dispatch_window_event(UiContext* uicon, DomDocument* doc, const char* type);
 bool radiant_set_input_capabilities(UiContext* uicon, const CssInputCapabilities* input);
 void radiant_reconcile_dom_mutations(UiContext* uicon, DomDocument* doc);
-bool radiant_prepare_dom_mutation_layout(DomDocument* doc, const char** reason);
+struct LayoutContainerBaseline;
+bool radiant_prepare_dom_mutation_layout(DomDocument* doc, const char** reason,
+                                        LayoutContainerBaseline* containers);
 void radiant_notify_template_attribute(DomElement* element, const char* name, const char* old_value);
 bool radiant_reconcile_pending_templates(UiContext* uicon, DomDocument* doc);
 bool radiant_attribute_has_css_dependency(DomDocument* doc, DomElement* element, const char* name);
@@ -2882,6 +2884,7 @@ typedef struct DocState {
     uint32_t active_cascade_depth;
     uint32_t state_batch_depth; // suppresses assertions during this document's batch mutation
     uint32_t pseudo_state_batch_depth; // coalesces full stylesheet recascades
+    uint32_t pointer_pseudo_states_seen; // retains witness history after a pointer target is removed
     bool pseudo_state_restyle_pending;
     bool hover_styles_active; // previous hover transition matched a :hover rule
     bool hover_styles_require_layout; // previous hover transition changed geometry

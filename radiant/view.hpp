@@ -144,10 +144,13 @@ void radiant_recascade_document_styles(DomDocument* document, DomElement* root,
                                       SelectorMatcher* matcher = nullptr);
 bool radiant_update_stylesheet_viewport(DomDocument* document, CssEngine* engine,
                                        float width, float height);
+bool radiant_css_conditional_rule_is_active(const CssRule* rule, CssEngine* engine);
 void radiant_cascade_styles_for_element(DomElement* element);
 // Reuse a caller-owned matcher for repeated element-local recascades.
 void radiant_cascade_styles_for_element_with_matcher(DomElement* element,
                                                      SelectorMatcher* matcher);
+// Refresh stale ancestors in root-to-leaf order using their leaf-first chain.
+void radiant_cascade_styles_for_chain(const ArrayList* chain, SelectorMatcher* matcher);
 void radiant_apply_css_rule_to_element(DomElement* element, CssRule* rule,
                                        SelectorMatcher* matcher, Pool* pool,
                                        CssEngine* engine);

@@ -1,6 +1,7 @@
 #include "layout.hpp"
 #include "view_tree_model.hpp"
 #include "lambda/input/css/css_engine.hpp"
+#include "lib/dom_image.h"
 #include "lib/str.h"
 #include "lib/strbuf.h"
 #include "lib/image.h"
@@ -219,11 +220,10 @@ static double image_source_size(CssEngine* engine, const char* sizes) {
     return result;
 }
 
-char* layout_resolve_replaced_image_source(DomElement* element, CssEngine* engine,
-        float* density, DomElement** dimension_source, bool (*supports_type)(const char*)) {
-    if (density) *density = 1.0f;
+static ImageSourceCandidate select_replaced_image_source(DomElement* element, CssEngine* engine,
+        DomElement** dimension_source, bool (*supports_type)(const char*), const char* sizes_override) {
     if (dimension_source) *dimension_source = element;
-    if (!element || element->tag() != MARKUP_NAME_IMG) return nullptr;
+    if (!element || element->tag() != MARKUP_NAME_IMG) return {};
     if (!engine && element->doc) engine = (CssEngine*)element->doc->services.cached_css_engine;
     double desired = engine && engine->context.device_pixel_ratio > 0.0
         ? engine->context.device_pixel_ratio : 1.0;
@@ -240,18 +240,36 @@ char* layout_resolve_replaced_image_source(DomElement* element, CssEngine* engin
             ImageSourceChoice choice = image_source_parse(source->get_attribute("srcset"),
                 image_source_size(engine, source->get_attribute("sizes")), desired);
             if (!choice.selected.url) continue;
-            if (density) *density = (float)choice.selected.density;
             if (dimension_source && (source->get_attribute("width") || source->get_attribute("height")))
                 *dimension_source = source;
-            return mem_dup_n(choice.selected.url, choice.selected.length, MEM_CAT_LAYOUT);
+            return choice.selected;
         }
     }
+    const char* sizes = sizes_override ? sizes_override : element->get_attribute("sizes");
     ImageSourceChoice choice = image_source_parse(element->get_attribute("srcset"),
-        image_source_size(engine, element->get_attribute("sizes")), desired);
+        image_source_size(engine, sizes), desired);
     const char* src = element->get_attribute("src");
     if (src && *src && !choice.has_width && !choice.has_one)
         image_source_consider(&choice, {src, strlen(src), 1.0});
-    if (!choice.selected.url) return nullptr;
-    if (density) *density = (float)choice.selected.density;
-    return mem_dup_n(choice.selected.url, choice.selected.length, MEM_CAT_LAYOUT);
+    return choice.selected;
+}
+
+char* layout_resolve_replaced_image_source(DomElement* element, CssEngine* engine,
+        float* density, DomElement** dimension_source, bool (*supports_type)(const char*)) {
+    ImageSourceCandidate selected = select_replaced_image_source(element, engine, dimension_source,
+        supports_type, nullptr);
+    if (density) *density = selected.url ? (float)selected.density : 1.0f;
+    return selected.url ? mem_dup_n(selected.url, selected.length, MEM_CAT_LAYOUT) : nullptr;
+}
+
+extern "C" bool dom_engine_image_sizes_preserve_selection(DomElement* element, const char* sizes, size_t length) {
+    if (!element || !element->doc || !element->doc->services.cached_css_engine) return false;
+    lam::Temp<char> replacement(mem_dup_n(sizes, length, MEM_CAT_LAYOUT));
+    if (!replacement) return false;
+    ImageSourceCandidate before = select_replaced_image_source(element, nullptr, nullptr, nullptr, nullptr);
+    ImageSourceCandidate after = select_replaced_image_source(element, nullptr, nullptr, nullptr,
+        replacement.get());
+    // A width descriptor can preserve the URL while changing its intrinsic CSS pixel size.
+    return before.url && after.url && before.length == after.length && before.density == after.density &&
+        memcmp(before.url, after.url, before.length) == 0;
 }
