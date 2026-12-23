@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { AUDIO_BUS_SUBMIXES = 16, AUDIO_BUS_VOICES = 96 };   // 4 MIDI sessions + speech per document
+enum { AUDIO_BUS_SUBMIXES = 16 };
 enum { MIX_CHUNK = AUDIO_GRAPH_CHUNK };   // one bound for graph and voice scratch
 enum { VOICE_FREE, VOICE_LIVE, VOICE_LOST, VOICE_PARKED };
 enum { LOCK_IDLE, LOCK_AUDIO, LOCK_UI };
@@ -29,6 +29,7 @@ struct BusSubmix {
     AudioReverb* reverb;  // created by the first voice that sends to it; changed under `lock`
     struct { AudioGraphId id; AudioGraph* plan; } graphs[AUDIO_GRAPH_OWNERS];
     int tails;            // atomic, UI polling never reads callback-owned DSP state
+    unsigned reserved, voice_limit; // control-thread admission includes parked and lost handles
     uint32_t live_voices; // atomic, distinct from retained lost voice handles
     AudioSampleDriver drivers[AUDIO_GRAPH_OWNERS];
     int timed_work;
@@ -107,7 +108,7 @@ static unsigned graph_owner(BusSubmix* mix, AudioGraphId id) {
     return AUDIO_GRAPH_OWNERS;
 }
 static AudioGraph* graph_for_route(BusSubmix* mix, AudioRouteId route) {
-    unsigned flat = (unsigned)(route & 255);
+    unsigned flat = audio_route_index(route);
     if (!flat || flat > AUDIO_GRAPH_OWNERS * AUDIO_GRAPH_BUSES) return nullptr;
     auto* graph = mix->graphs[(flat - 1) / AUDIO_GRAPH_BUSES].plan;
     return audio_graph_contains(graph, route) ? graph : nullptr;
@@ -266,6 +267,7 @@ AudioSubmixId audio_submix_create(bool virtual_output) {
         lock_ui(&s->lock);
         s->generation++;
         s->virtual_output = virtual_output;
+        s->reserved = 0; s->voice_limit = AUDIO_BUS_VOICES;
         __atomic_store_n(&s->clock, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&s->live_voices, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&s->live, 1, __ATOMIC_RELEASE);
@@ -274,6 +276,11 @@ AudioSubmixId audio_submix_create(bool virtual_output) {
     }
     log_error("audio-bus: all %d sub-mixes are in use", AUDIO_BUS_SUBMIXES);
     return 0;
+}
+bool audio_submix_voice_limit(AudioSubmixId id, unsigned limit) {
+    auto* mix = submix_at(id);
+    if (!mix || !limit || limit > AUDIO_BUS_VOICES || limit < mix->reserved) return false;
+    mix->voice_limit = limit; return true;
 }
 void audio_submix_destroy(AudioSubmixId id) {
     uint32_t index = 0;
@@ -433,7 +440,9 @@ AudioVoiceId audio_voice_add(AudioSubmixId id, AudioVoiceRender render, void* so
     const char* ignored = nullptr;
     if (!error) error = &ignored;
     uint32_t index = 0;
-    if (!submix_at(id, &index) || !render) { *error = "no audio sub-mix"; return 0; }
+    auto* mix = submix_at(id, &index);
+    if (!mix || !render) { *error = "no audio sub-mix"; return 0; }
+    if (mix->reserved >= mix->voice_limit) { *error = "audio submix voice limit"; return 0; }
     if (!audio_submix_route_valid(id, route)) { *error = "stale audio route"; return 0; }
     for (uint32_t i = 0; i < AUDIO_BUS_VOICES; i++) {
         BusVoice* v = &bus.voices[i];
@@ -446,7 +455,7 @@ AudioVoiceId audio_voice_add(AudioSubmixId id, AudioVoiceRender render, void* so
         __atomic_store_n(&v->state, active ? VOICE_LIVE : VOICE_PARKED, __ATOMIC_RELEASE);
         if (active) __atomic_fetch_add(&bus.submixes[index].live_voices, 1, __ATOMIC_RELEASE);
         lock_release(&v->lock);
-        bus.voice_count++;
+        mix->reserved++; bus.voice_count++;
         return handle_of(i, v->generation);
     }
     *error = "too many audio streams";
@@ -463,6 +472,7 @@ void audio_voice_remove_locked(AudioVoiceId id) {
     lock_release(&v->lock);
     if (before == VOICE_LIVE) __atomic_fetch_sub(&mix->live_voices, 1, __ATOMIC_RELEASE);
     // the last voice closes the device; the next one reopens it.
+    mix->reserved--;
     if (bus.voice_count) bus.voice_count--;
 }
 void audio_voice_remove(AudioVoiceId id) {

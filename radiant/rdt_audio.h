@@ -8,6 +8,9 @@
 #define RDT_AUDIO_SOURCE_LIMIT (256u * 1024u * 1024u)
 #define RDT_AUDIO_PCM_LIMIT (256u * 1024u * 1024u)
 typedef struct RdtAudio RdtAudio;
+typedef struct { size_t count, bytes; } RdtAudioUsage;
+// control thread only. The account must outlive every admitted reader.
+bool rdt_audio_charge(RdtAudio* reader, RdtAudioUsage* account);
 typedef enum { RDT_AUDIO_READY, RDT_AUDIO_PLAYING, RDT_AUDIO_PAUSED,
     RDT_AUDIO_ENDED, RDT_AUDIO_ERROR } RdtAudioState;
 typedef struct {

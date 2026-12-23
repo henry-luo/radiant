@@ -5,6 +5,7 @@ struct Scene3dPhysics;
 struct Scene3dAudio;
 bool scene3d_audio_tag(DomElement* node);
 Scene3dAudio* scene3d_audio_create(DomElement* root, Scene3dRuntime* runtime);
+bool scene3d_audio_reserve_clip(Scene3dAudio* state);
 void scene3d_audio_destroy(Scene3dAudio* state);
 bool scene3d_audio_prepare(Scene3dAudio* state, DomElement* root, Scene3dAnimationState* animation,
     Scene3dPhysics* physics, char* diagnostic, size_t capacity);

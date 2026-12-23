@@ -3,12 +3,16 @@
 #include "radiant/rdt_audio.h"
 #include "radiant/audio_bus.hpp"
 #include "radiant/audio_cues.hpp"
+#include "radiant/audio_cue_owner.hpp"
 #include "radiant/audio_stream.hpp"
 #include "radiant/audio_capture_pcm.hpp"
 #include "lib/str.h"
 #include "lib/mem.h"
 #include "lib/file.h"
+#include "lib/url.h"
 #include "test_audio_fixture.hpp"
+#include "test_native_input_document.hpp"
+#include "radiant/scene3d/scene3d_audio_internal.hpp"
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -756,4 +760,258 @@ TEST_F(NativeAudioGraph, OrderedInsertsAndGainSmoothingAreIndependentOfRenderPar
     }
     for (unsigned i = 0; i < 4800 * 2; i++) EXPECT_NEAR(out[i], reference[i], 2e-6);
     audio_graph_destroy(a); audio_graph_destroy(peer);
+}
+
+TEST_F(NativeAudioCues, FullDeadlineHeapRejectsOverflowAndReusesCancelledSlots) {
+    AudioCueCommand events[AUDIO_CUE_BATCH];
+    AudioPlayerLease prepared[AUDIO_CUE_BATCH] = {};
+    AudioCueSnapshot snapshot;
+    ASSERT_NE(snapshot.pending, nullptr);
+    ASSERT_TRUE(audio_submix_lock(submix));
+    unsigned next = 1;
+    for (unsigned base = 0; base < 4096; base += AUDIO_CUE_BATCH) {
+        for (unsigned i = 0; i < AUDIO_CUE_BATCH; i++) events[i] = command(AUDIO_CUE_STOP, 4096 - base - i);
+        EXPECT_EQ(audio_cues_commit_locked(queue, 1, next++, events, prepared, AUDIO_CUE_BATCH, 0), nullptr);
+    }
+    EXPECT_EQ(audio_cues_next_locked(queue), 1u);
+    EXPECT_NE(audio_cues_commit_locked(queue, 1, next, events, prepared, 1, 0), nullptr);
+    audio_cues_snapshot_locked(queue, &snapshot);
+    EXPECT_EQ(snapshot.pending_count, 4096u);
+    EXPECT_TRUE(audio_cues_cancel_locked(queue, 4096, 0));
+    EXPECT_EQ(audio_cues_next_locked(queue), 2u);
+    events[0] = command(AUDIO_CUE_PAUSE, 4096);
+    EXPECT_EQ(audio_cues_commit_locked(queue, 1, next, events, prepared, 1, 0), nullptr);
+    for (unsigned i = 2; i <= 4096; i++) {
+        EXPECT_EQ(audio_cues_next_locked(queue), i);
+        audio_cues_apply_locked(queue, i);
+    }
+    audio_cues_snapshot_locked(queue, &snapshot);
+    audio_submix_unlock(submix);
+    ASSERT_EQ(snapshot.pending_count, 0u);
+    ASSERT_EQ(snapshot.history_count, 256u);
+    EXPECT_EQ(snapshot.history_dropped, 4097u - 256);
+    EXPECT_EQ(snapshot.history[254].id, 1u);
+    EXPECT_EQ(snapshot.history[255].id, 4097u);
+    EXPECT_EQ(snapshot.history[255].actual, 4096u);
+}
+
+TEST_F(NativeAudioCues, RemappingHeldSceneDeadlinesPreservesAudioDeadlines) {
+    AudioCueCommand events[] = {command(AUDIO_CUE_STOP, 55), command(AUDIO_CUE_PAUSE, 0)};
+    events[1].scene = true; events[1].seconds = 1;
+    AudioPlayerLease prepared[2] = {};
+    ASSERT_TRUE(audio_submix_lock(submix));
+    audio_cues_clock_locked(queue, 0, 0, 1, true);
+    EXPECT_EQ(audio_cues_commit_locked(queue, 1, 1, events, prepared, 2, 0), nullptr);
+    EXPECT_EQ(audio_cues_next_locked(queue), 55u);
+    audio_cues_clock_locked(queue, 10, 0, 2000, false);
+    EXPECT_EQ(audio_cues_next_locked(queue), 34u);
+    audio_cues_clock_locked(queue, 11, .5, 0, true);
+    EXPECT_EQ(audio_cues_next_locked(queue), 55u);
+    audio_cues_apply_locked(queue, 55);
+    EXPECT_TRUE(audio_cues_scene_work_locked(queue));
+    audio_cues_clock_locked(queue, 80, 1, 1, false);
+    EXPECT_EQ(audio_cues_next_locked(queue), 80u);
+    audio_cues_apply_locked(queue, 80);
+    EXPECT_FALSE(audio_cues_scene_work_locked(queue));
+    EXPECT_EQ(audio_cues_next_locked(queue), UINT64_MAX);
+    audio_submix_unlock(submix);
+}
+
+TEST_F(NativeAudioGraph, AllEightOwnersRouteTheirSixtyFourthBusIndependently) {
+    char name[32];
+    for (unsigned i = 1; i < 64; i++) {
+        str_fmt(name, sizeof(name), "bus-%u", i);
+        bus(name);
+    }
+    AudioRouteId routes[8] = {};
+    for (unsigned i = 0; i < 8; i++) {
+        auto owner = i ? audio_submix_graph_open(submix) : graph;
+        ASSERT_NE(owner, 0u);
+        ASSERT_TRUE(audio_fixture_graph_publish(submix, owner, config));
+        routes[i] = audio_submix_graph_route(submix, owner, nullptr, name);
+        ASSERT_TRUE(audio_submix_route_valid(submix, routes[i]));
+        EXPECT_EQ(audio_route_index(routes[i]), (i + 1) * 64u);
+        if (i) EXPECT_FALSE(audio_submix_graph_has_route(submix, graph, routes[i]));
+    }
+    signals[0].left = .25f; signals[0].right = -.25f;
+    ASSERT_NE(audio_voice_add(submix, Signal::mix, signals, nullptr, routes[7]), 0u);
+    constant(.25f, -.25f);
+    audio_submix_graph_close(submix, graph);
+    EXPECT_FALSE(audio_submix_route_valid(submix, routes[0]));
+    EXPECT_TRUE(audio_submix_route_valid(submix, routes[7]));
+}
+
+class ExpandedSceneAudio : public ::testing::Test {
+protected:
+    bool offline = audio_bus_offline();
+    NativeInputDocument fixture;
+    DomDocument* doc = fixture.document;
+    unsigned char wave[44 + 64 * 4];
+    size_t length = 0;
+    void SetUp() override {
+        ASSERT_NE(doc, nullptr); audio_bus_set_offline(true);
+        ASSERT_TRUE(radiant_audio_enable_scene(doc));
+        length = audio_fixture_wave(wave, sizeof(wave), AUDIO_BUS_RATE, 2, 64, 8192, -8192);
+        ASSERT_GT(length, 0u);
+    }
+    void TearDown() override {
+        dom_document_destroy(doc); fixture.document = nullptr;
+        audio_bus_set_offline(offline);
+    }
+    uint64_t clip() { return radiant_audio_open(doc, wave, length); }
+};
+
+TEST_F(ExpandedSceneAudio, GrowsFullBankAndChargesReadersOnceAcrossReplacement) {
+    Scene3dAudio state = {};
+    state.document = doc;
+    ASSERT_EQ(AUDIO_SCENE_CLIPS, 4096u);
+    for (unsigned i = 0; i < AUDIO_SCENE_CLIPS; i++) {
+        ASSERT_TRUE(scene3d_audio_reserve_clip(&state));
+        ASSERT_GT(state.clip_capacity, i);
+        state.clips[i] = {}; state.clips[i].token = clip();
+        ASSERT_NE(state.clips[i].token, 0u);
+        state.clip_count++;
+    }
+    EXPECT_EQ(state.clip_capacity, state.clip_count);
+    size_t count, bytes;
+    ASSERT_TRUE(radiant_audio_usage(doc, &count, &bytes));
+    EXPECT_EQ(count, 4096u);
+    EXPECT_FALSE(radiant_audio_pcm_budget(doc, bytes - 1));
+    ASSERT_TRUE(radiant_audio_pcm_budget(doc, bytes));
+    EXPECT_EQ(clip(), 0u);
+    ASSERT_TRUE(radiant_audio_pcm_budget(doc, AUDIO_PCM_DEFAULT));
+    auto parameters = rdt_audio_default_parameters();
+    auto reader = radiant_audio_source_start(doc, state.clips[0].token, 0, &parameters, 1);
+    ASSERT_NE(reader, 0u);
+    ASSERT_TRUE(radiant_audio_close(doc, state.clips[0].token));
+    size_t after;
+    ASSERT_TRUE(radiant_audio_usage(doc, &count, &after)); EXPECT_EQ(after, bytes);
+    ASSERT_EQ(radiant_audio_source_start(doc, state.clips[1].token, reader, &parameters, 1), reader);
+    ASSERT_TRUE(radiant_audio_usage(doc, &count, &after)); EXPECT_LT(after, bytes);
+    EXPECT_FALSE(radiant_audio_close(doc, state.clips[0].token));
+    ASSERT_TRUE(radiant_audio_close(doc, reader));
+    for (unsigned i = 1; i < state.clip_count; i++) ASSERT_TRUE(radiant_audio_close(doc, state.clips[i].token));
+    mem_free(state.clips);
+    EXPECT_TRUE(radiant_audio_usage(doc, &count, &after)); EXPECT_EQ(count, 0u); EXPECT_EQ(after, 0u);
+}
+
+TEST_F(ExpandedSceneAudio, Mixes256VoicesAndRejectsOnlyTheExcessVoice) {
+    uint64_t asset = clip(), readers[256];
+    auto parameters = rdt_audio_default_parameters();
+    for (auto& reader : readers) {
+        reader = radiant_audio_source_start(doc, asset, 0, &parameters, 1.f / 256);
+        ASSERT_NE(reader, 0u);
+    }
+    EXPECT_EQ(radiant_audio_source_start(doc, asset, 0, &parameters, 1), 0u);
+    float output[32] = {};
+    ASSERT_TRUE(audio_submix_render(radiant_document_submix(doc), output, 16));
+    EXPECT_FLOAT_EQ(output[0], .25f); EXPECT_FLOAT_EQ(output[1], -.25f);
+    ASSERT_TRUE(radiant_audio_close(doc, readers[15]));
+    ASSERT_NE(radiant_audio_source_start(doc, asset, 0, &parameters, 1), 0u);
+}
+
+TEST_F(ExpandedSceneAudio, StereoStreamHasSampleAccurateStartAndBoundedLifetime) {
+    auto mix = radiant_document_submix(doc);
+    auto graph = audio_submix_graph_open(mix);
+    AudioGraphConfig config = {};
+    config.count = 2; config.buses[0] = audio_graph_bus_default("master");
+    config.buses[1] = audio_graph_bus_default("music"); config.buses[1].gain = .5f;
+    ASSERT_TRUE(audio_fixture_graph_publish(mix, graph, config));
+    auto route = audio_submix_graph_route(mix, graph, nullptr, "music");
+    ASSERT_NE(route, 0u);
+    size_t bytes = audio_stream_storage_bytes(4);
+    ASSERT_TRUE(radiant_audio_pcm_budget(doc, bytes));
+    auto stream = radiant_audio_stream_open(doc, 4);
+    ASSERT_NE(stream, 0u); EXPECT_EQ(radiant_audio_stream_open(doc, 4), 0u); EXPECT_EQ(clip(), 0u);
+    const float samples[] = {.5f,-.5f, .25f,-.25f, .125f,-.125f, .5f,0, 0,.375f};
+    ASSERT_EQ(radiant_audio_stream_write(doc, stream, 0, samples, 5), 4u);
+    ASSERT_FALSE(radiant_audio_stream_start(doc, stream, UINT64_MAX, 1, route));
+    ASSERT_TRUE(radiant_audio_stream_start(doc, stream, 3, .5f, route));
+    float out[16] = {};
+    ASSERT_TRUE(audio_submix_render(mix, out, 5));
+    for (unsigned i = 0; i < 6; i++) EXPECT_FLOAT_EQ(out[i], 0);
+    ASSERT_EQ(radiant_audio_stream_write(doc, stream, 4, samples + 8, 1), 1u);
+    ASSERT_TRUE(radiant_audio_stream_finish(doc, stream));
+    ASSERT_TRUE(audio_submix_render(mix, out + 10, 3));
+    for (unsigned i = 0; i < 10; i++) EXPECT_FLOAT_EQ(out[i + 6], samples[i] * .25f);
+    AudioStreamSnapshot snapshot;
+    ASSERT_TRUE(radiant_audio_stream_snapshot(doc, stream, &snapshot));
+    EXPECT_EQ(snapshot.state, AUDIO_STREAM_ENDED);
+    EXPECT_EQ(snapshot.underrun_frames, 0u); EXPECT_EQ(snapshot.frame, 5u);
+    EXPECT_FALSE(audio_submix_has_voices(mix));
+    ASSERT_TRUE(radiant_audio_stream_close(doc, stream));
+    EXPECT_FALSE(radiant_audio_stream_close(doc, stream));
+    EXPECT_EQ(radiant_audio_available_pcm(doc), bytes);
+    auto replacement = radiant_audio_stream_open(doc, 4);
+    ASSERT_NE(replacement, 0u);
+    EXPECT_FALSE(radiant_audio_stream_start(doc, replacement, 7, 1, route));
+    ASSERT_TRUE(radiant_audio_stream_start(doc, replacement, 0, 1, route));
+    audio_submix_graph_close(mix, graph);
+    ASSERT_TRUE(radiant_audio_stream_snapshot(doc, replacement, &snapshot));
+    EXPECT_EQ(snapshot.state, AUDIO_STREAM_ERROR);
+}
+
+TEST_F(ExpandedSceneAudio, StreamRequiresActivationAndRetiresBeforeReusingItsSlot) {
+    ASSERT_TRUE(dom_document_replace_url(doc, url_parse("https://example.test/music")));
+    const float sample[] = {.25f, -.25f};
+    auto id = radiant_audio_stream_open(doc, 1);
+    ASSERT_NE(id, 0u);
+    ASSERT_EQ(radiant_audio_stream_write(doc, id, 0, sample, 1), 1u);
+    EXPECT_FALSE(radiant_audio_stream_start(doc, id, 0, 1));
+    ASSERT_TRUE(radiant_audio_stream_start(doc, id, 0, 0));
+    auto mix = radiant_document_submix(doc);
+    float output[2] = {};
+    ASSERT_TRUE(audio_submix_render(mix, output, 1));
+    EXPECT_EQ(output[0], 0); EXPECT_EQ(output[1], 0);
+    ASSERT_TRUE(radiant_audio_stream_close(doc, id));
+    auto next = radiant_audio_stream_open(doc, 1);
+    ASSERT_NE(next, 0u); EXPECT_NE(next, id);
+    EXPECT_EQ(radiant_audio_stream_write(doc, id, 0, sample, 1), 0u);
+    EXPECT_FALSE(radiant_audio_stream_close(doc, id));
+    ASSERT_EQ(radiant_audio_stream_write(doc, next, 0, sample, 1), 1u);
+    EXPECT_FALSE(radiant_audio_stream_start(doc, next, 0, 1));
+    radiant_audio_note_activation(doc);
+    ASSERT_TRUE(radiant_audio_stream_start(doc, next, 0, 1));
+    ASSERT_TRUE(audio_submix_render(mix, output, 1));
+    EXPECT_FLOAT_EQ(output[0], sample[0]); EXPECT_FLOAT_EQ(output[1], sample[1]);
+    ASSERT_TRUE(radiant_audio_stream_close(doc, next));
+    EXPECT_FALSE(audio_submix_has_voices(mix));
+}
+
+TEST_F(ExpandedSceneAudio, EveryQueuedPlayRetainsItsAssetUntilTheSingleCollectionPass) {
+    auto mix = radiant_document_submix(doc);
+    auto owner = audio_cue_owner_create(doc, mix, 1);
+    ASSERT_NE(owner, nullptr);
+    auto queue = audio_cue_owner_queue(owner);
+    auto parameters = rdt_audio_default_parameters();
+    auto asset = clip(), target = radiant_audio_clone_ready(doc, asset, &parameters, 1);
+    AudioPlayerLease lease = {};
+    ASSERT_TRUE(audio_submix_lock(mix));
+    bool bound = audio_cue_owner_bind_locked(owner, target, true, true, 0, &lease) && audio_cues_attach_locked(queue, 1, lease);
+    audio_submix_unlock(mix); ASSERT_TRUE(bound);
+    for (unsigned i = 0; i < AUDIO_CUE_LIVE_LIMIT; i += AUDIO_CUE_BATCH) {
+        uint64_t tokens[AUDIO_CUE_BATCH];
+        AudioCueCommand events[AUDIO_CUE_BATCH] = {};
+        AudioPlayerLease readers[AUDIO_CUE_BATCH] = {};
+        for (auto& token : tokens) {
+            token = radiant_audio_clone_ready(doc, asset, &parameters, 1);
+            ASSERT_NE(token, 0u);
+        }
+        ASSERT_TRUE(audio_submix_lock(mix));
+        for (unsigned j = 0; j < AUDIO_CUE_BATCH; j++) {
+            events[j].identity = 1; events[j].op = AUDIO_CUE_PLAY; events[j].frame = i + j;
+            EXPECT_TRUE(audio_cue_owner_bind_locked(owner, tokens[j], true, false, 0, readers + j));
+        }
+        EXPECT_EQ(audio_cues_commit_locked(queue, 1, 1 + i / AUDIO_CUE_BATCH, events, readers, AUDIO_CUE_BATCH, 0), nullptr);
+        audio_submix_unlock(mix);
+    }
+    size_t count, bytes;
+    EXPECT_TRUE(radiant_audio_usage(doc, &count, &bytes)); EXPECT_EQ(count, 4098u);
+    ASSERT_TRUE(radiant_audio_close(doc, asset));
+    ASSERT_TRUE(audio_submix_render(mix, nullptr, AUDIO_CUE_LIVE_LIMIT));
+    audio_cue_owner_collect(owner);
+    EXPECT_TRUE(radiant_audio_usage(doc, &count, &bytes)); EXPECT_EQ(count, 1u);
+    RdtAudioInfo info = {}; EXPECT_TRUE(radiant_audio_info(doc, target, &info)); EXPECT_FALSE(info.armed);
+    audio_cue_owner_destroy(owner);
+    EXPECT_TRUE(radiant_audio_usage(doc, &count, &bytes)); EXPECT_EQ(count, 0u); EXPECT_EQ(bytes, 0u);
 }

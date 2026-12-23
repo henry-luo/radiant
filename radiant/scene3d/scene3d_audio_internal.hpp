@@ -8,7 +8,7 @@
 #include "../audio_render.hpp"
 #include "lambda/input/css/dom_lifecycle.hpp"
 
-static constexpr unsigned AUDIO_SCENE_SOURCES = 32, AUDIO_SCENE_CLIPS = 16;
+static constexpr unsigned AUDIO_SCENE_SOURCES = AUDIO_BUS_VOICES, AUDIO_SCENE_CLIPS = 4096;
 static constexpr float AUDIO_COORDINATE_LIMIT = 1e6f;
 enum AudioSpatial { AUDIO_STEREO, AUDIO_2D, AUDIO_3D };
 enum AudioDistance { AUDIO_INVERSE, AUDIO_LINEAR, AUDIO_NO_DISTANCE };
@@ -55,7 +55,9 @@ struct Scene3dAudio {
     Scene3dAnimationState* animation;
     Scene3dPhysics* physics;
     AudioSource sources[AUDIO_SCENE_SOURCES];
-    AudioClip clips[AUDIO_SCENE_CLIPS];
+    AudioSource* staging;
+    unsigned staging_capacity, clip_capacity;
+    AudioClip* clips;
     AudioListener listener;
     unsigned count, clip_count;
     uint32_t epoch;

@@ -48,6 +48,47 @@ transmission, and single-pass blending through the native scene host (D9.5.6v2).
 after a blocked input handler against the document clock (D10.1.7).
 
 
+## Scene3D audio
+
+The native mixer has 256 shared voice records. A scene can register 4,096
+clips, 256 sources, 64 buses including master and 4,096 live cue records.
+Submit at most 32 commands per batch. One armed source reserves one voice.
+Offline jobs retain their separate limits of 32 sources and 64 events.
+
+A Scene3D document has room for 8,704 readers and stream reservations under
+a 512 MiB default PCM budget. Ordinary documents start with 128 readers and
+96 voices per submix. Each immutable sample buffer is charged once across
+readers. The native host may call `radiant_audio_pcm_budget(doc, bytes)`
+before loading a bank. It cannot lower the limit below current usage.
+
+### Native PCM producer
+
+Use the document owner thread and the APIs in [audio.hpp](radiant/audio.hpp).
+The existing Lambda clip interface continues to take encoded bytes.
+The following calls are for native hosts under D5.5.2 and D9.5.6v2.
+
+1. Open a stream with `radiant_audio_stream_open`. Choose a ring of 1 to 96,000
+   frames. The ring counts against the document budget.
+2. Call `radiant_audio_stream_write` with interleaved finite stereo float
+   samples at 48 kHz and a stream-relative frame offset starting at zero.
+   A packet holds up to 65,536 frames. Advance by the returned frame count
+   and retry any suffix after the consumer frees space. Gaps insert silence
+   and overlap skips already submitted frames.
+3. Call `radiant_audio_stream_start` with an absolute document frame or zero
+   for the next buffer, a gain from zero to one and an optional bus route.
+   Audible starts require document activation under D11.3.1. A future start
+   reserves a voice and consumes no samples before its deadline.
+4. Poll `radiant_audio_stream_snapshot` for queued frames and underruns.
+   Starvation holds the stream cursor. Route or device loss sets an error.
+   Call `radiant_audio_stream_finish` to drain, then `radiant_audio_stream_close`
+   to free the ring. Closing early stops playback.
+
+Run `make test-scene3d-audio-capacity LAMBDA_ROOT=..` with a rebuilt Lambda
+host for a headless test of all four scene limits together. It also checks
+overflow, retained readers and cancellation. For native mixing, routing,
+cue timing and streaming, build `make PROFILE=debug build/test/test_audio_player_gtest`
+and run `LAMBDA_AUDIO_OUTPUT=offline build/test/test_audio_player_gtest`.
+
 ## CSS Shapes
 
 Horizontal floats support `shape-outside` basic shapes and rounded reference

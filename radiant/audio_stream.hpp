@@ -25,6 +25,7 @@ unsigned audio_stream_write(AudioStream* stream, uint64_t frame, const float* sa
 void audio_stream_finish(AudioStream* stream);
 // transport controls exclude the bus reader; gain may change during rendering.
 bool audio_stream_play(AudioStream* stream);
+bool audio_stream_play_at(AudioStream* stream, uint64_t frame);
 void audio_stream_pause(AudioStream* stream);
 bool audio_stream_gain(AudioStream* stream, float gain);
 void audio_stream_fail(AudioStream* stream);

@@ -1,0 +1,22 @@
+{
+  "name": "Large Scene3D clip bank and simultaneous scheduled sources",
+  "viewport": {"width": 360, "height": 180},
+  "input_turn_ms": 0,
+  "event_interval_ms": 0,
+  "events": [
+    {"type":"click", "target":{"selector":"#load"}},
+    {"type":"assert_attribute", "target":{"selector":"#load"}, "name":"clips", "equals":"4096"},
+    {"type":"assert_attribute", "target":{"selector":"#load"}, "name":"sources", "equals":"256"},
+    {"type":"assert_attribute", "target":{"selector":"#load"}, "name":"buses", "equals":"64"},
+    {"type":"assert_attribute", "target":{"selector":"#load"}, "name":"pending", "equals":"4096"},
+    {"type":"assert_attribute", "target":{"selector":"#load"}, "name":"rejected", "equals":"yes"},
+    {"type":"assert_attribute", "target":{"selector":"#load"}, "name":"readers", "equals":"8448"},
+    {"type":"assert_attribute", "target":{"selector":"#load"}, "name":"armed", "equals":"true"},
+    {"type":"click", "target":{"selector":"#release"}},
+    {"type":"assert_attribute", "target":{"selector":"#release"}, "name":"pending", "equals":"0"},
+    {"type":"assert_attribute", "target":{"selector":"#release"}, "name":"history", "equals":"256"},
+    {"type":"assert_attribute", "target":{"selector":"#release"}, "name":"readers", "equals":"4351"},
+    {"type":"assert_attribute", "target":{"selector":"#release"}, "name":"evicted", "equals":"3840"},
+    {"type":"assert_attribute", "target":{"selector":"#release"}, "name":"clips", "equals":"4095"}
+  ]
+}
