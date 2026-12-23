@@ -447,7 +447,8 @@ void handle_resource_failure(NetworkResource* res, struct DomDocument* doc) {
 
         case RESOURCE_CSS:
             log_warn("network: CSS load failed: %s (continuing without stylesheet)", res->url);
-            radiant_resource_complete(network_resource_owner(res, doc), false);
+            if (DomElement* owner = network_resource_owner(res, doc))
+                radiant_deliver_link_stylesheet(res, doc, owner, false);
             // document continues rendering without this stylesheet
             // styles will use defaults or other available stylesheets
             break;
@@ -480,7 +481,8 @@ void radiant_register_resource_processor() {
     static const NetworkResourceProcessor processor = {
         process_css_resource, process_image_resource, process_font_resource,
         process_svg_resource, process_html_resource, process_script_resource,
-        handle_resource_failure, release_network_image, request_network_layout_update
+        handle_resource_failure, release_network_image, request_network_layout_update,
+        radiant_deliver_link_stylesheet
     };
     network_resource_processor_register(&processor);
 }

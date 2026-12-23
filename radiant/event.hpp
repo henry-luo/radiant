@@ -2586,9 +2586,8 @@ typedef struct ViewState {
             uint8_t disabled : 1;
             uint8_t readonly : 1;
             uint8_t required : 1;
-            uint8_t checked : 1;
             uint8_t dropdown_open : 1;
-            uint8_t reserved : 3;
+            uint8_t reserved : 4;
             int selected_index;
             int hover_index;
             float range_value;
@@ -3003,6 +3002,7 @@ typedef struct DocState {
     // Document-level states
     float scroll_x, scroll_y;      // document scroll position
     float zoom_level;              // document zoom level (1.0 = 100%)
+    bool wraps_source_document;    // host viewer uses the source URL for a separate containing document
     // a scroll position moved since sticky boxes were last solved: a scroll
     // only repaints, so paint and hit-testing re-solve them first
     bool sticky_scroll_stale;

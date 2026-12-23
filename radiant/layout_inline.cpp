@@ -1914,7 +1914,7 @@ void layout_inline_with_block_children(LayoutContext* lycon, DomElement* inline_
     while (child) {
         if (child->is_comment()) {
             // HTML comments do not generate inline content or a line box.
-            child = child->next_sibling;
+            child = layout_formatting_next_child(inline_elem, child);
             continue;
         }
         if (layout_text_is_collapsible_whitespace(child)) {
@@ -1929,7 +1929,7 @@ void layout_inline_with_block_children(LayoutContext* lycon, DomElement* inline_
                 // CSS 2.1 §9.2.1.1: collapsible whitespace in an anonymous
                 // inline box at a block-in-inline edge is not rendered.
                 child->view_type = RDT_VIEW_NONE;
-                child = child->next_sibling;
+                child = layout_formatting_next_child(inline_elem, child);
                 continue;
             }
         }
@@ -1941,7 +1941,7 @@ void layout_inline_with_block_children(LayoutContext* lycon, DomElement* inline_
         if (lycon->paged && child->is_element() && !layout_display_is_none(child_display) &&
             layout_inline_child_is_block_split(child) && paged_flow_skips_element(lycon, child->as_element())) {
             child->view_type = RDT_VIEW_NONE;
-            child = child->next_sibling;
+            child = layout_formatting_next_child(inline_elem, child);
             continue;
         }
         bool is_block_or_table_internal = layout_inline_child_is_block_split(child);
@@ -2112,7 +2112,7 @@ void layout_inline_with_block_children(LayoutContext* lycon, DomElement* inline_
             }
         }
 
-        child = child->next_sibling;
+        child = layout_formatting_next_child(inline_elem, child);
     }
 
     if (in_inline_sequence && !lycon->line.is_line_start &&
@@ -2460,7 +2460,7 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
 
     DomNode *child = nullptr;
     if (elmt->is_element()) {
-        child = elmt_elem ? layout_render_child_list(elmt_elem) : nullptr;
+        child = layout_formatting_first_child(elmt_elem);
     }
     // CSS 2.1 §8.3: Inline elements' margin/border/padding push content inward.
     float inline_left_edge = 0;
@@ -2536,7 +2536,7 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
                 }
             }
         }
-        scan = scan->next_sibling;
+        scan = layout_formatting_next_child(elmt_elem, scan);
     }
     // CSS 2.1 §17.2.1: When only table-internal children exist (no block children),
     if (has_table_internal && !has_block_children) {
@@ -2726,7 +2726,7 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
                 lycon->block.line_number == line_number_before_child) {
                 span->content_height = saved_span_content_height;
             }
-            child = child->next_sibling;
+            child = layout_formatting_next_child(elmt_elem, child);
         } while (child);
     }
     float collapsed_inline_fragment_x = lycon->line.advance_x;

@@ -133,7 +133,7 @@ constexpr int MAX_LAYOUT_NODES = 50000;
 // final-height passes, so the visit guard scales with the document tree.
 constexpr int MAX_LAYOUT_NODE_VISITS_PER_DOM_NODE = 3;
 constexpr int MAX_FLEX_DEPTH = 16;
-constexpr int MAX_IFRAME_DEPTH = 3;
+constexpr int MAX_EMBEDDED_DOCUMENT_DEPTH = MAX_LAYOUT_DEPTH;
 constexpr int MAX_MULTICOL_BLOCKS = 1024;
 // browser layout coordinates use a signed 2^25 CSS-pixel range.
 constexpr float MAX_LAYOUT_DIMENSION = 33554432.0f;
@@ -2819,6 +2819,8 @@ typedef struct LayoutFlexStyleInfo {
 
 LayoutFlexStyleInfo layout_flex_declared_style_info(LayoutContext* lycon,
                                                     DomElement* element);
+CssEnum layout_declared_flex_flow_keyword(LayoutContext* lycon, DomElement* element,
+                                         CssPropertyCode property);
 CssEnum layout_specified_keyword(DomElement* element, CssPropertyCode property,
                                  CssEnum fallback = (CssEnum)0);
 CssEnum layout_html_presentational_keyword(DomElement* element, CssPropertyCode property);
@@ -5043,6 +5045,9 @@ bool layout_is_inline_math_box(DomNode* node);
 DomElement* layout_shadow_formatting_parent(DomNode* node);
 bool layout_is_shadow_slot(DomNode* node);
 bool layout_slot_is_hidden(DomNode* slot);
+bool layout_slot_has_box(DomNode* slot);
+DomNode* layout_formatting_first_child(DomElement* element, bool forward = true);
+DomNode* layout_formatting_next_child(DomElement* parent, DomNode* child);
 bool layout_node_is_hidden_by_closed_details(DomNode* node);
 void layout_shadow_slot_children(LayoutContext* lycon, DomElement* slot);
 DomElement* find_fieldset_rendered_legend(ViewBlock* fieldset);

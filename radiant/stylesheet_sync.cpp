@@ -2,6 +2,7 @@
 #include "lambda/input/css/dom_element.hpp"
 #include "lambda/input/css/css_engine.hpp"
 #include "lambda/input/css/css_parser.hpp"
+#include "lambda/core/well_known_markup_names.h"
 #include "lib/mem_grow.hpp"
 #include "lib/strbuf.h"
 #include "lib/string.h"
@@ -89,9 +90,9 @@ static void stylesheet_reorder_document(DomDocument* doc) {
             CssStylesheet* previous = doc->stylesheets[j - 1];
             CssStylesheet* current = doc->stylesheets[j];
             if (!previous || !current || !previous->owner_element ||
-                !current->owner_element ||
-                !stylesheet_node_precedes(current->owner_element,
-                                         previous->owner_element)) {
+                !current->owner_element || !css_stylesheet_has_connected_owner(current) ||
+                (css_stylesheet_has_connected_owner(previous) &&
+                 !stylesheet_node_precedes(current->owner_element, previous->owner_element))) {
                 break;
             }
             doc->stylesheets[j - 1] = current;
@@ -145,6 +146,38 @@ static bool stylesheet_remove_inline(DomDocument* doc,
 void radiant_release_element_stylesheets(DomElement* elem) {
     // The weak cascade owner must be cleared before the DOM slot can be reused.
     while (stylesheet_remove_inline(elem->doc, elem, true)) {}
+    ShadowStyle* scope = elem->shadow_style();
+    if (scope && scope->inline_stylesheet && scope->inline_stylesheet->owner_element == elem) {
+        scope->inline_stylesheet->owner_element = nullptr;
+    }
+}
+
+bool radiant_attach_linked_stylesheet(DomDocument* doc, DomElement* owner, CssStylesheet* sheet) {
+    sheet->owner_document = doc;
+    if (owner && dom_shadow_root(owner)) {
+        ShadowStyle* state = owner->ensure_shadow_style();
+        if (!state) return false;
+        if (state->inline_stylesheet && state->inline_stylesheet != sheet) {
+            stylesheet_invalidate_dependents(doc, state->inline_stylesheet);
+            state->inline_stylesheet->owner_element = nullptr;
+        }
+        state->inline_stylesheet = lam::up(sheet);
+        stylesheet_remove_inline(doc, owner, true);
+    } else {
+        for (int i = 0; owner && i < doc->stylesheet_count; ++i) {
+            CssStylesheet* previous = doc->stylesheets[i];
+            if (!previous || previous->is_import_child || previous->owner_element != owner) continue;
+            stylesheet_invalidate_dependents(doc, previous);
+            previous->owner_element = nullptr;
+            doc->stylesheets[i] = sheet;
+            stylesheet_reorder_document(doc);
+            stylesheet_invalidate_dependents(doc, sheet);
+            return true;
+        }
+        if (!radiant_append_document_stylesheet(doc, sheet)) return false;
+    }
+    stylesheet_invalidate_dependents(doc, sheet);
+    return true;
 }
 
 bool radiant_sync_inline_stylesheet(DomElement* elem) {
@@ -192,7 +225,7 @@ bool radiant_sync_inline_stylesheet(DomElement* elem) {
     return true;
 }
 
-CssStylesheet* radiant_shadow_inline_stylesheet(DomElement* owner) {
+CssStylesheet* radiant_shadow_stylesheet(DomElement* owner) {
     const ShadowStyle* state = owner ? owner->shadow_style() : nullptr;
     CssStylesheet* sheet = state ? state->inline_stylesheet.get() : nullptr;
     return sheet && sheet->owner_document == owner->doc && dom_element_is_connected(owner) &&
@@ -204,7 +237,7 @@ CssStylesheet* radiant_next_shadow_stylesheet(DomElement* root, DomElement* afte
     // CSSOM and the cascade see the same source order and tree boundary.
     for (DomNode* node = dom_source_next_in_tree(root, after ? after : root); node;
          node = dom_source_next_in_tree(root, node)) {
-        if (CssStylesheet* sheet = radiant_shadow_inline_stylesheet(node->as_element())) return sheet;
+        if (CssStylesheet* sheet = radiant_shadow_stylesheet(node->as_element())) return sheet;
     }
     return nullptr;
 }
@@ -213,7 +246,14 @@ void radiant_sync_mutated_inline_stylesheets(DomDocument* doc) {
     if (!doc) return;
     for (int i = 0; i < doc->js.inline_stylesheet_mutation_count; i++) {
         DomElement* owner = doc->js.inline_stylesheet_mutations[i];
-        if (owner && radiant_sync_inline_stylesheet(owner)) {
+        if (dom_element_is_html_tag(owner, MARKUP_NAME_LINK)) {
+            // keep the decoded sheet available on reinsertion, but refresh its document-wide dependents.
+            for (int j = 0; j < doc->stylesheet_count; j++) {
+                CssStylesheet* sheet = doc->stylesheets[j];
+                if (sheet && sheet->owner_element == owner) stylesheet_invalidate_dependents(doc, sheet);
+            }
+            doc->js.inline_stylesheet_mutations[i] = nullptr;
+        } else if (owner && radiant_sync_inline_stylesheet(owner)) {
             // a later CSSOM edit must not be overwritten by the same text-tree update.
             // retain the batch count so reconciliation still sees a stylesheet mutation.
             doc->js.inline_stylesheet_mutations[i] = nullptr;

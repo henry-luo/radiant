@@ -75,12 +75,11 @@ static FormControlProp* ensure_form_control_prop(LayoutContext* lycon, ViewBlock
 }
 
 static void apply_html_form_state_attributes(LayoutContext* lycon, ViewBlock* block,
-                                             bool read_only, bool checked, bool required) {
+                                             bool read_only, bool required) {
     if (!lycon || !block || !block->form_storage() || !lycon->doc) return;
     DocState* state = (DocState*)lycon->doc->state;
     if (block->has_attribute("disabled")) form_control_set_disabled(state, block, true);
     if (read_only && block->has_attribute("readonly")) form_control_set_readonly(state, block, true);
-    if (checked && block->has_attribute("checked")) form_control_set_checked(state, block, true);
     if (required && block->has_attribute("required")) form_control_set_required(state, block, true);
 }
 
@@ -1924,7 +1923,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         // button: centered text, some padding, inline-block display with flow inner
         bool form_created = false;
         ensure_form_control_prop(lycon, block, FORM_CONTROL_BUTTON, &form_created);
-        if (form_created) apply_html_form_state_attributes(lycon, block, false, false, false);
+        if (form_created) apply_html_form_state_attributes(lycon, block, false, false);
 
         block->display.outer = CSS_VALUE_INLINE_BLOCK;
         block->display.inner = CSS_VALUE_FLOW;  // button has flow children
@@ -1948,7 +1947,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
             // Parse state attributes and seed canonical StateStore state.
             DocState* state = (DocState*)lycon->doc->state;
             block->form_storage()->state_ref = state;
-            apply_html_form_state_attributes(lycon, block, true, true, true);
+            apply_html_form_state_attributes(lycon, block, true, true);
         }
 
         // JS DOM helpers may create FormControlProp before HTML style resolution
@@ -2126,7 +2125,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         ensure_form_control_prop(lycon, block, FORM_CONTROL_SELECT, &form_created);
         if (form_created) {
             block->form_storage()->name = block->get_attribute("name");
-            apply_html_form_state_attributes(lycon, block, false, false, false);
+            apply_html_form_state_attributes(lycon, block, false, false);
             // count options before normalizing the retained selection.
             int option_count = 0;
             for (DomElement* option = dom_select_next_option(block, nullptr); option;
@@ -2213,7 +2212,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
             block->form_storage()->name = block->get_attribute("name");
             block->form_storage()->placeholder = block->get_attribute(
                 "placeholder", &block->form_storage()->placeholder_length);
-            apply_html_form_state_attributes(lycon, block, true, false, false);
+            apply_html_form_state_attributes(lycon, block, true, false);
             // Parse cols/rows
             const char* cols_attr = block->get_attribute("cols");
             const char* rows_attr = block->get_attribute("rows");

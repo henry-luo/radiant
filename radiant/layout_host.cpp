@@ -46,6 +46,14 @@ void radiant_layout_iframe_load_complete(DomDocument* parent, DomElement* frame)
     if (operations) operations->iframe_load_complete(parent, frame);
 }
 
+bool radiant_layout_can_load_embedded_document(size_t layout_size, int load_depth) {
+    const RadiantLayoutHostOps* operations = lambda_provider_load(&layout_host_ops);
+    if (operations && operations->stack_has_space) return operations->stack_has_space(layout_size);
+    // A host without native stack bounds keeps the conservative synchronous limit.
+    constexpr int fallback_depth = 3;
+    return load_depth < fallback_depth;
+}
+
 float radiant_layout_geometry_fallback_dimension(DomElement* element, bool width_axis) {
     const RadiantLayoutHostOps* operations = lambda_provider_load(&layout_host_ops);
     return operations ? operations->geometry_fallback_dimension(element, width_axis) : 0.0f;

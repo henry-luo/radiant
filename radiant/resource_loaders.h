@@ -24,6 +24,7 @@ typedef void (*RadiantCssUrlVisitor)(const struct CssValue* value, void* context
 // Shared file reader for stylesheet, SVG and document resource handlers.
 char* radiant_read_resource_file(const char* path, size_t* out_size);
 void process_css_resource(NetworkResource* res, struct DomDocument* doc);
+void radiant_deliver_link_stylesheet(NetworkResource* res, DomDocument* doc, DomElement* owner, bool loaded);
 void process_image_resource(NetworkResource* res, struct DomElement* img_element);
 void process_font_resource(NetworkResource* res, const struct CssFontFaceDescriptor* font_face);
 bool radiant_install_downloaded_font_face(struct UiContext* ui, NetworkResourceManager* manager,

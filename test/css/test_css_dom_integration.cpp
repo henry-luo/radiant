@@ -1897,12 +1897,12 @@ TEST_F(DomIntegrationTest, ShadowPropsPreserveDeclarativeRootAndRetireWithNode) 
     ASSERT_TRUE(radiant_sync_inline_stylesheet(style));
     const ShadowStyle* style_state = style->shadow_style();
     ASSERT_NE(style_state, nullptr);
-    const CssStylesheet* sheet = radiant_shadow_inline_stylesheet(style);
+    const CssStylesheet* sheet = radiant_shadow_stylesheet(style);
     ASSERT_NE(sheet, nullptr);
     EXPECT_EQ(sheet->rule_count, 1u);
     EXPECT_EQ(doc->stylesheet_count, 0);
     style->reset_rare_view_slots();
-    EXPECT_EQ(radiant_shadow_inline_stylesheet(style), sheet);
+    EXPECT_EQ(radiant_shadow_stylesheet(style), sheet);
     Pool* storage = style->storage_pool();
     EXPECT_TRUE(pool_owns(storage, style_state));
     DomNodeRef style_ref = dom_node_ref(style);

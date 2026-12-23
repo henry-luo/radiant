@@ -1092,6 +1092,7 @@ static void set_inset_side_auto(PositionProp* position, CssBoxSide side) {
     RadiantInsetSide refs = radiant_inset_side(position, side);
     *refs.has = false;
     *refs.percent = NAN;
+    *refs.pixel_offset = 0.0f;
 }
 
 static void set_inset_side_value(PositionProp* position, CssBoxSide side,
@@ -1100,12 +1101,13 @@ static void set_inset_side_value(PositionProp* position, CssBoxSide side,
     *refs.value = inset_value;
     *refs.percent = inset_percent;
     *refs.has = has_value;
+    *refs.pixel_offset = 0.0f;
 }
 
 static bool inherit_inset_side(LayoutContext* lycon, PositionProp* position, CssBoxSide side) {
     PositionProp* parent = parent_position_prop(lycon);
     RadiantInsetSide parent_refs = parent ? radiant_inset_side(parent, side)
-                                          : RadiantInsetSide{nullptr, nullptr, nullptr};
+                                          : RadiantInsetSide{};
     if (!parent || !*parent_refs.has) {
         set_inset_side_auto(position, side);
         return false;
@@ -1114,6 +1116,7 @@ static bool inherit_inset_side(LayoutContext* lycon, PositionProp* position, Css
                          *parent_refs.value,
                          *parent_refs.percent,
                          true);
+    *radiant_inset_side(position, side).pixel_offset = *parent_refs.pixel_offset;
     return true;
 }
 
@@ -2494,6 +2497,31 @@ static const CssValue* resolve_layout_var_value(LayoutContext* lycon, DomElement
         ? lycon->css_value_scratch.get() : lycon->pool.get(), element, value, property);
 }
 
+static CssEnum flex_flow_initial_keyword(CssPropertyCode property) {
+    return property == CSS_PROPERTY_FLEX_DIRECTION ? CSS_VALUE_ROW : CSS_VALUE_NOWRAP;
+}
+
+CssEnum layout_declared_flex_flow_keyword(LayoutContext* lycon, DomElement* element,
+                                         CssPropertyCode property) {
+    // intrinsic queries may precede the flex box, including on an inherited axis.
+    for (; element; element = dom_parent_element(element)) {
+        CssDeclaration* winner = style_tree_get_declaration(element->specified_style, property);
+        if (!winner || !winner->value) break;
+        CssPropertyCode source = winner->pending_shorthand_code > 0 ? winner->pending_shorthand_code
+            : winner->property_code == CSS_PROPERTY_ALL ? property : winner->property_code;
+        CssComputedValueScratch scratch(lycon, source, winner->value, true);
+        const CssValue* value = lycon ? resolve_layout_var_value(lycon, element, winner->value, source)
+            : winner->value;
+        if (!css_property_validate_value(source, value)) break;
+        value = css_project_shorthand_longhand(nullptr, value, source, property);
+        if (css_value_keyword_equals(value, CSS_VALUE_INHERIT)) continue;
+        if (value && value->type == CSS_VALUE_TYPE_KEYWORD && !css_value_is_global_keyword(value))
+            return value->data.keyword;
+        break;
+    }
+    return flex_flow_initial_keyword(property);
+}
+
 LayoutCssSizeFacts layout_css_size_facts(LayoutContext* context, DomElement* element,
                                         const CssDeclaration* declaration) {
     if (!element || !declaration || !declaration->value) return {true, false, false};
@@ -2555,6 +2583,23 @@ bool resolve_color_scheme_is_dark(LayoutContext* lycon, int pseudo_type) {
     return false;
 }
 
+bool resolve_system_color(CssEnum keyword, bool dark, Color* color) {
+    // Use Radiant's control palette for the light scheme and fixed dark
+    // equivalents so system colors also work in headless documents.
+    switch (keyword) {
+        case CSS_VALUE_CANVAS:
+        case CSS_VALUE_FIELD: *color = {dark ? 0xFF121212 : FormDefaults::INPUT_BG}; break;
+        case CSS_VALUE_CANVASTEXT:
+        case CSS_VALUE_FIELDTEXT:
+        case CSS_VALUE_BUTTONTEXT: *color = {dark ? 0xFFFFFFFF : 0xFF000000}; break;
+        case CSS_VALUE_BUTTONFACE: *color = {dark ? 0xFF3B3B3B : FormDefaults::BUTTON_BG}; break;
+        case CSS_VALUE_BUTTONBORDER: *color = {dark ? FormDefaults::BORDER_MID : FormDefaults::BORDER_DARK}; break;
+        case CSS_VALUE_GRAYTEXT: *color = {dark ? FormDefaults::BORDER_MID : FormDefaults::PLACEHOLDER_COLOR}; break;
+        default: return false;
+    }
+    return true;
+}
+
 static Color resolve_color_using_current(LayoutContext* lycon, const CssValue* value, Color current) {
     Color result = {0xFF000000};
     value = resolve_var_function(lycon, value);
@@ -2565,6 +2610,7 @@ static Color resolve_color_using_current(LayoutContext* lycon, const CssValue* v
     if (!css_color_compute(value, &color, &current_color, &dark)) return result;
     // currentColor remains a keyword through registered inheritance (CSS Color 4 §15.5).
     if (color.type == CSS_COLOR_CURRENTCOLOR) return current;
+    if (color.type == CSS_COLOR_SYSTEM && resolve_system_color(color.keyword, dark, &result)) return result;
     css_color_to_rgba(&color, &result.r, &result.g, &result.b, &result.a);
     return result;
 }
@@ -4237,7 +4283,9 @@ static bool resolve_property_callback(AvlNode* node, void* context, bool font_pa
     if (prop_id == CSS_PROPERTY_CONTAINER || prop_id == CSS_PROPERTY_CONTAINER_NAME ||
         prop_id == CSS_PROPERTY_CONTAINER_TYPE) return true;
     if (prop_id == CSS_PROPERTY_FLEX || prop_id == CSS_PROPERTY_FLEX_GROW ||
-        prop_id == CSS_PROPERTY_FLEX_SHRINK || prop_id == CSS_PROPERTY_FLEX_BASIS) return true;
+        prop_id == CSS_PROPERTY_FLEX_SHRINK || prop_id == CSS_PROPERTY_FLEX_BASIS ||
+        prop_id == CSS_PROPERTY_FLEX_FLOW || prop_id == CSS_PROPERTY_FLEX_DIRECTION ||
+        prop_id == CSS_PROPERTY_FLEX_WRAP) return true;
     if (css_property_is_font(prop_id) != font_pass) return true;
     CssDeclaration* decl = style_node
         ? style_tree_get_declaration(lam::dom_require_element(lycon->view)->specified_style,
@@ -4990,12 +5038,12 @@ static void resolve_line_clamp_count(DomElement* element, LayoutContext* lycon) 
     if (winner) resolve_css_property(CSS_PROPERTY_LINE_CLAMP, winner, lycon);
 }
 
-static void resolve_flex_components(DomElement* element, LayoutContext* lycon) {
+static void resolve_flex_components(StyleTree* style, LayoutContext* lycon, CssPropertyCode shorthand) {
     CssPropertyCode members[3];
-    int count = css_property_get_longhand_properties(CSS_PROPERTY_FLEX, members, 3);
+    int count = css_property_get_longhand_properties(shorthand, members, 3);
     // independent member winners preserve longhand importance and layer rollback.
     for (int i = 0; i < count; i++) {
-        CssDeclaration* winner = layout_cascaded_physical_declaration(element, members[i]);
+        CssDeclaration* winner = style_tree_get_declaration(style, members[i]);
         if (winner) resolve_css_property(members[i], winner, lycon);
     }
 }
@@ -5994,7 +6042,8 @@ void resolve_css_styles(DomElement* dom_elem, LayoutContext* lycon) {
     resolve_background_style(dom_elem, lycon);
     resolve_mask_style(dom_elem, lycon);
     resolve_grid_components(dom_elem, lycon);
-    resolve_flex_components(dom_elem, lycon);
+    resolve_flex_components(style_tree, lycon, CSS_PROPERTY_FLEX);
+    resolve_flex_components(style_tree, lycon, CSS_PROPERTY_FLEX_FLOW);
     resolve_line_clamp_count(dom_elem, lycon);
     resolve_text_align_longhands(dom_elem, lycon);
     resolve_scroll_keyword_axes(dom_elem, lycon, false);
@@ -9108,7 +9157,9 @@ void resolve_css_property(CssPropertyCode prop_id, const CssDeclaration* decl, L
     prop_id = horizontal_alias == vertical_alias ? horizontal_alias
         : layout_element_inline_axis_is_vertical(current_element) ? vertical_alias : horizontal_alias;
     bool grid_projection = grid_mask && (css_grid_property_mask(decl->property_code) & grid_mask) && decl->property_code != prop_id;
-    bool flex_projection = decl->property_code == CSS_PROPERTY_FLEX && prop_id != CSS_PROPERTY_FLEX;
+    bool flex_projection = (decl->property_code == CSS_PROPERTY_FLEX ||
+        decl->property_code == CSS_PROPERTY_FLEX_FLOW) &&
+        css_property_cascade_shorthand(prop_id) == decl->property_code;
     CssPropertyCode value_property = decl->pending_shorthand_code > 0 ? decl->pending_shorthand_code : grid_projection ? decl->property_code : decl->property_code == CSS_PROPERTY_CONTAINER ||
         decl->property_code == CSS_PROPERTY_CONTAIN_INTRINSIC_SIZE || flex_projection ? decl->property_code : prop_id;
     CssComputedValueScratch value_scope(lycon, value_property, value);
@@ -10311,7 +10362,13 @@ void css_apply_computed_property(CssPropertyCode prop_id,
             alloc_flex_prop(lycon, block);
             auto* slot = prop_id == CSS_PROPERTY_FLEX_DIRECTION
                 ? &block->embedp()->flex->direction : &block->embedp()->flex->wrap;
-            resolve_keyword_slot(value, slot);
+            if (css_value_keyword_equals(value, CSS_VALUE_INHERIT)) {
+                *slot = layout_declared_flex_flow_keyword(lycon, dom_parent_element(span), prop_id);
+            } else if (css_value_is_global_keyword(value)) {
+                *slot = flex_flow_initial_keyword(prop_id);
+            } else {
+                resolve_keyword_slot(value, slot);
+            }
             break;
         }
         case CSS_PROPERTY_JUSTIFY_CONTENT:
@@ -10499,31 +10556,6 @@ void css_apply_computed_property(CssPropertyCode prop_id,
         case CSS_PROPERTY_ALIGN_SELF:
             resolve_grid_alignment_property(lycon, block, span, prop_id, value);
             break;
-        case CSS_PROPERTY_FLEX_FLOW: {
-            if (!block) {
-                break;
-            }
-            alloc_flex_prop(lycon, block);
-            auto is_direction = [](CssEnum val) -> bool {
-                return val == CSS_VALUE_ROW || val == CSS_VALUE_ROW_REVERSE ||
-                       val == CSS_VALUE_COLUMN || val == CSS_VALUE_COLUMN_REVERSE;
-            };
-            auto is_wrap = [](CssEnum val) -> bool {
-                return val == CSS_VALUE_NOWRAP || val == CSS_VALUE_WRAP || val == CSS_VALUE_WRAP_REVERSE;
-            };
-            int value_count = css_value_count(value, 2);
-            for (int i = 0; i < value_count; i++) {
-                const CssValue* item = css_value_at(value, i);
-                if (!item || item->type != CSS_VALUE_TYPE_KEYWORD) continue;
-                CssEnum val = item->data.keyword;
-                if (is_direction(val)) {
-                    block->embedp()->flex->direction = val;
-                } else if (is_wrap(val)) {
-                    block->embedp()->flex->wrap = val;
-                }
-            }
-            break;
-        }
         case CSS_PROPERTY_LIST_STYLE_TYPE:
         case CSS_PROPERTY_LIST_STYLE_POSITION:
         case CSS_PROPERTY_LIST_STYLE_IMAGE:

@@ -364,12 +364,17 @@ static const CssValue* computed_box_side_value(DomElement* element,
 static bool serialize_computed(DomElement* element, CssPropertyCode id,
                                int pseudo_type, StringBuf* out);
 
-static bool format_decl_color(const CssValue* value, StringBuf* out) {
+static bool format_decl_color(DomElement* element, const CssValue* value, int pseudo_type, StringBuf* out) {
     CssComputedColor color;
     if (!css_color_compute(value, &color)) return false;
     if (color.type == CSS_COLOR_COLOR || color.type == CSS_COLOR_OKLAB || color.type == CSS_COLOR_OKLCH ||
         color.type == CSS_COLOR_CURRENTCOLOR || color.missing) return false;
     Color rgba;
+    if (color.type == CSS_COLOR_SYSTEM) {
+        LayoutContext context = cssom_value_context(element, out->pool);
+        return resolve_system_color(color.keyword, resolve_color_scheme_is_dark(&context, pseudo_type), &rgba) &&
+            format_color(out, rgba);
+    }
     return css_color_to_rgba(&color, &rgba.r, &rgba.g, &rgba.b, &rgba.a)
         ? format_color(out, rgba) : false;
 }
@@ -488,7 +493,7 @@ static bool format_css_value(DomElement* element, CssPropertyCode id,
         id == CSS_PROPERTY_BORDER_TOP_COLOR || id == CSS_PROPERTY_BORDER_RIGHT_COLOR ||
         id == CSS_PROPERTY_BORDER_BOTTOM_COLOR || id == CSS_PROPERTY_BORDER_LEFT_COLOR) {
         // declaration colors use live CSSOM color resolution without committing geometry.
-        if (format_decl_color(value, out)) return true;
+        if (format_decl_color(element, value, pseudo_type, out)) return true;
     }
     Pool* pool = scratch ? scratch : element && element->doc ? element->doc->document_pool : nullptr;
     if (!pool) return false;
@@ -609,7 +614,8 @@ static bool consume_inherited_decl(DomElement* element, CssPropertyCode id,
         if (shorthand_value) value = shorthand_value;
         bool component_shorthand = grid_shorthand || (declaration && declaration->property_code != id &&
             (declaration->property_code == CSS_PROPERTY_CONTAINER || declaration->property_code == CSS_PROPERTY_FLEX ||
-             declaration->property_code == CSS_PROPERTY_GAP || declaration->property_code == CSS_PROPERTY_FONT));
+             declaration->property_code == CSS_PROPERTY_FLEX_FLOW || declaration->property_code == CSS_PROPERTY_GAP ||
+             declaration->property_code == CSS_PROPERTY_FONT));
         bool background_shorthand = false;
         if (id == CSS_PROPERTY_BACKGROUND_COLOR) {
             CssDeclaration* background = computed_decl(element, CSS_PROPERTY_BACKGROUND, pseudo_type);
@@ -1688,6 +1694,17 @@ static bool serialize_place_content(const CssPropAccessor*, DomElement* element,
         css_parse_place_content_alignment, css_parse_content_alignment_value);
 }
 
+static bool serialize_flex_flow(const CssPropAccessor*, DomElement* element,
+                                int pseudo_type, StringBuf* out) {
+    // computed flex-flow includes both components even when an authored component was omitted.
+    CssEnum direction = CSS_VALUE_ROW, wrap = CSS_VALUE_NOWRAP;
+    CssomValueTarget direction_target = {cssom_consume_keyword, &direction};
+    CssomValueTarget wrap_target = {cssom_consume_keyword, &wrap};
+    consume_cascaded_value(element, CSS_PROPERTY_FLEX_DIRECTION, pseudo_type, nullptr, false, &direction_target);
+    consume_cascaded_value(element, CSS_PROPERTY_FLEX_WRAP, pseudo_type, nullptr, false, &wrap_target);
+    return format_text(out, "%s %s", css_enum_info(direction)->name, css_enum_info(wrap)->name);
+}
+
 static bool serialize_cursor(const CssPropAccessor*, DomElement* element, int pseudo_type,
                              StringBuf* out) {
     if (!element || pseudo_type != 0 || !out) return false;
@@ -2439,6 +2456,8 @@ static const CssPropAccessor CSS_PROP_ROWS[] = {
         CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
     DECL_ROW(CSS_PROPERTY_FLEX_DIRECTION),
     DECL_ROW(CSS_PROPERTY_FLEX_WRAP),
+    DERIVED_ROW(CSS_PROPERTY_FLEX_FLOW, serialize_flex_flow,
+        CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
     DECL_ROW(CSS_PROPERTY_JUSTIFY_CONTENT),
     DECL_ROW(CSS_PROPERTY_JUSTIFY_ITEMS),
     DECL_ROW(CSS_PROPERTY_ALIGN_ITEMS),

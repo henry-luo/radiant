@@ -4,7 +4,7 @@
 #include "css_resolved_style.hpp"
 #include "layout_text_context.hpp"
 
-namespace radiant { static bool intrinsic_height_cacheable(LayoutContext*, DomElement*); }
+namespace radiant { static bool intrinsic_height_cacheable(LayoutContext*, DomElement*, bool flex = false); }
 
 static bool intrinsic_declared_css_height_is_definite(LayoutContext* lycon,
                                                       DomElement* element);
@@ -1656,6 +1656,7 @@ struct IntrinsicTextLinePacking {
     LayoutTextLineWidthQuery width_query;
     void* width_context;
     bool soft_wrap;
+    bool emergency_wrap = false;
 
     IntrinsicTextLinePacking(float width, bool wrap,
             LayoutTextLineWidthQuery query = nullptr, void* context = nullptr)
@@ -1792,18 +1793,27 @@ static TextIntrinsicWidths measure_text_intrinsic_segments(LayoutContext* lycon,
         if (!measure_minimum) return;
         if (observer) observer->record(segment_start, source_end, total_width + end_adjustment,
             total_width + next_adjustment, first_adjustment, at_break);
-        segment_start = source_end;
-        segment_started = false;
-        first_adjustment = 0.0f;
         if (packing && current_word != 0.0f) {
             float end = total_width + end_adjustment;
             // separators participate between words, but collapse at a new line's start.
             if (packed_content || white_space_preserves_space_advance(white_space))
                 packing->advance += end - packed_end - current_word;
-            packing->append_unit(current_word);
+            if (packing->soft_wrap && packing->emergency_wrap && !break_anywhere && !break_all &&
+                current_word > packing->line_width + kTextLayoutSubpixelEpsilon) {
+                // emergency breaks only split a segment that cannot fit on its own line.
+                if (packing->advance > 0.0f) packing->next_line();
+                measure_text_intrinsic_segments(lycon, text + segment_start, source_end - segment_start,
+                    text_transform, font_variant, white_space, CSS_VALUE_ANYWHERE,
+                    word_break, line_break, packing);
+            } else {
+                packing->append_unit(current_word);
+            }
             packed_end = end;
             packed_content = true;
         }
+        segment_start = source_end;
+        segment_started = false;
+        first_adjustment = 0.0f;
         intrinsic_record_min_segment(&result, &current_word, at_break);
     };
 
@@ -2403,124 +2413,30 @@ float compute_text_height_at_width(LayoutContext* lycon,
 
     IntrinsicTextLinePacking packing(available_width, allow_soft_wrap,
         line_width_query, line_width_context);
-    float current_word_width = 0;
-    size_t word_start = 0;
     CssEnum overflow_wrap = CSS_VALUE_NORMAL, word_break = CSS_VALUE_NORMAL;
     layout_resolve_inherited_text_wrap(lycon, lycon->elmt, &overflow_wrap, &word_break);
-    bool emergency_wrap = overflow_wrap == CSS_VALUE_ANYWHERE || overflow_wrap == CSS_VALUE_BREAK_WORD;
-    auto flush_word = [&](size_t word_end) {
-        if (packing.soft_wrap && emergency_wrap &&
-            current_word_width > packing.line_width + kTextLayoutSubpixelEpsilon) {
-            // Normal word boundaries win before emergency glyph breaks. A
-            // long word is split only after moving to an otherwise empty line.
-            if (packing.advance > 0.0f) packing.next_line();
-            measure_text_intrinsic_segments(lycon, text + word_start, word_end - word_start,
-                text_transform, font_variant, CSS_VALUE_NORMAL, CSS_VALUE_ANYWHERE,
-                word_break, CSS_VALUE_AUTO, &packing);
-        } else {
-            packing.append_unit(current_word_width);
+    packing.emergency_wrap = overflow_wrap == CSS_VALUE_ANYWHERE || overflow_wrap == CSS_VALUE_BREAK_WORD;
+    CssEnum white_space = get_white_space_value(lycon->elmt, lycon);
+    CssEnum line_break = get_inherited_text_enum(lycon, CSS_PROPERTY_LINE_BREAK,
+        &BlockPropExt::line_break, CSS_VALUE_AUTO, lycon->elmt);
+
+    // pack the same shaped segments used by intrinsic widths, including ligatures and kerning.
+    const char* end = text + length;
+    for (const char* start = text; start < end;) {
+        const char* forced_break = preserve_forced_line_breaks
+            ? (const char*)memchr(start, '\v', (size_t)(end - start)) : nullptr;
+        const char* line_end = forced_break ? forced_break : end;
+        if (packing.soft_wrap && line_end > start) {
+            measure_text_intrinsic_segments(lycon, start, (size_t)(line_end - start),
+                text_transform, font_variant, white_space, CSS_VALUE_NORMAL,
+                word_break, line_break, &packing);
         }
-        current_word_width = 0.0f;
-    };
-
-    // Use font metrics if available, otherwise rough estimate
-    bool has_font = font_box_handle(&lycon->font) != nullptr;
-    const FontMetrics* fm2 = has_font ? font_get_metrics(font_box_handle(&lycon->font)) : NULL;
-    bool has_kerning = fm2 ? fm2->has_kerning : false;
-    if (lycon->font.style && lycon->font.style->font_kerning == CSS_VALUE_NONE) has_kerning = false;
-    uint32_t prev_codepoint = 0;
-    bool is_word_start = true;
-
-    const unsigned char* str = (const unsigned char*)text;
-
-    for (size_t i = 0; i < length; ) {
-        unsigned char ch = str[i];
-        if (preserve_forced_line_breaks && ch == '\v') {
-            flush_word(i);
-            prev_codepoint = 0;
-            is_word_start = true;
-            packing.next_line();
-            i++;
-            word_start = i;
-            continue;
-        }
-        IntrinsicZeroWidthChar zero_width = intrinsic_zero_width_char(str, i, length);
-
-        if (zero_width == INTRINSIC_ZERO_WIDTH_BREAK) {
-            // end of break unit - try to fit on current line
-            flush_word(i);
-            is_word_start = true;
-            i += 3;
-            word_start = i;
-            continue;
-        }
-        if (zero_width != INTRINSIC_ZERO_WIDTH_NONE) {
-            i += 3; continue;
-        }
-
-        // Regular space/whitespace - break opportunity
-        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
-            flush_word(i);
-            // line probes must retain separator tracking and kerning, or a
-            // balanced width can fit the estimate but add a line in final flow.
-            float kerning = has_font && has_kerning && prev_codepoint
-                ? font_get_kerning(font_box_handle(&lycon->font), prev_codepoint, (uint32_t)ch) : 0.0f;
-            float space_width = intrinsic_space_advance(lycon, kerning);
-            packing.advance += space_width;
-            prev_codepoint = (uint32_t)ch;
-            is_word_start = true;
-            i++;
-            word_start = i;
-            continue;
-        }
-
-        // Decode UTF-8 codepoint and measure glyph
-        uint32_t codepoint;
-        int bytes = str_utf8_decode((const char*)&str[i], length - i, &codepoint);
-        if (bytes <= 0) {
-            current_word_width += has_font ? 11.0f : 11.0f;
-            i++;
-            is_word_start = false;
-            continue;
-        }
-
-        current_word_width += intrinsic_apply_full_text_transform(
-            lycon, &codepoint, text_transform, is_word_start);
-
-        // CSS font-variant: small-caps uses uppercase glyphs with scaled advance.
-        bool is_small_caps_lower = intrinsic_apply_small_caps(&codepoint, font_variant);
-
-        is_word_start = false;
-
-        if (text_codepoint_has_zero_advance(codepoint)) {
-            i += bytes;
-            continue;
-        }
-        bool glyph_loaded = false;
-        bool primary_glyph = has_font &&
-            font_get_glyph_index(font_box_handle(&lycon->font), codepoint) != 0;
-        float kerning = primary_glyph && has_kerning && prev_codepoint
-            ? font_get_kerning(font_box_handle(&lycon->font), prev_codepoint, codepoint) : 0.0f;
-        float advance = has_font ? intrinsic_loaded_glyph_advance(
-            lycon, codepoint, is_small_caps_lower, kerning, false, &glyph_loaded) : 0.0f;
-        if (!glyph_loaded) advance = 11.0f;
-        if (primary_glyph) {
-            prev_codepoint = codepoint;
-        }
-
-        current_word_width += advance;
-        i += bytes;
+        // a terminal forced break does not create a trailing empty line box.
+        if (!forced_break || forced_break + 1 == end) break;
+        packing.next_line();
+        start = forced_break + 1;
     }
-
-    // flush last word
-    if (current_word_width > 0) {
-        flush_word(length);
-    }
-
-    // a final forced break ends its line; the following empty line generates no box.
-    if (preserve_forced_line_breaks && text[length - 1] == '\v' && packing.line_count > 1) packing.line_count--;
-    float result = packing.line_count * line_height;
-    return result;
+    return packing.line_count * line_height;
 }
 
 static bool is_inline_level_element(DomElement* element);
@@ -7361,6 +7277,8 @@ static float intrinsic_text_br_content_height(LayoutContext* lycon, DomElement* 
     }
 
     float line_height = intrinsic_element_line_height(lycon, element, view);
+    LayoutViewScope owner_scope(lycon);
+    lycon->elmt = lam::up(static_cast<DomNode*>(element));
     // nowrap can overflow the inline size, but only forced boundaries add lines.
     float height = compute_text_height_at_width(
         lycon, text->str, text->length, width, line_height,
@@ -8347,6 +8265,7 @@ namespace radiant {
 struct IntrinsicHeightKey {
     CssGeometryContext geometry;
     AvailableSpace available_space;
+    SizeF flex_given_size;
     CssFontKey input_font;
     FontHandle* input_handle;
     float width, root_font_size, raster_scale, font_size, flex_inline_basis;
@@ -8422,7 +8341,9 @@ static uint8_t intrinsic_height_key_changes(const IntrinsicHeightKey& a, const I
             ? a.geometry.viewport.width == b.geometry.viewport.width &&
                 a.geometry.viewport.height == b.geometry.viewport.height
             : css_geometry_context_equal(a.geometry, b.geometry) &&
-                a.flex_inline_basis == b.flex_inline_basis)) changed |= 2;
+                a.flex_inline_basis == b.flex_inline_basis &&
+                a.flex_given_size.width == b.flex_given_size.width &&
+                a.flex_given_size.height == b.flex_given_size.height)) changed |= 2;
     if (!css_font_keys_equal(a.input_font, b.input_font) || a.input_handle != b.input_handle ||
         a.font_size != b.font_size) changed |= 4;
     if (a.width != b.width) changed |= 8;
@@ -8434,14 +8355,13 @@ static uint8_t intrinsic_height_key_changes(const IntrinsicHeightKey& a, const I
     return changed;
 }
 
-static bool intrinsic_height_cacheable(LayoutContext* context, DomElement* element) {
+static bool intrinsic_height_cacheable(LayoutContext* context, DomElement* element, bool flex) {
     if (!css_resolved_style_input_revision(context, element)) return false;
     ViewBlock* view = lam::unsafe_view_block_element_storage(element);
-    // flex descendants read their container's mutable used width; ancestor keys cannot
-    // describe those inputs until measurement and flow share an immutable result.
-    // table/grid/resource/fragmentation consumers also lack complete retained queries.
+    // Flex queries are admitted only within this pass at the given box constraints.
+    // Table/grid/resource/fragmentation consumers still lack complete queries.
     return (element->display.inner == CSS_VALUE_FLOW ||
-            element->display.inner == CSS_VALUE_FLOW_ROOT) &&
+            element->display.inner == CSS_VALUE_FLOW_ROOT || flex) &&
         !element->pseudo_prop() && !layout_is_mathml_root(element) &&
         !layout_block_inline_axis_is_vertical(view) && !is_multicol_container(view) &&
         !layout_block_has_size_containment_in_axis(view, false);
@@ -8484,10 +8404,14 @@ float calculate_max_content_height(LayoutContext* lycon, DomNode* node, float wi
         lycon->elmt = lam::up(node);
         dom_node_resolve_style(element, lycon);
     }
-    bool allowed = element && radiant::intrinsic_height_cacheable(lycon, element);
+    bool flex = element && element->display.inner == CSS_VALUE_FLEX &&
+        !lycon->css_query_probe && !lycon->paged && !lycon->selected_style &&
+        intrinsic_query_can_retain_element(lycon, element);
+    bool allowed = element && radiant::intrinsic_height_cacheable(lycon, element, flex);
     radiant::IntrinsicHeightScope scope(!element || allowed,
         !element || layout_flow_is_context_independent(element, true),
-        !element || (intrinsic_query_can_retain_context(lycon) && intrinsic_query_can_retain_element(lycon, element)));
+        !element || (!flex && intrinsic_query_can_retain_context(lycon) &&
+            intrinsic_query_can_retain_element(lycon, element)));
     radiant::IntrinsicHeightCache* cache = nullptr;
     radiant::IntrinsicHeightKey key = {};
     radiant::IntrinsicHeightVersion version = {};
@@ -8499,7 +8423,12 @@ float calculate_max_content_height(LayoutContext* lycon, DomNode* node, float wi
         ViewBlock* parent = lam::view_as_block(element->parent.get());
         float flex_inline_basis = parent && parent->display.inner == CSS_VALUE_FLEX
             ? layout_containing_block_for_view(parent).content_width : 0.0f;
-        key = {radiant::css_geometry_context(lycon, element), lycon->available_space,
+        ViewBlock* box = lam::unsafe_view_block_element_storage(element);
+        // Flex queries can use an assigned box size before solving natural flow.
+        // The natural solve overwrites descendant widths and rolls them back on return.
+        radiant::SizeF flex_given_size = flex && box->blk
+            ? radiant::SizeF{box->block()->given_width, box->block()->given_height} : radiant::SizeF{};
+        key = {radiant::css_geometry_context(lycon, element), lycon->available_space, flex_given_size,
             radiant::css_font_key(measured_font), installs_font ? nullptr : font_box_handle(&lycon->font),
             width, lycon->root_font_size, ui_context_raster_scale(lycon->ui_context),
             installs_font ? measured_font->font_size : lycon->font.current_font_size,
