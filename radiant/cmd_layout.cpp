@@ -1459,6 +1459,7 @@ static void collect_stylesheets_in_document_order(Element* elem, DomElement* dom
             }
             for (int i = first_sheet; i < *count; i++) {
                 (*stylesheets)[i]->owner_element = owner;
+                (*stylesheets)[i]->owner_document = owner ? owner->doc.get() : nullptr;
             }
             if (*count > first_sheet) {
                 // retain the sheet for CSSOM enabling, but keep an initially
@@ -2152,8 +2153,8 @@ DocumentJsHostConfig document_js_host_config_for_frame(UiContext* uicon,
                                                        const DomDocument* source,
                                                        DomElement* frame) {
     DocumentJsHostConfig config = document_js_host_config_inherit(uicon, source);
-    // the initial request precedes publication of the child's DOM embedding edge.
     config.embedded_document = true;
+    config.embedding_element = frame;
     const char* sandbox = frame ? frame->get_attribute("sandbox") : nullptr;
     if (sandbox) {
         // MQ11: a sandboxed frame loads script-free until Lambda implements
@@ -2528,6 +2529,12 @@ static DomDocument* load_lambda_html_doc_profiled(Url* html_url, const char* css
         // The document Runtime is not bound yet.  Keep these settings on the
         // document until script_runner binds its owner context.
         document_apply_js_host_config(dom_doc, js_host_config);
+        DomElement* frame = js_host_config->embedding_element;
+        // Initial scripts can read their embedding ancestry. The child still
+        // stays unpublished on the frame until the loader commits it.
+        if (execute_scripts && frame && !dom_document_set_embedding(dom_doc, frame->doc, frame)) {
+            return discard_unusable_script_document(dom_doc, html_url);
+        }
     }
     // the detector returns a static buffer the next document overwrites; the
     // document keeps its own copy

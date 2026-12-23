@@ -512,7 +512,7 @@ static float flex_item_replaced_natural_aspect_ratio(ViewElement* item) {
     return facts.has_natural_aspect_ratio ? facts.natural_aspect_ratio : 0.0f;
 }
 
-static float flex_item_auto_minimum_aspect_ratio(ViewElement* item) {
+static float flex_item_used_aspect_ratio(ViewElement* item) {
     ViewBlock* block = lam::view_as_block(item);
     float preferred_aspect_ratio = layout_used_preferred_aspect_ratio(block);
     if (preferred_aspect_ratio > 0.0f) {
@@ -2250,11 +2250,12 @@ float calculate_flex_basis(ViewElement* item, FlexContainerLayout* flex_layout) 
         ? main.intrinsic()->max_content : 0.0f;
 
     basis += layout_boundary_padding_border_axis(item->bound, is_horizontal);
-    // intrinsic auto/content bases retain cross-axis min/max transfers even
-    // when neither preferred size supplies a definite ratio input.
-    if (item->fi->aspect_ratio > 0.0f)
+    // Cross-axis constraints transfer through the used ratio, including an
+    // image's natural ratio when its authored aspect-ratio is auto.
+    float used_ratio = flex_item_used_aspect_ratio(item);
+    if (used_ratio > 0.0f)
         basis = flex_item_clamp_content_suggestion_by_ratio(
-            item, basis, is_horizontal, item->fi->aspect_ratio);
+            item, basis, is_horizontal, used_ratio);
     return basis;
 }
 // This is used for line breaking decisions per CSS Flexbox spec 9.3
@@ -2362,7 +2363,7 @@ void resolve_flex_item_constraints(ViewElement* item, FlexContainerLayout* flex_
         (!item->fi->has_intrinsic_width || !item->fi->has_intrinsic_height)) {
         calculate_item_intrinsic_sizes(item, flex_layout);
     }
-    float automatic_minimum_aspect_ratio = flex_item_auto_minimum_aspect_ratio(item);
+    float automatic_minimum_aspect_ratio = flex_item_used_aspect_ratio(item);
 
     for (LayoutAxis layout_axis : layout_axes()) {
         FlexResolvedAxis* axis = &axes[layout_axis];
@@ -2907,17 +2908,9 @@ void reposition_baseline_items(LayoutContext* lycon, ViewBlock* flex_container) 
                 if (parent_h <= 0) parent_h = flex_container->height;
                 float relative_offset = 0;
                 if (item_block->positionp()->has_top) {
-                    if (!isnan(item_block->positionp()->top_percent)) {
-                        relative_offset = item_block->positionp()->top_percent * parent_h / 100.0f;
-                    } else {
-                        relative_offset = item_block->positionp()->top;
-                    }
+                    relative_offset = radiant_inset_side(item_block->position, CSS_BOX_SIDE_TOP).resolve(parent_h);
                 } else if (item_block->positionp()->has_bottom) {
-                    if (!isnan(item_block->positionp()->bottom_percent)) {
-                        relative_offset = -(item_block->positionp()->bottom_percent * parent_h / 100.0f);
-                    } else {
-                        relative_offset = -item_block->positionp()->bottom;
-                    }
+                    relative_offset = -radiant_inset_side(item_block->position, CSS_BOX_SIDE_BOTTOM).resolve(parent_h);
                 }
                 if (relative_offset != 0) {
                     final_pos += relative_offset;
@@ -3887,7 +3880,7 @@ static float flex_finalize_hypothetical_cross(ViewElement* item,
     hypothetical_cross = max(min_cross, min(hypothetical_cross, max_cross));
     // replaced items transfer their natural ratio from the flexed main size too;
     // a ratio-only SVG's provisional intrinsic size can span the whole container.
-    float ratio = flex_item_auto_minimum_aspect_ratio(item);
+    float ratio = flex_item_used_aspect_ratio(item);
     if (ratio > 0.0f && !has_explicit_cross) {
         LayoutAxisRefs main(item, is_horizontal);
         LayoutAxisRefs cross(item, cross_is_horizontal);

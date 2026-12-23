@@ -2117,6 +2117,7 @@ typedef struct PositionProp {
         struct { float top_percent, right_percent, bottom_percent, left_percent; };
         float inset_percents[4];
     };
+    float inset_pixel_offsets[4]; // pixel terms of insets with a percentage component
     int z_index;            // stacking order
     bool has_z_index;       // numeric zero creates a context; auto does not
     int custom_layout_z_index; // layout(fn) pass-scoped stacking overlay
@@ -2167,18 +2168,22 @@ typedef struct PositionProp {
     float sticky_placed_x, sticky_placed_y;
 } PositionProp;
 
-// Keep the three physical inset lanes coupled so logical-position resolution
-// cannot update a value without its percentage and presence metadata.
+// Layout can overwrite the resolved inset without changing its computed terms.
 typedef struct RadiantInsetSide {
     lam::Up<float> value;
     lam::Up<float> percent;
     lam::Up<bool> has;
+    lam::Up<float> pixel_offset;
+
+    float resolve(float basis) const {
+        return isnan(*percent) ? *value : *pixel_offset + *percent * basis / 100.0f;
+    }
 } RadiantInsetSide;
 
 inline RadiantInsetSide radiant_inset_side(PositionProp* position, CssBoxSide side) {
     int index = side <= CSS_BOX_SIDE_LEFT ? side : CSS_BOX_SIDE_TOP;
     return {lam::up(&position->inset_values[index]), lam::up(&position->inset_percents[index]),
-            lam::up(&position->inset_present[index])};
+            lam::up(&position->inset_present[index]), lam::up(&position->inset_pixel_offsets[index])};
 }
 
 /**
@@ -4183,7 +4188,7 @@ typedef struct CssAnimatedProp {
         Color color;            // ANIM_VAL_COLOR
         struct {
             float value;
-            bool is_percent;
+            float inset_percent;
             CssEnum keyword; // computed nonnumeric endpoint, or CSS_VALUE__UNDEF
         } length;               // ANIM_VAL_LENGTH
         struct {
@@ -4381,6 +4386,10 @@ typedef struct CssTransitionValue {
         float f;
         Color color;
         struct {
+            float pixels;
+            float inset_percent;
+        } length;
+        struct {
             float value;
             bool is_auto;
         } aspect_ratio;
@@ -4512,6 +4521,7 @@ float convert_lambda_length_to_px(const CssValue* value, LayoutContext* lycon,
                                    CssPropertyCode prop_id);
 Color resolve_color_value(LayoutContext* lycon, const CssValue* value);
 bool resolve_color_scheme_is_dark(LayoutContext* lycon, int pseudo_type = 0);
+bool resolve_system_color(CssEnum keyword, bool dark, Color* color);
 Color resolve_text_color_value(LayoutContext* lycon, const CssValue* value);
 float resolve_css_opacity_value(LayoutContext* lycon, const CssValue* value);
 bool resolve_pseudo_color(LayoutContext* lycon, StyleTree* pseudo_style,
@@ -4942,6 +4952,7 @@ typedef struct DocumentJsHostConfig {
     bool scripting_disabled;    // DomDocument::scripting_disabled for the loaded document
     bool microphone_granted;   // D11.3.2: initial document only, never inherited
     bool embedded_document;    // optional child responses do not reject the main capture
+    DomElement* embedding_element; // borrowed on the host thread before running child scripts
 } DocumentJsHostConfig;
 int document_js_host_post_load_settle_ms(int fallback, bool explicitly_set);
 DocumentJsHostConfig document_js_host_config_inherit(UiContext* uicon,

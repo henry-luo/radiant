@@ -20,6 +20,7 @@
 #include "lib/str.h"
 #include "lib/url.h"
 #include "lib/font/font.h"
+#include "lib/recursion_guard.hpp"
 #include "tagged.hpp"
 #include "lib/time_util.h"
 #include "lambda/input/input.hpp"
@@ -4931,7 +4932,7 @@ static DomDocument* load_iframe_srcdoc_doc(LayoutContext* lycon,
         pool_destroy(pool);
         return nullptr;
     }
-    DocumentJsHostConfig host_config = document_js_host_config_for_frame(nullptr,
+    DocumentJsHostConfig host_config = document_js_host_config_for_frame(lycon->ui_context,
         lycon->ui_context->document, frame);
     DomDocument* doc = load_lambda_html_doc(base_url, nullptr,
         viewport_width, viewport_height, pool, srcdoc, false, true, &host_config);
@@ -4957,7 +4958,9 @@ DomDocument* layout_load_iframe_src_doc(LayoutContext* lycon,
     }
     DomDocument* parent = lycon->ui_context->document;
     if (!document_dependency_admits(parent, src)) return nullptr;
-    DocumentJsHostConfig host_config = document_js_host_config_for_frame(nullptr, parent, frame);
+    // Share host resource delivery during child scripts, as the async path
+    // does at commit. The loader below still creates a separate runtime.
+    DocumentJsHostConfig host_config = document_js_host_config_for_frame(lycon->ui_context, parent, frame);
     size_t src_len = strlen(src);
     StrBuf* src_buf = strbuf_new_cap(src_len);
     strbuf_append_str_n(src_buf, src, src_len);
@@ -4985,8 +4988,19 @@ bool iframe_navigation_must_not_run_in_layout(LayoutContext* lycon,
     const char* target_origin = url_get_origin(target_url);
     bool is_cross_origin = !parent_origin || !target_origin ||
         strcmp(parent_origin, target_origin) != 0;
+    // Recursive URL loads must stop even when there is native stack space to
+    // load other, distinct embedded documents.
+    bool repeats_ancestor = false;
+    for (DomDocument* ancestor = parent_doc; ancestor && !is_cross_origin; ancestor = ancestor->embedding_document) {
+        // the file viewer carries the source URL, but its wrapper never loads as that source's frame.
+        if (ancestor->state && ancestor->state->wraps_source_document) continue;
+        if (url_equals_without_fragment(target_url, ancestor->url)) {
+            repeats_ancestor = true;
+            break;
+        }
+    }
     url_destroy(target_url);
-    return is_cross_origin;
+    return is_cross_origin || repeats_ancestor;
 }
 
 void layout_iframe_embedded_doc(UiContext* uicon, DomDocument* doc,
@@ -5073,7 +5087,7 @@ DomDocument* layout_ensure_iframe_document(LayoutContext* lycon, ViewBlock* bloc
     if (lycon->run_mode == radiant::RunMode::ComputeSize) return nullptr;
     IframeContextScope enclosing(lycon);
     DomDocument* previous = block->embed ? block->embedp()->doc.get() : nullptr;
-    const char* srcdoc = block->get_attribute("srcdoc");
+    const char* srcdoc = block->tag() == MARKUP_NAME_FRAME ? nullptr : block->get_attribute("srcdoc");
     const char* src = block->get_attribute(block->tag() == MARKUP_NAME_OBJECT ? "data" : "src");
     const char* source_text = srcdoc ? srcdoc : src;
     if (!source_text || (!srcdoc && !*source_text)) return previous;
@@ -5093,7 +5107,13 @@ DomDocument* layout_ensure_iframe_document(LayoutContext* lycon, ViewBlock* bloc
         lycon->ui_context->frame_loads_deferred = true;
         return previous;
     }
-    if (lycon->ui_context->iframe_depth >= MAX_IFRAME_DEPTH) return previous;
+    int depth = 0;
+    for (DomDocument* document = lycon->doc; document; document = document->embedding_document) {
+        if (++depth > MAX_EMBEDDED_DOCUMENT_DEPTH) return previous;
+    }
+    if (!radiant_layout_can_load_embedded_document(sizeof(LayoutContext), lycon->ui_context->iframe_depth)) {
+        return previous;
+    }
     if (!srcdoc && iframe_navigation_must_not_run_in_layout(lycon, src)) return previous;
     if (!srcdoc && radiant_event_navigation_schedule_iframe(lycon->ui_context, block->as_element(), src,
             (int)viewport_width, (int)viewport_height)) return previous; // INT_CAST_OK: loader viewport API uses integer CSS pixels
@@ -5187,6 +5207,122 @@ void layout_iframe(LayoutContext* lycon, ViewBlock* block, DisplayValue display)
         scroll_state_get_position_for_view(state, static_cast<View*>(block), block->scroll()->pane,
                                            NULL, NULL, &h_max, NULL);
         scroll_state_set_max_for_view(state, static_cast<View*>(block), block->scroll()->pane, h_max, v_max);
+    }
+}
+
+enum FramesetUnit : uint8_t {
+    FRAMESET_PIXELS, FRAMESET_PERCENT, FRAMESET_RELATIVE, FRAMESET_UNIT_COUNT
+};
+
+struct FramesetTrack {
+    float size;
+    FramesetUnit unit;
+};
+
+static FramesetTrack frameset_parse_track(const char* cur, const char* end) {
+    if (cur == end) return {1.0f, FRAMESET_RELATIVE};
+    float value = 0.0f;
+    while (cur < end && *cur >= '0' && *cur <= '9') {
+        value = fminf(value * 10.0f + (*cur - '0'), FLT_MAX);
+        cur++;
+    }
+    if (cur < end && *cur == '.') {
+        cur++;
+        float place = 0.1f;
+        for (; cur < end; cur++) {
+            if (str_is_html_space(*cur)) continue;
+            if (*cur < '0' || *cur > '9') break;
+            value += (*cur - '0') * place;
+            place *= 0.1f;
+        }
+    }
+    while (cur < end && str_is_html_space(*cur)) cur++;
+    if (cur < end && *cur == '%') return {value, FRAMESET_PERCENT};
+    if (cur < end && *cur == '*') return {value > 0.0f ? value : 1.0f, FRAMESET_RELATIVE};
+    return {value, FRAMESET_PIXELS};
+}
+
+static FramesetTrack* frameset_size_tracks(ScratchScope* scratch, const char* text,
+                                            float extent, size_t* count) {
+    if (!text) text = "";
+    const char* end = text + strlen(text);
+    if (end > text && end[-1] == ',') end--;
+    *count = 1;
+    for (const char* cur = text; cur < end; cur++) {
+        if (*cur == ',') (*count)++;
+    }
+    FramesetTrack* tracks = scratch->array<FramesetTrack>(*count);
+    if (!tracks) return nullptr;
+    double totals[FRAMESET_UNIT_COUNT] = {};
+    const char* start = text;
+    for (size_t i = 0; i < *count; i++) {
+        const char* stop = start;
+        while (stop < end && *stop != ',') stop++;
+        tracks[i] = frameset_parse_track(start, stop);
+        totals[tracks[i].unit] += tracks[i].size;
+        start = stop < end ? stop + 1 : end;
+    }
+
+    // HTML frameset sizing allocates absolute tracks first, then percentages,
+    // then shares the remaining surface among relative tracks.
+    const double nominal[] = {1.0, extent / 100.0, extent};
+    double factor[FRAMESET_UNIT_COUNT] = {};
+    float remaining = extent;
+    for (size_t unit = 0; unit < FRAMESET_UNIT_COUNT; unit++) {
+        if (totals[unit] == 0.0) continue;
+        float allotted = unit == FRAMESET_RELATIVE ? remaining
+            : (float)fmin(totals[unit] * nominal[unit], remaining);
+        factor[unit] = allotted / totals[unit];
+        remaining -= allotted;
+    }
+    for (size_t i = 0; i < *count; i++) tracks[i].size *= factor[tracks[i].unit];
+    return tracks;
+}
+
+static void layout_frameset_panes(LayoutContext* lycon, ViewBlock* block,
+                                  LayoutContentBox surface) {
+    lam::RecursionGuard nesting(&lycon->depth, MAX_LAYOUT_DEPTH);
+    if (!nesting) return;
+    ScratchScope scratch(&lycon->scratch);
+    size_t row_count, col_count;
+    const FramesetTrack* rows = frameset_size_tracks(&scratch, block->get_attribute("rows"),
+        surface.height, &row_count);
+    const FramesetTrack* cols = frameset_size_tracks(&scratch, block->get_attribute("cols"),
+        surface.width, &col_count);
+    if (!rows || !cols) return;
+
+    size_t row = 0, col = 0;
+    float x = surface.offset_x, y = surface.offset_y;
+    for (DomNode* child = block->as_element()->first_child; child; child = child->next_sibling) {
+        if (!child->is_element()) continue;
+        DomElement* element = child->as_element();
+        NameId tag = element->tag();
+        if (tag != MARKUP_NAME_FRAME && tag != MARKUP_NAME_FRAMESET) continue;
+        if (row >= row_count) {
+            child->view_type = RDT_VIEW_NONE;
+            continue;
+        }
+
+        ViewBlock* pane = lam::view_require_block(set_view(lycon, RDT_VIEW_BLOCK, child));
+        pane->display = {CSS_VALUE_BLOCK, tag == MARKUP_NAME_FRAME ? RDT_DISPLAY_REPLACED : CSS_VALUE_FLOW};
+        float width = cols[col].size, height = rows[row].size;
+        layout_set_view_geometry(pane, x, y, width, height);
+        pane->content_width = width;
+        pane->content_height = height;
+        // A nested frameset owns only its assigned cell. Leaf frames share the
+        // iframe loader's embedded-document lifetime and navigation policies.
+        if (tag == MARKUP_NAME_FRAMESET) {
+            layout_frameset_panes(lycon, pane, {width, height, 0.0f, 0.0f});
+        } else if (width > 0.0f && height > 0.0f) {
+            layout_ensure_iframe_document(lycon, pane, width, height);
+        }
+        x += width;
+        if (++col == col_count) {
+            col = 0;
+            x = surface.offset_x;
+            y += height;
+            row++;
+        }
     }
 }
 
@@ -5812,8 +5948,9 @@ bool layout_node_has_in_flow_inline_content(DomNode* node, bool descend_blocks) 
 
 void prescan_and_layout_floats(LayoutContext* lycon, DomNode* first_child, ViewBlock* parent_block) {
     if (!first_child) return;
+    DomElement* parent = parent_block ? parent_block->as_element() : nullptr;
     bool has_floats = false;
-    for (DomNode* child = first_child; child; child = child->next_sibling) {
+    for (DomNode* child = first_child; child; child = layout_formatting_next_child(parent, child)) {
         if (!child->is_element()) continue;
         DomElement* elem = child->as_element();
         if (elem->float_prelaid()) continue;
@@ -5843,7 +5980,7 @@ void prescan_and_layout_floats(LayoutContext* lycon, DomNode* first_child, ViewB
     float saved_advance_y = lycon->block.advance_y;
     // CSS 2.1 §9.5.1 Rule 6: "The outer top of a floating box may not be higher than
     // appear at or below that block's top edge - they cannot be pre-scanned to y=0.
-    for (DomNode* child = first_child; child; child = child->next_sibling) {
+    for (DomNode* child = first_child; child; child = layout_formatting_next_child(parent, child)) {
         if (!child->is_element()) {
             if (layout_node_has_in_flow_inline_content(child)) break;
             continue;
@@ -6134,6 +6271,14 @@ void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
         block->block()->containment().content_visibility == CSS_VALUE_HIDDEN) {
         return;
     }
+    if (block->tag() == MARKUP_NAME_FRAMESET) {
+        LayoutContentBox surface = layout_content_box(block);
+        if (lycon->run_mode == radiant::RunMode::PerformLayout) layout_frameset_panes(lycon, block, surface);
+        lycon->block.max_width = surface.width;
+        lycon->block.advance_y = surface.height;
+        finalize_block_flow(lycon, block, block->display.outer);
+        return;
+    }
     if (block->is_element()) {
         layout_materialize_pseudo_content(lycon, block, true,
             block->tag() != MARKUP_NAME_BUTTON);
@@ -6239,11 +6384,12 @@ void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
         layout_form_control(lycon, block);
     } else {  // layout block child content
         DomNode *child = nullptr;
+        DomElement* block_elem = block->as_element();
         // MathML's package consumes semantic children directly, before generic
         // flow can flatten scripts or allocate text boxes for inert annotations.
-        if (block->is_element() && !(layout_is_mathml_root(block->as_element()) &&
+        if (block_elem && !(layout_is_mathml_root(block_elem) &&
                 layout_resolved_display(block).inner == CSS_VALUE_MATH)) {
-            child = layout_render_child_list(block->as_element());
+            child = layout_formatting_first_child(block_elem);
         }
         if (!child && lycon->flow_refill &&
             (block->display.inner == CSS_VALUE_FLOW || block->display.inner == CSS_VALUE_FLOW_ROOT))
@@ -6254,7 +6400,6 @@ void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
                 is_table_internal_display(block->display.inner);
             // CSS 2.1 §17.2.1: Before flow layout, check if any children are orphaned
             if ((block->display.inner == CSS_VALUE_FLOW || block->display.inner == CSS_VALUE_FLOW_ROOT) && !is_orphaned_table_internal) {
-                DomElement* block_elem = block->as_element();
                 if (block_elem && wrap_orphaned_table_children(lycon, block_elem)) {
                     // fixup changes the DOM child chain; the retained view chain still describes the pre-fixup tree.
                     child = block_elem->first_child;
@@ -6300,7 +6445,7 @@ void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
                     bool block_only_flow = !rendered_legend;
                     if (block_only_flow && lycon->doc && lycon->doc->incremental_layout) {
                         for (DomNode* flow_child = child; flow_child;
-                             flow_child = flow_child->next_sibling) {
+                             flow_child = layout_formatting_next_child(block_elem, flow_child)) {
                             // only rendered inline content can leave line state;
                             // use the same whitespace decision as layout_flow_node.
                             if (flow_child->is_text() &&
@@ -6341,7 +6486,7 @@ void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
                         }
                         child = rendered_legend
                             ? fieldset_next_flow_child(block, child, rendered_legend)
-                            : child->next_sibling;
+                            : layout_formatting_next_child(block_elem, child);
                         if (!child && lycon->flow_refill)
                             child = layout_refill_flow(lycon, block);
                     } while (child);
@@ -8154,8 +8299,8 @@ void layout_block_content(LayoutContext* lycon, ViewBlock* block, BlockContext *
         ViewBlock* containing_view = layout_percentage_height_containing_block(block);
         bool containing_height_is_auto = layout_percentage_height_is_automatic(block, lycon);
         if (containing_view != immediate_containing_view && !containing_height_is_auto) {
-            // quirks percentages use the selected ancestor's content box,
-            // rather than an auto wrapper's provisional content estimate.
+            // shadow and quirks ancestry can select a different format box
+            // as the percentage basis.
             float basis = containing_view
                 ? layout_containing_block_for_view(containing_view).content_height : lycon->height;
             layout_store_given_axis(lycon, block,

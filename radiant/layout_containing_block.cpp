@@ -206,7 +206,7 @@ static void layout_resolve_percent_offset_axis(PositionProp* position, LayoutAxi
     RadiantInsetSide inset = start ? refs.insets.start : refs.insets.end;
     if (!*inset.has || isnan(*inset.percent)) return;
 
-    *inset.value = *inset.percent * base / 100.0f;
+    *inset.value = inset.resolve(base);
 }
 
 Rect layout_scrollport_rect(ViewBlock* block, float viewport_width, float viewport_height) {

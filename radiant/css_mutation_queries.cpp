@@ -64,12 +64,12 @@ static bool dom_js_simple_selector_mentions_mutation_attribute(
             change->matcher.case_sensitive_attrs = mode ? !sensitive : sensitive;
             bool before = is_class ? dom_class_attribute_has_token(change->before, simple->value,
                 change->matcher.case_sensitive_attrs) :
-                selector_matcher_matches_attribute_value(&change->matcher, change->before, true,
+                selector_matcher_matches_attribute_value(&change->matcher, change->before, change->before.str != nullptr,
                     simple->attribute.value, simple->type, simple->attribute.case_insensitive,
                     simple->attribute.case_sensitive);
             bool after = is_class ? dom_class_attribute_has_token(change->after, simple->value,
                 change->matcher.case_sensitive_attrs) :
-                selector_matcher_matches_attribute_value(&change->matcher, change->after, true,
+                selector_matcher_matches_attribute_value(&change->matcher, change->after, change->after.str != nullptr,
                     simple->attribute.value, simple->type, simple->attribute.case_insensitive,
                     simple->attribute.case_sensitive);
             if (before != after) {
@@ -160,7 +160,7 @@ static bool dom_js_rule_tree_has_match(CssRule* rule,
 bool radiant_css_stylesheet_tree_has_match(CssStylesheet* stylesheet,
                                              RadiantCssRulePredicate predicate,
                                              void* context) {
-    if (!stylesheet || stylesheet->disabled) return false;
+    if (!stylesheet || stylesheet->disabled || !css_stylesheet_has_connected_owner(stylesheet)) return false;
     for (size_t i = 0; i < stylesheet->rule_count; i++) {
         if (dom_js_rule_tree_has_match(stylesheet->rules[i], predicate, context)) {
             return true;
@@ -257,8 +257,7 @@ bool radiant_css_document_has_relational_mutation_attribute_dependency(
 bool radiant_css_document_relational_attribute_match_changes(DomDocument* doc, const char* attribute,
         StrView before, StrView after) {
     if (!doc || !attribute) return true;
-    if (!before.str || !after.str)
-        return radiant_css_document_has_relational_mutation_attribute_dependency(doc, attribute);
+    // the caller distinguishes an unknown old value from an absent attribute.
     AttributeMatchChange change = {};
     change.before = before;
     change.after = after;

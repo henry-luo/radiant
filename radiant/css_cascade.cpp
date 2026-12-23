@@ -21,6 +21,7 @@ static bool cascade_stylesheet_is_active(CssStylesheet* sheet, CssEngine* engine
                                          bool include_import_child = false) {
     // owner media remains live when an associated sheet is retained across attribute changes.
     return sheet && !sheet->disabled && (include_import_child || !sheet->is_import_child) &&
+        css_stylesheet_has_connected_owner(sheet) &&
         (!sheet->media || !*sheet->media || css_evaluate_media_query(engine, sheet->media));
 }
 
@@ -225,7 +226,8 @@ static void apply_rule_to_element(DomElement* element, CssRule* rule,
     if (!element || !rule || !matcher || !pool) return;
     if (rule->type == CSS_RULE_SCOPE) {
         CssScopeApplyContext context = {element, rule, matcher, pool, engine};
-        css_scope_visit_roots(rule, element, matcher, apply_scope_root, &context);
+        css_scope_visit_roots(rule, matcher->projected_slot ? matcher->projected_slot : element,
+                              matcher, apply_scope_root, &context);
         return;
     }
 
@@ -266,8 +268,7 @@ static void apply_rule_to_element(DomElement* element, CssRule* rule,
     if (rule->type != CSS_RULE_STYLE &&
         rule->type != CSS_RULE_NESTED_DECLARATIONS) return;
 
-    CssCascadeScope scope = {scope_proximity,
-        matcher->shadow_tree && matcher->shadow_tree->shadow_host_element() == element};
+    CssCascadeScope scope = {scope_proximity, matcher->encapsulation_order};
     CssSelector* selector = rule->data.style_rule.selector;
     CssSelectorGroup* group = rule->data.style_rule.selector_group;
     if (group && group->selector_count > 0) {
@@ -284,7 +285,8 @@ static void apply_rule_to_element(DomElement* element, CssRule* rule,
                     matcher, candidate);
             }
             MatchResult result;
-            if (!selector_matcher_matches(matcher, candidate, element, &result)) continue;
+            if (!selector_matcher_matches(matcher, candidate, element, &result,
+                                          matcher->projected_slot)) continue;
             if (result.pseudo_element != PSEUDO_ELEMENT_NONE) {
                 if (rule->data.style_rule.declaration_count > 0) {
                     dom_element_apply_pseudo_element_rule(element, rule,
@@ -311,7 +313,8 @@ static void apply_rule_to_element(DomElement* element, CssRule* rule,
         selector->specificity = selector_matcher_calculate_specificity(matcher, selector);
     }
     MatchResult result;
-    if (!selector_matcher_matches(matcher, selector, element, &result)) return;
+    if (!selector_matcher_matches(matcher, selector, element, &result,
+                                  matcher->projected_slot)) return;
     if (rule->data.style_rule.declaration_count == 0) return;
     if (result.pseudo_element != PSEUDO_ELEMENT_NONE) {
         dom_element_apply_pseudo_element_rule(element, rule,
@@ -651,11 +654,23 @@ static uint32_t cascade_rule_index_candidates(CascadeRuleIndex* index, DomElemen
 
 struct CascadeShadowTree {
     SelectorMatcher* matcher;
-    DomElement* previous;
+    DomElement* previous_tree;
+    DomElement* previous_slot;
+    uint32_t previous_order;
 
-    CascadeShadowTree(SelectorMatcher* matcher, DomElement* tree)
-        : matcher(matcher), previous(matcher->shadow_tree) { matcher->shadow_tree = tree; }
-    ~CascadeShadowTree() { matcher->shadow_tree = previous; }
+    CascadeShadowTree(SelectorMatcher* matcher, DomElement* tree,
+                      DomElement* slot = nullptr, uint32_t order = 0)
+        : matcher(matcher), previous_tree(matcher->shadow_tree),
+          previous_slot(matcher->projected_slot), previous_order(matcher->encapsulation_order) {
+        matcher->shadow_tree = tree;
+        matcher->projected_slot = slot;
+        matcher->encapsulation_order = order;
+    }
+    ~CascadeShadowTree() {
+        matcher->shadow_tree = previous_tree;
+        matcher->projected_slot = previous_slot;
+        matcher->encapsulation_order = previous_order;
+    }
 };
 
 static void cascade_collect_shadow_stylesheets(DomElement* root, lam::ArrayList<CssStylesheet*>& sheets) {
@@ -677,16 +692,31 @@ static void apply_stylesheet_rules_to_element(DomElement* element, CssStylesheet
     }
 }
 
-static void apply_shadow_host_rules(DomElement* host, SelectorMatcher* matcher, Pool* pool, CssEngine* engine) {
-    DomElement* tree = host->shadow_root_element();
-    if (!tree) return;
+static void apply_shadow_rules(DomElement* element, DomElement* tree, DomElement* slot,
+                               uint32_t order, SelectorMatcher* matcher, Pool* pool, CssEngine* engine) {
     lam::ArrayList<CssStylesheet*> sheets(MEM_CAT_LAYOUT, 0);
     cascade_collect_shadow_stylesheets(tree, sheets);
     int count = (int)sheets.size(); // INT_CAST_OK: stylesheet count.
-    css_layer_rank_stylesheets(host->doc, sheets.data(), count, engine);
-    // Complete the host's cascade before resolving descendants against it.
-    CascadeShadowTree scope(matcher, tree);
-    apply_stylesheet_rules_to_element(host, sheets.data(), count, matcher, pool, engine);
+    css_layer_rank_stylesheets(element->doc, sheets.data(), count, engine);
+    CascadeShadowTree scope(matcher, tree, slot, order);
+    apply_stylesheet_rules_to_element(element, sheets.data(), count, matcher, pool, engine);
+}
+
+static void apply_shadow_rules_for_element(DomElement* element, SelectorMatcher* matcher,
+                                           Pool* pool, CssEngine* engine) {
+    uint32_t order = 1;
+    // a shadow slot forwards its assigned elements. Only the flattened leaf
+    // receives the ::slotted rules from each tree along its assignment chain.
+    if (!dom_element_is_html_tag(element, MARKUP_NAME_SLOT) || !dom_shadow_root(element)) {
+        for (DomElement* slot = dom_find_assigned_slot(element); slot;
+             slot = dom_find_assigned_slot(slot)) {
+            DomElement* tree = dom_shadow_root(slot);
+            if (tree) apply_shadow_rules(element, tree, slot, order++, matcher, pool, engine);
+        }
+    }
+    if (DomElement* tree = element->shadow_root_element()) {
+        apply_shadow_rules(element, tree, nullptr, order, matcher, pool, engine);
+    }
 }
 
 static void apply_active_rules_to_tree(DomElement* root, CssRule** rules,
@@ -707,7 +737,7 @@ static void apply_active_rules_to_tree(DomElement* root, CssRule** rules,
                 apply_rule_to_element(root, rules[i], matcher, pool, engine);
             }
         }
-        if (include_shadow_hosts) apply_shadow_host_rules(root, matcher, pool, engine);
+        if (include_shadow_hosts) apply_shadow_rules_for_element(root, matcher, pool, engine);
     }
 
     for (DomNode* child = root->first_child; child; child = child->next_sibling) {
@@ -730,7 +760,7 @@ static void apply_stylesheets_reference_to_tree(DomElement* root,
 
     if (!root->is_synthetic() && !root->shadow_host_element()) {
         apply_stylesheet_rules_to_element(root, sheets, sheet_count, matcher, pool, engine, include_import_child);
-        if (include_shadow_hosts) apply_shadow_host_rules(root, matcher, pool, engine);
+        if (include_shadow_hosts) apply_shadow_rules_for_element(root, matcher, pool, engine);
     }
     for (DomNode* child = root->first_child; child; child = child->next_sibling) {
         if (child->is_element()) {
@@ -854,7 +884,7 @@ struct CascadeViewportChange {
     }
 
     bool sheet_changed(CssStylesheet* sheet, size_t depth) const {
-        return sheet && !sheet->disabled &&
+        return sheet && !sheet->disabled && css_stylesheet_has_connected_owner(sheet) &&
             (media_changed(sheet->media) || rules_changed(sheet->rules, sheet->rule_count, depth));
     }
 };
@@ -982,7 +1012,7 @@ void radiant_cascade_styles_for_element_with_matcher(DomElement* element,
     CssStylesheet* defaults = radiant_ua_stylesheet(doc, engine);
     apply_stylesheet_rules_to_element(element, &defaults, 1, matcher, pool, engine);
     apply_stylesheet_rules_to_element(element, sheets, count, matcher, pool, engine);
-    apply_shadow_host_rules(element, matcher, pool, engine);
+    apply_shadow_rules_for_element(element, matcher, pool, engine);
 }
 
 void radiant_cascade_styles_for_element(DomElement* element) {

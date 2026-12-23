@@ -428,7 +428,7 @@ CssFontLoad* radiant_css_font_load_begin(DomDocument* doc, const char* font, siz
     lam::Temp<char> document_base(radiant_document_resource_base(doc, MEM_CAT_FONT));
     for (int i = 0; doc->stylesheets && i < doc->stylesheet_count; i++) {
         CssStylesheet* sheet = doc->stylesheets[i];
-        if (!sheet || sheet->disabled) continue;
+        if (!sheet || sheet->disabled || !css_stylesheet_has_connected_owner(sheet)) continue;
         int count = 0;
         CssFontFaceDescriptor** extracted = css_extract_font_faces(sheet,
             sheet->origin_url ? sheet->origin_url : document_base.get(), pool, &count);

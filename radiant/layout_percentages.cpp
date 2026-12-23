@@ -302,9 +302,17 @@ bool layout_orthogonal_inline_percentage_applies(ViewBlock* block, LayoutAxis ax
         layout_inline_box_is_orthogonal_to_parent(block);
 }
 
+static ViewBlock* layout_percentage_height_parent(ViewBlock* block) {
+    // a shadow fragment or a boxless slot cannot supply a percentage basis.
+    for (ViewElement* parent = layout_render_parent(block); parent;
+         parent = layout_render_parent(parent)) {
+        if (ViewBlock* container = lam::view_as_block(parent)) return container;
+    }
+    return nullptr;
+}
+
 ViewBlock* layout_percentage_height_containing_block(ViewBlock* block) {
-    ViewBlock* containing = block
-        ? layout_nearest_block_ancestor(block->parent_view()) : nullptr;
+    ViewBlock* containing = block ? layout_percentage_height_parent(block) : nullptr;
     if (!block || !dom_element_uses_quirks_css(block->as_element()) ||
         layout_view_is_abs_or_fixed(block) || is_table_internal_display(block->display.inner) ||
         block->display.inner == CSS_VALUE_TABLE_CAPTION) return containing;
@@ -315,7 +323,7 @@ ViewBlock* layout_percentage_height_containing_block(ViewBlock* block) {
            (containing->display.inner == CSS_VALUE_FLOW ||
             containing->display.inner == CSS_VALUE_FLOW_ROOT ||
             containing->display.inner == CSS_VALUE_TABLE)) {
-        containing = layout_nearest_block_ancestor(containing->parent_view());
+        containing = layout_percentage_height_parent(containing);
     }
     return containing;
 }

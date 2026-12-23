@@ -25,24 +25,39 @@ char* radiant_read_resource_file(const char* path, size_t* out_size) {
 }
 
 struct CssResourceCompletion {
-    NetworkResource* resource;
     DomDocument* document;
+    DomNodeRef owner;
     bool loaded = false;
     ~CssResourceCompletion() {
         // completion follows stylesheet publication and runs through the host's pinned task queue.
-        radiant_resource_complete(network_resource_owner(resource, document), loaded);
+        DomNode* node = dom_node_ref_validate(document, owner);
+        if (node) radiant_resource_complete(node->as_element(), loaded);
     }
 };
 
 void process_css_resource(NetworkResource* res, struct DomDocument* doc) {
     if (!res || (res->state != STATE_COMPLETED && res->state != STATE_CACHED) || !doc) return;
     DomElement* owner = network_resource_owner(res, doc);
-    // The requesting link must still belong to this document's cascade at delivery.
-    if (res->owner_node.address && (!owner || !dom_element_is_connected(owner) || dom_shadow_root(owner))) return;
-    CssResourceCompletion completion{res, doc};
+    if (res->owner_node.address && !owner) return;
+    radiant_deliver_link_stylesheet(res, doc, owner, true);
+}
+
+void radiant_deliver_link_stylesheet(NetworkResource* res, DomDocument* doc,
+        DomElement* owner, bool loaded) {
+    // Attachment and href can change while the shared transfer is in flight.
+    if (owner && !radiant_stylesheet_link_requests(owner, res->url)) return;
+    CssResourceCompletion completion{doc, dom_node_ref(owner)};
+    if (!loaded) return;
+
+    CssStylesheet* scoped = radiant_shadow_stylesheet(owner);
+    if (scoped && scoped->origin_url && strcmp(scoped->origin_url, res->url) == 0) {
+        completion.loaded = true;
+        return;
+    }
 
     // the initial loader already parsed prefetched links; deliver completion without a second sheet.
-    for (int i = 0; owner && i < doc->stylesheet_count; i++) {
+    bool document_scope = owner && !dom_shadow_root(owner);
+    for (int i = 0; document_scope && i < doc->stylesheet_count; i++) {
         CssStylesheet* sheet = doc->stylesheets[i];
         if (sheet && sheet->owner_element == owner && !sheet->is_import_child &&
             sheet->origin_url && strcmp(sheet->origin_url, res->url) == 0) {
@@ -101,8 +116,8 @@ void process_css_resource(NetworkResource* res, struct DomDocument* doc) {
         sheet->disabled = owner->has_attribute("disabled") ||
             (title && *title && radiant_html_has_token(owner->get_attribute("rel"), "alternate"));
     }
-    if (!radiant_append_document_stylesheet(doc, sheet)) {
-        log_error("network: failed to add stylesheet to document");
+    if (!radiant_attach_linked_stylesheet(doc, owner, sheet)) {
+        log_error("network: failed to attach linked stylesheet");
         return;
     }
 

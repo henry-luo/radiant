@@ -198,22 +198,22 @@ void UiContext::create_surface(int pixel_width, int pixel_height) {
 
 static void ui_document_set_raster_scale(DomDocument* doc,
                                          float device_scale,
-                                         uint8_t depth);
+                                         int depth);
 
 typedef struct UiRasterScaleWalk {
     float device_scale;
-    uint8_t depth;
+    int depth;
 } UiRasterScaleWalk;
 
 static bool ui_view_set_embedded_raster_scale(View* view, void* context) {
     UiRasterScaleWalk* walk = (UiRasterScaleWalk*)context;
-    if (!view || !walk || walk->depth > MAX_IFRAME_DEPTH) return true;
+    if (!view || !walk || walk->depth > MAX_EMBEDDED_DOCUMENT_DEPTH) return true;
     if (view->is_block()) {
         ViewBlock* block = lam::view_require_block(view);
         if (block->embed && block->embedp()->doc) {
             ui_document_set_raster_scale(block->embedp()->doc,
                                          walk->device_scale,
-                                         (uint8_t)(walk->depth + 1));
+                                         walk->depth + 1);
         }
     }
     return true;
@@ -221,8 +221,8 @@ static bool ui_view_set_embedded_raster_scale(View* view, void* context) {
 
 static void ui_document_set_raster_scale(DomDocument* doc,
                                          float device_scale,
-                                         uint8_t depth) {
-    if (!doc || depth > MAX_IFRAME_DEPTH) return;
+                                         int depth) {
+    if (!doc || depth > MAX_EMBEDDED_DOCUMENT_DEPTH) return;
     float output_scale = doc->viewport.output_scale > 0.0f
         ? doc->viewport.output_scale : 1.0f;
     // RSC7 keeps semantic page zoom out of raster density. Zoom may reflow or
