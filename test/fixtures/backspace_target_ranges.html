@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<button id="set-join">Select a block boundary</button>
+<button id="set-pre">Select a preformatted boundary</button>
+<div id="join" contenteditable="true"><div>é🙂  </div><div>  next</div></div>
+<div id="pre" contenteditable="true"><pre>é🙂  </pre><pre>  next</pre></div>
+<output id="status">Waiting for Backspace</output>
+<script>
+for (const id of ["join", "pre"]) {
+    const editor = document.getElementById(id);
+    document.getElementById("set-" + id).onclick = () => {
+        editor.focus();
+        getSelection().collapse(editor.lastChild.firstChild, 0);
+    };
+    editor.onbeforeinput = event => {
+        event.preventDefault();
+        const range = event.getTargetRanges()[0];
+        const offsets = range ? range.startOffset + ":" + range.endOffset : "no range";
+        document.getElementById("status").textContent = id + " " + event.inputType + " " + offsets;
+    };
+}
+</script>

@@ -370,6 +370,27 @@ static uint32_t target_range_text_byte_len(DomText* text) {
     return text->length > 0 ? (uint32_t)text->length : (uint32_t)strlen(data);
 }
 
+static bool target_range_backspace_join_text(DomText* previous, DomText* current,
+        uint32_t caret_offset, bool trim_space, EditingTargetRange* out) {
+    uint32_t start_offset;
+    uint32_t end_offset = 0;
+    if (trim_space) {
+        // range boundaries use UTF-16 even though whitespace is trimmed from byte spans.
+        uint32_t start_byte = target_range_trim_trailing_space(previous->text ? previous->text : "",
+            target_range_text_byte_len(previous));
+        start_offset = dom_text_utf8_to_utf16(previous, start_byte);
+        // leading collapsible whitespace is ASCII, so its byte count is already in UTF-16 units.
+        end_offset = target_range_leading_space_len(current->text ? current->text : "",
+            target_range_text_byte_len(current));
+    } else {
+        start_offset = dom_text_utf16_length(previous);
+    }
+    if (caret_offset > end_offset) return false;
+    out->start = {static_cast<DomNode*>(previous), start_offset};
+    out->end = {static_cast<DomNode*>(current), end_offset};
+    return true;
+}
+
 static bool target_range_text_line_boundary(DomBoundary caret,
                                             bool forward,
                                             EditingTargetRange* out) {
@@ -616,35 +637,9 @@ static bool target_range_backspace_block_join(DomBoundary caret,
         return false;
     }
 
-    uint32_t start_offset = dom_text_utf16_length(prev_text);
-    uint32_t end_offset = 0;
-    bool direct_text_join =
-        prev_content.direct_text && current_content.direct_text;
-    if (direct_text_join &&
-        prev_block->tag() != MARKUP_NAME_PRE && current_block->tag() != MARKUP_NAME_PRE) {
-        const char* prev_data = prev_text->text ? prev_text->text : "";
-        const char* current_data = text->text ? text->text : "";
-        uint32_t prev_len = prev_text->length > 0
-            ? (uint32_t)prev_text->length
-            : (uint32_t)strlen(prev_data);
-        uint32_t current_len = text->length > 0
-            ? (uint32_t)text->length
-            : (uint32_t)strlen(current_data);
-        start_offset = target_range_trim_trailing_space(prev_data, prev_len);
-        end_offset = target_range_leading_space_len(current_data, current_len);
-        if (caret.offset > end_offset) return false;
-    } else if (!direct_text_join) {
-        if (caret.offset != 0) return false;
-    } else if (caret.offset != 0) {
-        return false;
-    }
-
-    out[0].start = {
-        static_cast<DomNode*>(prev_text),
-        start_offset
-    };
-    out[0].end = { static_cast<DomNode*>(text), end_offset };
-    return true;
+    bool trim_space = prev_content.direct_text && current_content.direct_text &&
+        prev_block->tag() != MARKUP_NAME_PRE && current_block->tag() != MARKUP_NAME_PRE;
+    return target_range_backspace_join_text(prev_text, text, caret.offset, trim_space, out);
 }
 
 static bool target_range_backspace_inline_fragment_block_join(
@@ -790,21 +785,8 @@ static bool target_range_backspace_child_block_parent_join(
         return false;
     }
 
-    const char* prev_data = prev_text->text ? prev_text->text : "";
-    const char* current_data = text->text ? text->text : "";
-    uint32_t prev_len = target_range_text_byte_len(prev_text);
-    uint32_t current_len = target_range_text_byte_len(text);
-    uint32_t start_offset = prev_len;
-    uint32_t end_offset = 0;
-    if (prev_block->tag() != MARKUP_NAME_PRE && parent->tag() != MARKUP_NAME_PRE) {
-        start_offset = target_range_trim_trailing_space(prev_data, prev_len);
-        end_offset = target_range_leading_space_len(current_data, current_len);
-    }
-    if (caret.offset > end_offset) return false;
-
-    out[0].start = { static_cast<DomNode*>(prev_text), start_offset };
-    out[0].end = { static_cast<DomNode*>(text), end_offset };
-    return true;
+    bool trim_space = prev_block->tag() != MARKUP_NAME_PRE && parent->tag() != MARKUP_NAME_PRE;
+    return target_range_backspace_join_text(prev_text, text, caret.offset, trim_space, out);
 }
 
 static bool target_range_backspace_parent_text_child_block_join(
@@ -825,21 +807,8 @@ static bool target_range_backspace_parent_text_child_block_join(
         : nullptr;
     if (!parent || !target_range_is_join_block_tag(parent->tag())) return false;
 
-    const char* prev_data = prev_text->text ? prev_text->text : "";
-    const char* current_data = text->text ? text->text : "";
-    uint32_t prev_len = target_range_text_byte_len(prev_text);
-    uint32_t current_len = target_range_text_byte_len(text);
-    uint32_t start_offset = prev_len;
-    uint32_t end_offset = 0;
-    if (parent->tag() != MARKUP_NAME_PRE && current_block->tag() != MARKUP_NAME_PRE) {
-        start_offset = target_range_trim_trailing_space(prev_data, prev_len);
-        end_offset = target_range_leading_space_len(current_data, current_len);
-    }
-    if (caret.offset > end_offset) return false;
-
-    out[0].start = { static_cast<DomNode*>(prev_text), start_offset };
-    out[0].end = { static_cast<DomNode*>(text), end_offset };
-    return true;
+    bool trim_space = parent->tag() != MARKUP_NAME_PRE && current_block->tag() != MARKUP_NAME_PRE;
+    return target_range_backspace_join_text(prev_text, text, caret.offset, trim_space, out);
 }
 
 static bool target_range_backspace_nested_list_unwrap(DomBoundary caret,
@@ -939,17 +908,7 @@ static bool target_range_backspace_table_cross_row_join(DomBoundary caret,
         return false;
     }
 
-    const char* prev_data = prev_text->text ? prev_text->text : "";
-    const char* current_data = text->text ? text->text : "";
-    uint32_t prev_len = target_range_text_byte_len(prev_text);
-    uint32_t current_len = target_range_text_byte_len(text);
-    uint32_t start_offset = target_range_trim_trailing_space(prev_data, prev_len);
-    uint32_t end_offset = target_range_leading_space_len(current_data, current_len);
-    if (caret.offset > end_offset) return false;
-
-    out[0].start = { static_cast<DomNode*>(prev_text), start_offset };
-    out[0].end = { static_cast<DomNode*>(text), end_offset };
-    return true;
+    return target_range_backspace_join_text(prev_text, text, caret.offset, true, out);
 }
 
 uint32_t editing_compute_target_ranges(DocState* state,

@@ -219,19 +219,9 @@ static CanvasRegistry* canvas_registry_for_document(DomDocument* document,
     if (!document) return nullptr;
     CanvasRegistry* registry = (CanvasRegistry*)document->services.canvas_registry;
     if (registry || !create) return registry;
-    // the document takes ownership once its resource hook is registered
-    MemContext* context = (MemContext*)document->services.mem_ctx;
-    Pool* pool = mem_pool_create(context ? context : mem_context_process(MEM_ROLE_RENDER),
-                                 MEM_ROLE_RENDER, "canvas.registry");
-    if (!pool) return nullptr;
-    registry = (CanvasRegistry*)pool_calloc(pool, sizeof(CanvasRegistry));
-    if (!registry || !dom_document_add_resource(document, registry, canvas_registry_destroy)) {
-        mem_pool_destroy(pool);
-        return nullptr;
-    }
-    registry->pool = lam::own(pool);
-    registry->document = lam::up(document);
-    document->services.canvas_registry = registry;
+    registry = render_document_registry_create<CanvasRegistry>(
+        document, "canvas.registry", canvas_registry_destroy);
+    if (registry) document->services.canvas_registry = registry;
     return registry;
 }
 

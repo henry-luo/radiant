@@ -656,8 +656,7 @@ static void apply_css_filter_step(ScratchArena* sa, ImageSurface* surface, Filte
             uint32_t* shadow_px = scope.array<uint32_t>((size_t)ew * (size_t)eh);
             if (!shadow_px) { ds_func = ds_func->next; continue; }
 
-            // Fill shadow buffer in premultiplied ABGR. The filter result is
-            // composited back with render_composite_source_over_premul().
+            // The shadow filter produces premultiplied ABGR for compositing.
             for (int row = 0; row < eh; row++) {
                 for (int col = 0; col < ew; col++) {
                     uint32_t ep = pixels[(top + row) * pitch + (left + col)];

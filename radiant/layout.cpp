@@ -3920,9 +3920,19 @@ static bool view_is_wrapped_continuation(View* view, int line_number) {
     return has_prior && has_current;
 }
 
-static bool inline_fragment_has_inline_parent(const View* fragment) {
-    return fragment && fragment->parent && fragment->parent->is_element() &&
-        fragment->parent->as_element()->view_type == RDT_VIEW_INLINE;
+static void align_line_by_offset(LayoutContext* lycon, View* fragment, float offset,
+                                 bool is_wrapped_continuation) {
+    if (!is_wrapped_continuation) {
+        // a nested start must move earlier fragments on the same line as well.
+        layout_shift_preceding_inline_line_views(lycon, fragment, offset);
+    }
+    const DomNode* parent = fragment ? fragment->parent.get() : nullptr;
+    if (is_wrapped_continuation || (parent && parent->is_element() &&
+        parent->as_element()->view_type == RDT_VIEW_INLINE)) {
+        align_inline_line_from_fragment(lycon, offset, fragment);
+    } else {
+        view_line_align(lycon, offset, fragment);
+    }
 }
 
 static void rtl_initial_letter_line_metrics(View* view, int line_number,
@@ -4387,19 +4397,7 @@ void line_align(LayoutContext* lycon) {
         if ((text_align == CSS_VALUE_CENTER || text_align == CSS_VALUE_RIGHT) &&
             (offset > 0 || (is_rtl && offset < 0 && !vertical_out_of_flow_line))) {
             lycon->line.static_inline_alignment_offset_x = offset;
-            if (is_wrapped_continuation) {
-                align_inline_line_from_fragment(lycon, offset, view);
-            } else {
-                // CSS 2.1 §16.2: A nested start fragment must carry alignment
-                // through its enclosing inlines to later sibling content.
-                layout_shift_preceding_inline_line_views(
-                    lycon, view, offset);
-                if (inline_fragment_has_inline_parent(view)) {
-                    align_inline_line_from_fragment(lycon, offset, view);
-                } else {
-                    view_line_align(lycon, offset, view);
-                }
-            }
+            align_line_by_offset(lycon, view, offset, is_wrapped_continuation);
             return;
         }
 
@@ -4411,20 +4409,7 @@ void line_align(LayoutContext* lycon) {
                     if (is_rtl) {
                         float offset = available_width - line_width;
                         if (offset > 0) {
-                            // CSS 2.1 §16.2: For wrapped text nodes, only shift rects
-                            if (is_wrapped_continuation) {
-                                align_inline_line_from_fragment(lycon, offset, view);
-                            } else {
-                                // CSS 2.1 §16.2: Align the full line after the
-                                // nested start fragment, not just that subtree.
-                                layout_shift_preceding_inline_line_views(
-                                    lycon, view, offset);
-                                if (inline_fragment_has_inline_parent(view)) {
-                                    align_inline_line_from_fragment(lycon, offset, view);
-                                } else {
-                                    view_line_align(lycon, offset, view);
-                                }
-                            }
+                            align_line_by_offset(lycon, view, offset, is_wrapped_continuation);
                         }
                     }
                     return;

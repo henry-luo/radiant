@@ -138,18 +138,9 @@ static void paint_layer_registry_destroy(DomDocumentResourceData* data) {
 static PaintLayerRegistry* paint_layer_registry_for_document(DomDocument* document) {
     PaintLayerRegistry* registry = (PaintLayerRegistry*)document->services.paint_layer_registry;
     if (registry) return registry;
-    MemContext* context = (MemContext*)document->services.mem_ctx;
-    Pool* pool = mem_pool_create(context ? context : mem_context_process(MEM_ROLE_RENDER),
-                                 MEM_ROLE_RENDER, "paint_layer.registry");
-    if (!pool) return nullptr;
-    registry = (PaintLayerRegistry*)pool_calloc(pool, sizeof(PaintLayerRegistry));
-    if (!registry || !dom_document_add_resource(document, registry, paint_layer_registry_destroy)) {
-        mem_pool_destroy(pool);
-        return nullptr;
-    }
-    registry->pool = lam::own(pool);
-    registry->document = lam::up(document);
-    document->services.paint_layer_registry = registry;
+    registry = render_document_registry_create<PaintLayerRegistry>(
+        document, "paint_layer.registry", paint_layer_registry_destroy);
+    if (registry) document->services.paint_layer_registry = registry;
     return registry;
 }
 

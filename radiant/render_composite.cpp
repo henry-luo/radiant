@@ -428,19 +428,3 @@ void render_composite_blend_surface(ImageSurface* surface, const uint32_t* backd
     render_composite_apply_region(surface, backdrop, x0, y0, width, height,
                                   RENDER_COMPOSITE_REGION_BLEND, blend_mode, 255);
 }
-
-void render_composite_source_over_premul(ImageSurface* surface, const uint32_t* backdrop,
-                                         int x0, int y0, int width, int height, uint8_t opacity) {
-    render_composite_apply_region(surface, backdrop, x0, y0, width, height,
-                                  RENDER_COMPOSITE_REGION_PREMULTIPLIED,
-                                  CSS_VALUE_NORMAL, opacity);
-}
-
-void render_composite_opacity(ImageSurface* surface, const uint32_t* backdrop,
-                              int x0, int y0, int width, int height,
-                              float opacity) {
-    int opacity_i = (int)(opacity * 255.0f + 0.5f);
-    render_composite_apply_region(surface, backdrop, x0, y0, width, height,
-                                  RENDER_COMPOSITE_REGION_OPACITY, CSS_VALUE_NORMAL,
-                                  clamp_byte(opacity_i));
-}

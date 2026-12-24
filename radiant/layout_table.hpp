@@ -3,7 +3,10 @@
 #include "scale.hpp"
 struct DomElement;
 struct CollapsedBorder;
+struct LayoutContext;
+struct TableMetadata;
 struct ViewTable;
+struct ViewTableCell;
 struct ViewTableRowGroup;
 struct ViewBlock;
 struct ViewElement;
@@ -91,6 +94,9 @@ LayoutTableBorderGrid layout_table_border_grid_create(ScratchScope* scope,
     DomElement* table, int rows, int columns);
 CollapsedBorder layout_table_collapsed_edge(const LayoutTableBorderGrid& grid,
     const LayoutTableAxis& axis, int row, int column);
+CollapsedBorder* layout_table_cell_resolved_border(ViewTableCell* cell, int side);
+void layout_table_resolve_collapsed_borders(LayoutContext* context, ViewTable* table,
+    TableMetadata* metadata);
 
 // shared top/middle/bottom placement; valign uses TableCellProp::CELL_VALIGN_*.
 float layout_table_cell_vertical_align_target(int valign, float content_area_height,

@@ -472,17 +472,6 @@ static float get_svg_number_attr(Element* elem, const char* name, float fallback
 
 
 
-static void svg_preserve_aspect_alignment(const char* value,
-                                          float* align_x, float* align_y) {
-    *align_x = 0.5f;
-    *align_y = 0.5f;
-    if (!value) return;
-    if (strstr(value, "xMin")) *align_x = 0.0f;
-    else if (strstr(value, "xMax")) *align_x = 1.0f;
-    if (strstr(value, "YMin")) *align_y = 0.0f;
-    else if (strstr(value, "YMax")) *align_y = 1.0f;
-}
-
 struct SvgStyleProperty {
     const char* name;
     const char* value;
@@ -1350,51 +1339,6 @@ static Element* get_child_element_at(Element* parent, int index) {
     Item child = parent->items[index];
     if (get_type_id(child) != LMD_TYPE_ELEMENT) return nullptr;
     return child.element;
-}
-
-// ============================================================================
-// SVG ViewBox Parsing
-// ============================================================================
-
-SvgViewBox svg_parse_viewbox(const char* viewbox_attr) {
-    SvgViewBox vb = {0, 0, 0, 0, false};
-    if (!viewbox_attr || !*viewbox_attr) return vb;
-
-    float values[4];
-    const char* end = nullptr;
-    // reject malformed and negative extents; zero remains a valid disabled viewport.
-    if (str_parse_float_list(viewbox_attr, ", \t\n\r\f\v", values, 4, &end) == 4 &&
-        end && !*str_skip_ascii_space(end) && isfinite(values[0]) && isfinite(values[1]) &&
-        isfinite(values[2]) && isfinite(values[3]) && values[2] >= 0 && values[3] >= 0) {
-        vb.min_x = values[0];
-        vb.min_y = values[1];
-        vb.width = values[2];
-        vb.height = values[3];
-        vb.has_viewbox = true;
-    }
-
-    return vb;
-}
-
-RdtMatrix svg_viewbox_transform(const SvgViewBox* viewbox, float width, float height,
-    const char* preserve_aspect_ratio) {
-    RdtMatrix matrix = rdt_matrix_identity();
-    if (!viewbox || !viewbox->has_viewbox || viewbox->width <= 0.0f || viewbox->height <= 0.0f) return matrix;
-    float sx = width / viewbox->width;
-    float sy = height / viewbox->height;
-    float x = 0.0f, y = 0.0f;
-    if (!preserve_aspect_ratio || !strstr(preserve_aspect_ratio, "none")) {
-        float scale = preserve_aspect_ratio && strstr(preserve_aspect_ratio, "slice")
-            ? fmaxf(sx, sy) : fminf(sx, sy);
-        float align_x, align_y;
-        svg_preserve_aspect_alignment(preserve_aspect_ratio, &align_x, &align_y);
-        x = (width - viewbox->width * scale) * align_x;
-        y = (height - viewbox->height * scale) * align_y;
-        sx = sy = scale;
-    }
-    matrix.e11 = sx; matrix.e22 = sy;
-    matrix.e13 = x - viewbox->min_x * sx; matrix.e23 = y - viewbox->min_y * sy;
-    return matrix;
 }
 
 // ============================================================================
@@ -8583,19 +8527,9 @@ static SvgLayerRegistry* svg_layer_registry_for_document(DomDocument* document) 
     if (!document) return nullptr;
     SvgLayerRegistry* registry = (SvgLayerRegistry*)document->services.svg_layer_registry;
     if (registry) return registry;
-    // the document takes ownership once its resource hook is registered
-    MemContext* context = (MemContext*)document->services.mem_ctx;
-    Pool* pool = mem_pool_create(context ? context : mem_context_process(MEM_ROLE_RENDER),
-                                 MEM_ROLE_RENDER, "svg_layer.registry");
-    if (!pool) return nullptr;
-    registry = (SvgLayerRegistry*)pool_calloc(pool, sizeof(SvgLayerRegistry));
-    if (!registry || !dom_document_add_resource(document, registry, svg_layer_registry_destroy)) {
-        mem_pool_destroy(pool);
-        return nullptr;
-    }
-    registry->pool = lam::own(pool);
-    registry->document = lam::up(document);
-    document->services.svg_layer_registry = registry;
+    registry = render_document_registry_create<SvgLayerRegistry>(
+        document, "svg_layer.registry", svg_layer_registry_destroy);
+    if (registry) document->services.svg_layer_registry = registry;
     return registry;
 }
 

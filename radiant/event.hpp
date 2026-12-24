@@ -3950,33 +3950,11 @@ bool form_control_is_dropdown_open(DocState* state, View* view);
 // ============================================================================
 
 /**
- * Extract text content from a view (recursively)
- * @param view The view to extract text from
- * @param arena Arena allocator for output string
- * @return Extracted text, or NULL if no text
- */
-char* extract_text_from_view(View* view, Arena* arena);
-
-/**
- * Extract HTML fragment from a view (recursively)
- * @param view The view to extract HTML from
- * @param arena Arena allocator for output string
- * @return Extracted HTML, or NULL if no content
- */
-char* extract_html_from_view(View* view, Arena* arena);
-
-/**
  * Extract the canonical StateStore editing selection as plain text / HTML.
  * These do not fall back to caret/selection projection caches.
  */
 char* state_store_extract_selection_text(DocState* state, Arena* arena, size_t* length = nullptr);
 char* state_store_extract_selection_html(DocState* state, Arena* arena);
-
-/**
- * Compatibility aliases for the canonical StateStore extractors above.
- */
-char* extract_selected_text(DocState* state, Arena* arena);
-char* extract_selected_html(DocState* state, Arena* arena);
 
 /**
  * Copy text to system clipboard
@@ -3989,12 +3967,6 @@ void clipboard_copy_text(const char* text);
  * @return Clipboard text (pointer valid until next GLFW call), or NULL
  */
 const char* clipboard_get_text();
-
-/**
- * Copy HTML to system clipboard (sets both text/html and text/plain)
- * @param html The HTML fragment to copy
- */
-void clipboard_copy_html(const char* html);
 
 /**
  * Copy HTML plus its plain-text fallback to the clipboard.

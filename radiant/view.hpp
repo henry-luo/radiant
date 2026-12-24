@@ -3147,13 +3147,6 @@ typedef struct ViewTable : ViewBlock {
     template <typename Fn> void each_column_source(Fn fn);
     template <typename Predicate> ViewTableCell* find_cell(Predicate predicate);
 
-    // Get first cell when table acts as its own row (is_annoy_tr)
-    // Returns nullptr if table doesn't act as a row
-    ViewTableCell* first_direct_cell();
-
-    // Get next cell when table acts as its own row
-    ViewTableCell* next_direct_cell(ViewTableCell* current);
-
     // Check if table acts as its own tbody
     inline bool acts_as_tbody() {
         const TableProp* prop = table_storage();

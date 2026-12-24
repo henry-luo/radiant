@@ -666,7 +666,6 @@ void layout_form_control(LayoutContext* lycon, ViewBlock* block);
 float layout_text_input_content_width(LayoutContext* lycon, ViewBlock* block,
                                       FormControlProp* form, FontProp* font);
 float form_control_em_size(LayoutContext* lycon, ViewBlock* block, float em);
-bool form_input_uses_fixed_intrinsic_size(const FormControlProp* form);
 float form_button_flow_content_intrinsic_width(LayoutContext* lycon, ViewBlock* block);
 inline bool layout_form_control_is_button(const DomElement* element) {
     const FormControlProp* form = element ? element->form_control() : nullptr;
@@ -4713,11 +4712,6 @@ FloatAvailableSpace block_context_space_at_y(BlockContext* ctx, float y, float h
 // Float-avoidance and positioned static placement share this boundary rule.
 float block_context_next_float_boundary(BlockContext* ctx, float y);
 
-/**
- * Find the lowest Y where a given width is available
- * @param element_height Height of the element to place (queries full height range for floats)
- */
-float block_context_find_y_for_width(BlockContext* ctx, float required_width, float min_y, float element_height = 1.0f);
 float find_line_y_for_width_with_floats(BlockContext* bfc, BlockContext* block_ctx,
     Linebox* line, float required_width, float min_local_y, float query_height);
 
@@ -5257,6 +5251,8 @@ struct LayoutLogicalSides {
 
 CssDeclaration* layout_cascaded_style_declaration(StyleTree* style, CssPropertyCode property,
     const LayoutLogicalSides& sides);
+// shorthand, physical sides, then logical block and inline components.
+const CssPropertyCode* layout_box_component_family(CssPropertyCode property);
 const CssValue* layout_box_component_value(const CssValue* value, CssPropertyCode source,
     CssBoxSide side, const LayoutLogicalSides& sides);
 // borrowed from the caller's computed-value scratch or selected style owner (D5.5.1).
@@ -5265,6 +5261,7 @@ const CssValue* layout_resolve_box_component_value(LayoutContext* context, DomEl
 bool layout_compute_scroll_keyword_axes(LayoutContext* context, StyleTree* style,
     bool vertical, bool overscroll, CssEnum inherited_x, CssEnum inherited_y,
     CssEnum* x, CssEnum* y);
+void layout_resolve_scroll_styles(DomElement* element, LayoutContext* context, ViewBlock* block);
 
 struct LayoutLogicalProperty {
     bool valid;

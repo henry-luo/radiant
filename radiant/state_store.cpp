@@ -8641,53 +8641,6 @@ View* focus_get_visible(DocState* state) {
 
 #include "lib/strbuf.h"
 
-static void append_view_text_rects(StrBuf* sb, ViewText* text, bool escape_html) {
-    const char* text_data = (const char*)text->text_data();
-    if (!text_data) return;
-
-    for (TextRect* rect = text->rect; rect; rect = rect->next) {
-        if (rect->length <= 0) continue;
-        const char* content = text_data + rect->start_index;
-        if (escape_html) {
-            escape_append(sb, content, (size_t)rect->length,
-                ESCAPE_RULES_HTML_TEXT, ESCAPE_RULES_HTML_TEXT_COUNT, ESCAPE_CTRL_NONE);
-        } else {
-            strbuf_append_str_n(sb, content, rect->length);
-        }
-    }
-}
-
-typedef struct StateStoreTextExtraction {
-    View* root;
-    StrBuf* output;
-} StateStoreTextExtraction;
-
-static bool extract_text_visitor(View* view, bool entering, void* context) {
-    StateStoreTextExtraction* extraction = (StateStoreTextExtraction*)context;
-    if (entering && view->view_type == RDT_VIEW_TEXT) {
-        ViewText* text = lam::view_require_text(view);
-        append_view_text_rects(extraction->output, text, false);
-    }
-    if (!entering && view != extraction->root && view->is_block()) {
-        // Add space or newline between block-level elements.
-        strbuf_append_char(extraction->output, '\n');
-    }
-    return true;
-}
-
-char* extract_text_from_view(View* view, Arena* arena) {
-    if (!view || !arena) return NULL;
-
-    StrBuf* sb = strbuf_new();
-    if (!sb) return NULL;
-
-    StateStoreTextExtraction extraction = {view, sb};
-    view_geometry_walk_tree(view, extract_text_visitor, &extraction);
-    char* result = sb->length > 0 ? arena_strdup(arena, sb->str) : NULL;
-    strbuf_free(sb);
-    return result;
-}
-
 static bool clipboard_inline_tag(const char* tag) {
     if (!tag) return false;
     return strcmp(tag, "strong") == 0 || strcmp(tag, "b") == 0 ||
@@ -8813,48 +8766,6 @@ static char* extract_dom_range_to_arena(DomRange* range, Arena* arena,
     return result;
 }
 
-/**
- * Helper: recursively extract HTML from view tree
- */
-static bool extract_html_visitor(View* view, bool entering, void* context) {
-    StrBuf* sb = (StrBuf*)context;
-    if (entering && view->view_type == RDT_VIEW_TEXT) {
-        ViewText* text = lam::view_require_text(view);
-        append_view_text_rects(sb, text, true);
-    } else if (entering && view->is_element()) {
-        ViewElement* element = lam::view_require_element(view);
-
-        // Opening tag
-        const char* tag_name = element->tag_name();
-        if (tag_name) {
-            strbuf_append_all(sb, 2, "<", tag_name);
-            // TODO: add attributes if needed
-            strbuf_append_char(sb, '>');
-        }
-
-    } else if (!entering && view->is_element()) {
-        ViewElement* element = lam::view_require_element(view);
-        const char* tag_name = element->tag_name();
-        if (tag_name) {
-            strbuf_append_all(sb, 2, "</", tag_name);
-            strbuf_append_char(sb, '>');
-        }
-    }
-    return true;
-}
-
-char* extract_html_from_view(View* view, Arena* arena) {
-    if (!view || !arena) return NULL;
-
-    StrBuf* sb = strbuf_new_cap(4096);
-    if (!sb) return NULL;
-
-    view_geometry_walk_tree(view, extract_html_visitor, sb);
-    char* result = sb->length > 0 ? arena_strdup(arena, sb->str) : NULL;
-    strbuf_free(sb);
-    return result;
-}
-
 static char* extract_dom_range_html_to_arena(DomRange* range, Arena* arena) {
     return extract_dom_range_to_arena(range, arena, append_selected_text_html);
 }
@@ -8924,14 +8835,6 @@ char* state_store_extract_selection_html(DocState* state, Arena* arena) {
     return NULL;
 }
 
-char* extract_selected_text(DocState* state, Arena* arena) {
-    return state_store_extract_selection_text(state, arena);
-}
-
-char* extract_selected_html(DocState* state, Arena* arena) {
-    return state_store_extract_selection_html(state, arena);
-}
-
 // Clipboard helpers — delegate to the canonical Radiant ClipboardStore
 // (see radiant/clipboard.hpp). The store mirrors writes to the OS
 // pasteboard via its installed backend; for headless / test builds the
@@ -8972,15 +8875,6 @@ void clipboard_copy_text(const char* text) {
 const char* clipboard_get_text() {
     const char* s = clipboard_platform_read();
     return s ? s : clipboard_store_read_text();
-}
-
-void clipboard_copy_html(const char* html) {
-    if (!html) return;
-    // Write both representations so paste handlers that ask for text/html
-    // get rich content and plain-text consumers still see something useful.
-    clipboard_store_write_html(html, html);
-    clipboard_platform_mirror(html);
-    log_debug("clipboard_copy_html: wrote text/html (%zu bytes) + text/plain mirror", strlen(html));
 }
 
 void clipboard_copy_rich(const char* html, const char* plain_text) {

@@ -1509,52 +1509,6 @@ static void collect_stylesheets_in_document_order(Element* elem, DomElement* dom
     }
 }
 
-// collect live DOM <style> elements after script mutations.
-void collect_inline_styles_from_dom(DomElement* elem, CssEngine* engine, const char* base_path, Pool* pool,
-                                    CssStylesheet*** stylesheets, int* count,
-                                    int* capacity, int depth = 0) {
-    if (!elem || !engine || !pool || !stylesheets || !count || !capacity) return;
-    if (depth > MAX_RADIANT_CSS_TREE_DEPTH || dom_element_is_html_tag(elem, MARKUP_NAME_TEMPLATE)) return;
-
-    // Check if this is a <style> element
-    if (elem->tag_name() && str_icmp_cstr(elem->tag_name(), "style") == 0) {
-        size_t text_count = 0;
-        DomNode* child = elem->first_child;
-        while (child) {
-            if (child->node_type == DOM_NODE_TEXT) {
-                DomText* text_node = lam::dom_require_text(child);
-                if (text_node->text && text_node->length > 0) text_count++;
-            }
-            child = child->next_sibling;
-        }
-        InlineStyleTextChunk* chunks = text_count
-            ? (InlineStyleTextChunk*)pool_alloc(pool,
-                text_count * sizeof(InlineStyleTextChunk)) : nullptr;
-        if (chunks || text_count == 0) {
-            size_t chunk_count = 0;
-            for (child = elem->first_child; child; child = child->next_sibling) {
-                if (child->node_type != DOM_NODE_TEXT) continue;
-                DomText* text_node = lam::dom_require_text(child);
-                if (text_node->text && text_node->length > 0) {
-                    chunks[chunk_count++] = {text_node->text, text_node->length};
-                }
-            }
-            parse_inline_style_chunks(engine, chunks, chunk_count, elem, base_path,
-                pool, stylesheets, count, capacity);
-        }
-    }
-
-    // Recursively process children
-    DomNode* child = elem->first_child;
-    while (child) {
-        if (child->node_type == DOM_NODE_ELEMENT) {
-            collect_inline_styles_from_dom(lam::dom_require_element(child), engine, base_path,
-                                           pool, stylesheets, count, capacity, depth + 1);
-        }
-        child = child->next_sibling;
-    }
-}
-
 // collect linked and inline document stylesheets in source order.
 CssStylesheet** extract_and_collect_css(Element* html_root, DomElement* dom_root,
                                         CssEngine* engine, const char* base_path, Pool* pool,
