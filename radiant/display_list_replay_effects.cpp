@@ -1,27 +1,6 @@
 #include "render.hpp"
 #include <string.h>
 
-static Bound dl_replay_clip_at_offset(const Bound* clip, const ImageSurface* surface,
-                                      float offset_x, float offset_y) {
-    float max_w = surface ? (float)surface->width : 0.0f;
-    float max_h = surface ? (float)surface->height : 0.0f;
-    Bound bound = {};
-    if (!clip) {
-        bound.right = max_w;
-        bound.bottom = max_h;
-        return bound;
-    }
-    bound.left = clip->left - offset_x;
-    if (bound.left < 0.0f) bound.left = 0.0f;
-    bound.top = clip->top - offset_y;
-    if (bound.top < 0.0f) bound.top = 0.0f;
-    bound.right = clip->right - offset_x;
-    if (bound.right > max_w) bound.right = max_w;
-    bound.bottom = clip->bottom - offset_y;
-    if (bound.bottom > max_h) bound.bottom = max_h;
-    return bound;
-}
-
 void dl_replay_offset_clip_params(int clip_type, const float* source, float* destination,
                                   float offset_x, float offset_y) {
     if (!source || !destination) return;

@@ -288,14 +288,6 @@ bool paint_op_has_flags(PaintOp op, unsigned flags) {
     return descriptor && (descriptor->flags & flags) == flags;
 }
 
-bool paint_list_has_op_flags(const PaintList* pl, unsigned flags) {
-    if (!pl) return false;
-    for (int i = 0; i < pl->item_count(); i++) {
-        if (paint_op_has_flags(pl->data()[i].op, flags)) return true;
-    }
-    return false;
-}
-
 static bool paint_ir_validation_fail_at(PaintIrValidationResult* result, int index,
                                         const char* message,
                                         const PaintIrValidationStack* stack) {
@@ -496,11 +488,6 @@ bool paint_ir_validate(const PaintList* pl, PaintIrValidationResult* result) {
         case PAINT_DRAW_GLYPH:
             if (!render_glyph_bitmap_has_ink(&cmd->draw_glyph.bitmap)) {
                 return fail("glyph payload is invalid");
-            }
-            break;
-        case PAINT_DRAW_PICTURE:
-            if (!cmd->draw_picture.picture) {
-                return fail("picture payload is invalid");
             }
             break;
         case PAINT_VIDEO_PLACEHOLDER:
@@ -855,16 +842,6 @@ void paint_draw_glyph(PaintList* pl, GlyphBitmap* bitmap, int x, int y,
     paint_assign_optional_transform(&cmd->draw_glyph.has_transform,
                                     &cmd->draw_glyph.transform, transform);
     cmd->draw_glyph.resource_generation = resource_generation;
-}
-
-void paint_draw_picture(PaintList* pl, RdtPicture* picture,
-                        uint8_t opacity, const RdtMatrix* transform) {
-    PaintCmd* cmd = paint_alloc_cmd(pl, PAINT_DRAW_PICTURE);
-    if (!cmd) return;
-    cmd->draw_picture.picture = lam::counted(picture);
-    cmd->draw_picture.opacity = opacity;
-    paint_assign_optional_transform(&cmd->draw_picture.has_transform,
-                                    &cmd->draw_picture.transform, transform);
 }
 
 void paint_video_placeholder(PaintList* pl, struct RdtVideo* video,
@@ -1273,7 +1250,6 @@ static void paint_raster_transform_command(PaintCmd* cmd, const RdtMatrix* trans
     case PAINT_DRAW_IMAGE: paint_raster_concat_transform(&cmd->draw_image, transform); break;
     case PAINT_DRAW_IMAGE_RESOURCE: paint_raster_concat_transform(&cmd->draw_image_resource, transform); break;
     case PAINT_DRAW_GLYPH: paint_raster_concat_transform(&cmd->draw_glyph, transform); break;
-    case PAINT_DRAW_PICTURE: paint_raster_concat_transform(&cmd->draw_picture, transform); break;
     case PAINT_PUSH_CLIP: paint_raster_concat_transform(&cmd->push_clip, transform); break;
     case PAINT_GLYPH_RUN:
         if (!cmd->glyph_run.has_transform && rdt_matrix_is_scale_translation(transform) &&
@@ -1442,12 +1418,6 @@ static void paint_ir_lower_raster_internal(const PaintList* pl, DisplayList* dl,
                           paint_optional_clip(p->has_clip, &p->clip),
                           paint_optional_transform(p->has_transform, &p->transform),
                           p->resource_generation);
-            break;
-        }
-        case PAINT_DRAW_PICTURE: {
-            const PaintDrawPicture* p = &cmd->draw_picture;
-            dl_draw_picture(dl, p->picture, p->opacity,
-                            paint_optional_transform(p->has_transform, &p->transform));
             break;
         }
         case PAINT_VIDEO_PLACEHOLDER: {

@@ -1,0 +1,288 @@
+#include "test/radiant_render_test_utils.hpp"
+#include "radiant/radiant.hpp"
+#include "radiant/layout.hpp"
+#include "radiant/tagged.hpp"
+#include "radiant/render_metrics.hpp"
+#include "lib/memtrack.h"
+#include "lib/file.h"
+#include "lambda/io/image_io.h"
+
+class RenderFrameTest : public ::testing::Test {
+protected:
+    RenderExportSession session = {};
+    RenderOutputTarget target = {};
+    UiContext* ui = nullptr;
+    DomDocument* doc = nullptr;
+    void SetUp() override {
+        rdt_engine_init(0);
+        render_output_target_init(&target, RENDER_OUTPUT_SCREEN, nullptr);
+    }
+    void load(const char* html, int width = 160, int height = 120) {
+        ASSERT_TRUE(render_export_session_begin_source(&session, html, width, height, false));
+        ui = session.ui_context;
+        doc = ui->document;
+        ASSERT_NE(doc->state, nullptr);
+        ASSERT_NE(ui->surface, nullptr);
+    }
+    void TearDown() override {
+        if (ui) render_export_session_end(&session);
+        rdt_engine_term();
+    }
+    int render() {
+        doc_state_mark_dirty(doc->state);
+        return render_output_render_view_tree_to_target(ui, doc->view_tree, &target);
+    }
+};
+
+TEST_F(RenderFrameTest, CountsOverflowScopeOnce) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0'>"
+        "<div id='clip' style='width:100px;height:80px;border-radius:24px;overflow:hidden'>"
+        "<div style='width:140px;height:120px;background:red'></div></div>"));
+    RenderProfiler profiler = {};
+    RasterRenderContext context;
+    RenderFrameScope frame(&context, ui, doc->view_tree, &profiler);
+    // a full document walks ordinary blocks twice (background and foreground).
+    ViewBlock* owner = lam::view_as_block(dom_find_element_by_id(doc->root, "clip"));
+    ASSERT_NE(owner, nullptr);
+    render_block_paint_children(&context, owner);
+    ASSERT_TRUE(dl_validate(frame.list(), nullptr));
+    unsigned pushes = 0, pops = 0;
+    DisplayListCursor cursor(frame.list());
+    while (const DisplayItem* item = cursor.next()) {
+        if (item->op == DL_PUSH_CLIP) pushes++;
+        if (item->op == DL_POP_CLIP) pops++;
+    }
+    EXPECT_GT(pushes, 0u);
+    EXPECT_EQ(pushes, pops);
+    EXPECT_EQ(profiler.overflow_clip_count, 1) << "clip pushes " << pushes;
+}
+
+TEST_F(RenderFrameTest, ReplayAfterTileFailure) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0;background:white'>"
+        "<div style='width:80px;height:80px;background:red'></div>"));
+    for (unsigned i = 0; i < 4; i++) ASSERT_EQ(render(), 0);
+    test_radiant_expect_surface_pixel(ui->surface, 40, 40, 255, 0, 0);
+    // a failed allocation during replay must leave the frame retryable.
+    memtrack_fault_inject(2);
+    int status = render();
+    memtrack_fault_clear();
+    if (status == 0) {
+        EXPECT_FALSE(ui->render_failed);
+        test_radiant_expect_surface_pixel(ui->surface, 40, 40, 255, 0, 0);
+    } else {
+        EXPECT_TRUE(ui->render_failed);
+        EXPECT_TRUE(doc->state->is_dirty);
+    }
+    ASSERT_EQ(render(), 0);
+    EXPECT_FALSE(ui->render_failed);
+    test_radiant_expect_surface_pixel(ui->surface, 40, 40, 255, 0, 0);
+}
+
+TEST_F(RenderFrameTest, RemovedSvgDoesNotPreventReuse) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0'>"
+        "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50' id='icon'>"
+        "<rect width='50' height='50' fill='red'/></svg>"));
+    ASSERT_EQ(render(), 0);
+    test_radiant_expect_surface_pixel(ui->surface, 20, 20, 255, 0, 0);
+    ASSERT_TRUE(render_svg_layers_pending(doc));
+    DomElement* svg = dom_find_element_by_id(doc->root, "icon");
+    ASSERT_NE(svg, nullptr);
+    ASSERT_TRUE(svg->parent->as_element()->remove_child(svg));
+    radiant_recascade_document(doc);
+    layout_html_doc(ui, doc, false);
+    for (unsigned i = 0; i < 4; i++) ASSERT_EQ(render(), 0);
+    test_radiant_expect_surface_pixel(ui->surface, 20, 20, 255, 255, 255);
+    RenderPipelineMetrics counters;
+    RenderPipelineMetricsScope measurement(&counters);
+    ASSERT_EQ(render(), 0);
+    EXPECT_FALSE(render_svg_layers_pending(doc));
+    EXPECT_EQ(counters.full_frame_reuses, 1u);
+}
+
+TEST_F(RenderFrameTest, FailedPoolAndGridAllocationsUnwind) {
+    RenderPool pool = {};
+    memtrack_fault_inject(0);
+    pool.init(2);
+    memtrack_fault_clear();
+    EXPECT_EQ(pool.thread_count, 0);
+    TileJob job = {};
+    EXPECT_FALSE(pool.dispatch(&job, 1));
+    pool.destroy();
+
+    TileGrid grid = {};
+    memtrack_fault_inject(1);
+    grid.init(512, 384, 1);
+    memtrack_fault_clear();
+    EXPECT_EQ(grid.total, 0);
+    EXPECT_EQ(grid.tiles.get(), nullptr);
+    EXPECT_EQ(grid.pixel_slab.get(), nullptr);
+    grid.destroy();
+}
+
+TEST_F(RenderFrameTest, WorkerRejectsMissingRecordingAndAcceptsNextJob) {
+    RenderPool pool = {};
+    pool.init(2);
+    ASSERT_GT(pool.thread_count, 0);
+    TileJob job = {};
+    EXPECT_FALSE(pool.dispatch(&job, 1));
+    bool ran = false;
+    job.work = [](void* context) { *(bool*)context = true; };
+    job.work_context = &ran;
+    EXPECT_TRUE(pool.dispatch(&job, 1));
+    EXPECT_TRUE(ran);
+    pool.destroy();
+}
+
+TEST_F(RenderFrameTest, BlurAtTileCornerAndDirtyRepaintMatchSerial) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><style>html,body{margin:0;background:white}</style>"
+        "<div style='position:absolute;left:257px;top:257px;width:40px;height:40px;"
+        "background:red;filter:blur(5px) blur(3px)'></div>", 512, 384));
+    ImageSurface* serial = image_surface_create(512, 384);
+    ASSERT_NE(serial, nullptr);
+    memset(serial->pixels, 255, (size_t)serial->height * serial->pitch);
+    {
+        RenderProfiler profiler = {};
+        RasterRenderContext context;
+        RenderFrameScope frame(&context, ui, doc->view_tree, &profiler);
+        render_raster_view_tree(&context, doc->view_tree);
+        test_radiant_replay_surface(frame.list(), serial, 0);
+    }
+    EXPECT_LT(((uint8_t*)serial->pixels)[255 * serial->pitch + 255 * 4 + 1], 255);
+    auto compare = [&] {
+        test_radiant_expect_pixels_equal((const uint32_t*)ui->surface->pixels,
+            (const uint32_t*)serial->pixels, 512 * 384);
+    };
+    EXPECT_EQ(render(), 0);
+    compare();
+    dirty_mark_surface_rect(&doc->state->dirty_tracker, 252, 252, 8, 8);
+    doc_state_request_region_repaint(doc->state);
+    EXPECT_FALSE(doc->state->is_dirty);
+    EXPECT_TRUE(dirty_has_regions(&doc->state->dirty_tracker));
+    EXPECT_EQ(render_output_render_view_tree_to_target(ui, doc->view_tree, &target), 0);
+    compare();
+    image_surface_destroy(serial);
+}
+
+TEST_F(RenderFrameTest, StripBoundaryMatchesCompletePng) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><style>html,body{margin:0;background:white}</style>"
+        "<div style='position:absolute;left:20px;top:4097px;width:40px;height:40px;"
+        "background:red;filter:blur(8px)'></div>", 96, 4200));
+    ASSERT_EQ(render(), 0);
+    const char* path = "temp/render-frame-strip.png";
+    render_output_target_init(&target, RENDER_OUTPUT_TILED_PNG, path);
+    target.width = 96;
+    target.height = 4200;
+    ASSERT_EQ(render(), 0);
+    int width, height, channels;
+    unsigned char* pixels = image_load(path, &width, &height, &channels, 4);
+    ASSERT_NE(pixels, nullptr);
+    EXPECT_EQ(width, 96);
+    EXPECT_EQ(height, 4200);
+    if (width == 96 && height == 4200) {
+        EXPECT_LT(pixels[(4095 * width + 40) * 4 + 1], 255);
+        test_radiant_expect_pixels_equal((const uint32_t*)pixels,
+            (const uint32_t*)ui->surface->pixels, 96 * 4200);
+    }
+    image_free(pixels);
+}
+
+TEST_F(RenderFrameTest, SvgMixedColorBorderRetainsFourDashedStrokes) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0'>"
+        "<div style='width:100px;height:40px;border:6px dashed red;border-bottom-color:blue'></div>"));
+    lam::Temp<char> svg(render_view_tree_to_svg(ui, doc->view_tree->root, 160, 120));
+    ASSERT_NE(svg.get(), nullptr);
+    EXPECT_NE(strstr(svg.get(), "stroke=\"rgb(0,0,255)\""), nullptr);
+    unsigned dashes = 0;
+    for (const char* p = svg.get(); (p = strstr(p, "stroke-dasharray=")); p++) dashes++;
+    EXPECT_EQ(dashes, 4u);
+}
+
+TEST_F(RenderFrameTest, AutoPngRestoresRootClipBetweenSvgExports) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><style>html{overflow:auto}body{margin:0}</style>"
+        "<div style='height:360px;background:red'></div>"));
+    ViewBlock* root = lam::view_as_block(doc->view_tree->root);
+    ASSERT_TRUE(root && root->scroller && root->scroll()->has_clip);
+    Bound clip = root->scroll()->clip;
+    session.auto_height = true;
+    ASSERT_EQ(render_export_session_to_svg(&session, "temp/render-frame-before.svg"), 0);
+    ASSERT_EQ(render_export_session_to_png(&session, "temp/render-frame-auto.png"), 0);
+    EXPECT_EQ(ui->surface->height, session.content_height);
+    EXPECT_FLOAT_EQ(root->scroll()->clip.bottom, clip.bottom);
+    EXPECT_FLOAT_EQ(root->scroll()->clip.right, clip.right);
+    ASSERT_EQ(render_export_session_to_svg(&session, "temp/render-frame-after.svg"), 0);
+    lam::Temp<char> before(read_text_file("temp/render-frame-before.svg"));
+    lam::Temp<char> after(read_text_file("temp/render-frame-after.svg"));
+    ASSERT_NE(before.get(), nullptr);
+    ASSERT_NE(after.get(), nullptr);
+    EXPECT_STREQ(before.get(), after.get());
+}
+
+TEST_F(RenderFrameTest, FailedFileFramePreservesOutputAndPendingDamage) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0'>"
+        "<div style='width:80px;height:80px;background:red'></div>"));
+    ASSERT_EQ(render(), 0);
+    const char* path = "temp/render-frame-retry.png";
+    render_output_target_init(&target, RENDER_OUTPUT_PNG, path);
+    ASSERT_EQ(write_text_file_atomic(path, "prior output"), 0);
+    memtrack_fault_inject(0);
+    int status = render();
+    memtrack_fault_clear();
+    EXPECT_NE(status, 0);
+    EXPECT_TRUE(ui->render_failed);
+    EXPECT_TRUE(doc->state->is_dirty);
+    lam::Temp<char> before(read_text_file(path));
+    ASSERT_NE(before.get(), nullptr);
+    EXPECT_STREQ(before.get(), "prior output");
+
+    RenderPipelineMetrics metrics;
+    RenderPipelineMetricsScope measurement(&metrics);
+    ASSERT_EQ(render_output_render_view_tree_to_target(ui, doc->view_tree, &target), 0);
+    EXPECT_FALSE(ui->render_failed);
+    EXPECT_FALSE(doc->state->is_dirty);
+    EXPECT_EQ(metrics.full_frame_reuses, 0u);
+    test_radiant_expect_surface_pixel(ui->surface, 40, 40, 255, 0, 0);
+}
+
+TEST_F(RenderFrameTest, PendingSvgSurvivesFailedRepaintUntilSuccessfulCapture) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0'>"
+        "<svg width='40' height='40'><rect width='40' height='40' fill='red'/></svg>"
+        "<svg width='40' height='40'><rect width='40' height='40' fill='blue'/></svg>"));
+    ASSERT_EQ(render(), 0);
+    ASSERT_TRUE(render_svg_layers_pending(doc));
+    memtrack_fault_inject(0);
+    int status = render();
+    memtrack_fault_clear();
+    EXPECT_NE(status, 0);
+    EXPECT_TRUE(render_svg_layers_pending(doc));
+    ASSERT_EQ(render(), 0);
+    EXPECT_FALSE(render_svg_layers_pending(doc));
+    test_radiant_expect_surface_pixel(ui->surface, 20, 20, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 60, 20, 0, 0, 255);
+}
+
+TEST_F(RenderFrameTest, ScrollBoundsCacheIsLazyAndContainsBothAxes) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0'>"
+        "<div id='owner' style='position:relative;width:80px;height:40px'>"
+        "<div style='position:absolute;left:-12.5px;top:5.5px;width:120px;height:60px'></div>"
+        "<div style='position:fixed;width:300px;height:300px'></div></div>"));
+    RenderProfiler profiler = {};
+    RasterRenderContext context;
+    RenderFrameScope frame(&context, ui, doc->view_tree, &profiler);
+    ASSERT_EQ(frame.content_bounds, nullptr);
+    ViewElement* owner = lam::view_require_element(dom_find_element_by_id(doc->root, "owner"));
+    LayoutContentBounds bounds = layout_scrollable_content_bounds(owner, context.content_bounds_cache);
+    ASSERT_NE(frame.content_bounds, nullptr);
+    size_t count = hashmap_count(frame.content_bounds);
+    EXPECT_GT(count, 0u);
+    EXPECT_FLOAT_EQ(bounds.low.x, -12.5f);
+    EXPECT_FLOAT_EQ(bounds.high.x, 107.5f);
+    EXPECT_FLOAT_EQ(bounds.high.y, 65.5f);
+    for (LayoutAxis axis : layout_axes()) {
+        float low, high;
+        layout_in_flow_content_bounds(owner, axis, true, &low, &high);
+        LayoutContentBounds reused = layout_scrollable_content_bounds(owner, context.content_bounds_cache);
+        EXPECT_FLOAT_EQ(low, reused.low[axis]);
+        EXPECT_FLOAT_EQ(high, reused.high[axis]);
+    }
+    EXPECT_EQ(hashmap_count(frame.content_bounds), count);
+}

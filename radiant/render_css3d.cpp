@@ -355,13 +355,10 @@ Rect css3d_block_paint_rect(RasterRenderContext* rdcon, ViewBlock* block) {
     float y = rdcon->block.y / rdcon->raster_scale + block->y;
     float min_x = 0.0f, min_y = 0.0f, max_x = block->width, max_y = block->height;
     if (block->is_element()) {
-        float low, high;
-        layout_in_flow_content_bounds_cached(lam::view_require_element(block), LAYOUT_AXIS_X,
-            true, rdcon->content_bounds_cache, &low, &high);
-        min_x = fminf(min_x, low); max_x = fmaxf(max_x, high);
-        layout_in_flow_content_bounds_cached(lam::view_require_element(block), LAYOUT_AXIS_Y,
-            true, rdcon->content_bounds_cache, &low, &high);
-        min_y = fminf(min_y, low); max_y = fmaxf(max_y, high);
+        LayoutContentBounds bounds = layout_scrollable_content_bounds(
+            lam::view_require_element(block), rdcon->content_bounds_cache);
+        min_x = bounds.low.x; max_x = fmaxf(max_x, bounds.high.x);
+        min_y = bounds.low.y; max_y = fmaxf(max_y, bounds.high.y);
     }
     float overflow = css3d_subtree_visual_overflow(block, rdcon->raster_scale);
     return {x + min_x - overflow, y + min_y - overflow,

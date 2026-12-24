@@ -831,7 +831,12 @@ void rdt_vector_init(RdtVector* vec, uint32_t* pixels, int w, int h, int stride)
     RenderMetricTimer timer(&RenderPipelineMetrics::native_canvas_ns);
     RENDER_METRIC_ADD(native_canvases, 1);
     RdtVectorImpl* impl = (RdtVectorImpl*)mem_calloc(1, sizeof(RdtVectorImpl), MEM_CAT_RENDER); // OBJ_HEAP_OK: owned by RdtVector::impl; rdt_vector_destroy releases it
+    vec->impl = nullptr;
+    vec->failed = true;
+    vec->unpushed_clips = 0;
+    if (!impl) return;
     impl->canvas = tvg_swcanvas_create(TVG_ENGINE_OPTION_DEFAULT);
+    if (!impl->canvas) { mem_free(impl); return; }
     impl->pixels = pixels;
     impl->width = w;
     impl->height = h;
@@ -845,6 +850,7 @@ void rdt_vector_init(RdtVector* vec, uint32_t* pixels, int w, int h, int stride)
         log_error("rdt_vector_init: tvg_swcanvas_set_target failed result=%d", result);
     }
 
+    vec->failed = result != TVG_RESULT_SUCCESS;
     vec->impl = lam::own(impl);
     log_debug("rdt_vector_init: ThorVG backend ready %dx%d stride=%d", w, h, stride);
 }
@@ -869,7 +875,8 @@ void rdt_vector_set_target(RdtVector* vec, uint32_t* pixels, int w, int h, int s
     impl->width = w;
     impl->height = h;
     impl->stride = stride;
-    tvg_swcanvas_set_target(impl->canvas, pixels, stride, w, h, TVG_COLORSPACE_ABGR8888);
+    vec->failed = tvg_swcanvas_set_target(impl->canvas, pixels, stride, w, h,
+                                           TVG_COLORSPACE_ABGR8888) != TVG_RESULT_SUCCESS;
 }
 
 void rdt_vector_set_tile_offset_y(RdtVector* vec, float offset_y) {
@@ -1282,16 +1289,18 @@ static void release_heap_clip_stack_if_empty() {
 }
 
 void rdt_push_clip(RdtVector* vec, RdtPath* clip_path, const RdtMatrix* transform, RdtFillRule rule) {
-    if (!vec || !vec->impl || !clip_path) return;
-    if (!ensure_clip_capacity(s_clip_base + s_clip_depth + 1)) {
+    if (!vec || !vec->impl) return;
+    // failed pushes still have matching pops. Never pop an enclosing clip on allocation failure.
+    RdtPath* copy = nullptr;
+    if (!vec->failed && clip_path && ensure_clip_capacity(s_clip_base + s_clip_depth + 1)) {
+        tvg_finish_clip_segment(vec->impl);
+        copy = rdt_path_clone(clip_path);
+    }
+    if (!copy) {
+        vec->failed = true;
+        vec->unpushed_clips++;
         return;
     }
-
-    tvg_finish_clip_segment(vec->impl);
-
-    // clip state pins immutable geometry instead of copying its entries.
-    RdtPath* copy = rdt_path_clone(clip_path);
-    if (!copy) return;
 
     ClipEntry* entry = &s_clip_stack[s_clip_base + s_clip_depth++];
     entry->path = copy;
@@ -1302,7 +1311,9 @@ void rdt_push_clip(RdtVector* vec, RdtPath* clip_path, const RdtMatrix* transfor
 
 void rdt_pop_clip(RdtVector* vec) {
     if (!vec || !vec->impl) return;
+    if (vec->unpushed_clips) { vec->unpushed_clips--; return; }
     if (s_clip_depth <= 0) {
+        vec->failed = true;
         log_error("rdt_pop_clip: clip stack underflow");
         return;
     }

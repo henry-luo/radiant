@@ -3027,15 +3027,6 @@ void layout_in_flow_content_bounds(ViewElement* elem, LayoutAxis axis,
 // stops at its own flow cursor, so its rows reach the scroll range only through these bounds.
 void layout_scroll_container_extent(ViewBlock* block, bool is_root, float* width, float* height,
                                     float* min_x, float* min_y);
-// renderer-only cache: bounds are immutable after layout and can be shared by
-// repeated paint culling without revisiting a large descendant tree.
-HashMap* layout_content_bounds_cache_create();
-void layout_content_bounds_cache_destroy(HashMap* cache);
-void layout_in_flow_content_bounds_cached(ViewElement* elem, LayoutAxis axis,
-                                          bool include_out_of_flow,
-                                          HashMap* cache,
-                                          float* out_min, float* out_max);
-
 template <typename T>
 struct LayoutAxisPair {
     T x;
@@ -3046,6 +3037,13 @@ struct LayoutAxisPair {
         return axis == LAYOUT_AXIS_X ? x : y;
     }
 };
+
+struct LayoutContentBounds {
+    LayoutAxisPair<float> low;
+    LayoutAxisPair<float> high;
+};
+// painting and scrolling include positioned and floating overflow, unlike scalar flow sizing.
+LayoutContentBounds layout_scrollable_content_bounds(ViewElement* element, HashMap** frame_cache = nullptr);
 
 struct LayoutAxisIterator {
     int value;

@@ -4541,52 +4541,6 @@ static Tvg_Paint create_text_segment(const char* text, float x, float y,
     return tvg_text;
 }
 
-/**
- * Measure text width using the font system for accurate positioning.
- * Falls back to rough estimate if font handle unavailable.
- */
-bool svg_measure_text_metrics(const char* text, float font_size_px,
-                              FontContext* font_ctx, const char* font_family,
-                              int weight, FontSlant slant,
-                              SvgTextMetrics* out_metrics) {
-    if (!out_metrics) return false;
-    *out_metrics = {};
-    if (!text || !*text) return true;
-
-    out_metrics->ascent = font_size_px * 0.8f;
-    out_metrics->descent = font_size_px - out_metrics->ascent;
-
-    // try measuring with the font system
-    if (font_ctx && font_family) {
-        FontStyleDesc style = {};
-        style.family = font_family;
-        style.size_px = font_size_px;
-        style.weight = (FontWeight)weight;
-        style.slant = slant;
-
-        FontHandle* handle = font_resolve(font_ctx, &style);
-        if (handle) {
-            TextExtents ext = font_measure_text(handle, text, (int)strlen(text));
-            const FontMetrics* metrics = font_get_metrics(handle);
-            if (metrics) {
-                out_metrics->ascent = metrics->ascender;
-                out_metrics->descent = -metrics->descender;
-                out_metrics->used_font_metrics = true;
-            }
-            font_handle_release(handle);
-            if (ext.width > 0) {
-                out_metrics->width = ext.width;
-                return true;
-            }
-        }
-    }
-
-    // fallback: rough estimate
-    size_t len = strlen(text);
-    out_metrics->width = len * font_size_px * 0.55f;
-    return true;
-}
-
 static void draw_glyph_affine(RasterRenderContext* rdcon, GlyphBitmap* bitmap,
                               float x, float y, float scale_x, float shear_x,
                               float scale_y = 1.0f) {
@@ -8462,29 +8416,39 @@ struct SvgLayerEntry : SvgPaintStamp {
     lam::Own<SvgLayerEntry> next;
 };
 
-// The registry and its entries live in one pool under the document's memory
-// context; entries are only ever added, so the pool is released whole.
+// entries are recycled after a complete document recording has retired detached roots.
 struct SvgLayerRegistry : DomDocumentResourceData {
     lam::Own<SvgLayerEntry> entries;
     size_t cached_bytes;
+    bool pending;
+    uint64_t checked_epoch;
     RetainedDisplayListCache* vectors; // one bounded command cache for visible-overflow roots
     lam::Own<Pool> pool;  // holds this registry and its entries
     lam::Up<DomDocument> document;
 };
 
-static const size_t SVG_LAYER_MAX_BYTES = (size_t)48 << 20;         // one layer
-static const size_t SVG_LAYER_TOTAL_MAX_BYTES = (size_t)256 << 20;  // per document
 static const size_t SVG_VECTOR_TOTAL_MAX_BYTES = (size_t)16 << 20; // managed command storage
 
 bool render_svg_layers_pending(DomDocument* document) {
     SvgLayerRegistry* registry = document ? (SvgLayerRegistry*)document->services.svg_layer_registry : nullptr;
-    if (!registry) return false;
-    for (SvgLayerEntry* entry = registry->entries.get(); entry; entry = entry->next.get()) {
-        size_t bytes = (size_t)entry->pixel_width * (size_t)entry->pixel_height * 4;
-        if (!entry->vector_content && !entry->surface && bytes && bytes <= SVG_LAYER_MAX_BYTES &&
-            bytes <= SVG_LAYER_TOTAL_MAX_BYTES - registry->cached_bytes) return true;
+    return registry && registry->pending;
+}
+
+void render_svg_layers_commit(DomDocument* document, bool pending) {
+    auto* registry = document ? (SvgLayerRegistry*)document->services.svg_layer_registry : nullptr;
+    if (!registry) return;
+    registry->pending = pending;
+    if (registry->checked_epoch == document->mutation_epoch) return;
+    registry->checked_epoch = document->mutation_epoch;
+    for (SvgLayerEntry* entry = registry->entries; entry; entry = entry->next) {
+        if (!entry->element.address) continue;
+        DomNode* node = dom_node_ref_validate(document, entry->element);
+        if (node && dom_node_is_connected(node)) continue;
+        render_layer_release_surface(registry->cached_bytes, entry->surface);
+        auto next = entry->next;
+        *entry = {};
+        entry->next = next;
     }
-    return false;
 }
 
 enum SvgLayerMode { SVG_LAYER_MODE_ON = 0, SVG_LAYER_MODE_OFF, SVG_LAYER_MODE_EAGER };
@@ -8502,19 +8466,12 @@ static SvgLayerMode svg_layer_mode(void) {
     return (SvgLayerMode)mode;
 }
 
-static void svg_layer_entry_release_surface(SvgLayerRegistry* registry, SvgLayerEntry* entry) {
-    if (!entry->surface) return;
-    registry->cached_bytes -= (size_t)entry->surface->pitch * (size_t)entry->surface->height;
-    image_surface_destroy(entry->surface);
-    entry->surface = nullptr;
-}
-
 static void svg_layer_registry_destroy(DomDocumentResourceData* data) {
     // the document resource hands its registry over for teardown
     SvgLayerRegistry* registry = (SvgLayerRegistry*)data;
     if (!registry) return;
     for (SvgLayerEntry* entry = registry->entries; entry; entry = entry->next) {
-        svg_layer_entry_release_surface(registry, entry);
+        render_layer_release_surface(registry->cached_bytes, entry->surface);
     }
     retained_dl_cache_destroy(registry->vectors);
     // later resource destructors must not reach the freed registry (teardown audit F5)
@@ -8534,8 +8491,15 @@ static SvgLayerRegistry* svg_layer_registry_for_document(DomDocument* document) 
 }
 
 static SvgLayerEntry* svg_layer_entry_for_element(SvgLayerRegistry* registry, DomElement* element) {
+    SvgLayerEntry* available = nullptr;
     for (SvgLayerEntry* entry = registry->entries; entry; entry = entry->next) {
-        if (entry->element.address == (DomNode*)element) return entry;
+        if (entry->element.address == (DomNode*)element &&
+            entry->element.expected_id == element->DomNode::id) return entry;
+        if (!entry->element.address) available = entry;
+    }
+    if (available) {
+        available->element = dom_node_ref(element);
+        return available;
     }
     SvgLayerEntry* entry = (SvgLayerEntry*)pool_calloc(registry->pool, sizeof(SvgLayerEntry));
     if (!entry) return nullptr;
@@ -8554,9 +8518,7 @@ static bool svg_layer_paint_equal(const SvgInitialPaint* a, const SvgInitialPain
            a->stroke_width == b->stroke_width;
 }
 
-// Rasterise the SVG at the layer origin into a straight-alpha surface. Every
-// vector-only layers share a premultiplied-alpha contract. Mixed CPU/effect
-// recordings keep black/white reconstruction until their alpha writers are qualified.
+// record at the layer origin. The shared rasterizer selects direct alpha or matte reconstruction.
 static bool svg_layer_render_passes(RasterRenderContext* rdcon, Element* svg_elem, DomElement* dom_elem,
                                   float viewport_width, float viewport_height, float scale,
                                   const SvgInitialPaint* paint, ImageSurface* surface, ImageSurface* image,
@@ -8635,53 +8597,6 @@ static bool svg_layer_render_passes(RasterRenderContext* rdcon, Element* svg_ele
 
 // Replays a layer recording into `surface`: premultiplied in one pass when every item
 // supports it, otherwise exact straight RGBA from a black and a white pass.
-bool render_layer_rasterize(DisplayList* recording, ScratchArena* scratch_arena, float scale,
-                            ImageSurface* surface, const char* label) {
-    DisplayList& dl = *recording;
-    ScratchArena& scratch = *scratch_arena;
-    int width = surface->width, height = surface->height;
-    size_t count = (size_t)width * (size_t)height;
-    bool ok = dl_validate_or_log(&dl, label);
-    bool transparent = dl_supports_premultiplied_capture(&dl);
-    lam::Temp<uint32_t> over_black, over_white;
-    if (ok && !transparent) {
-        over_black = lam::temp_array<uint32_t>(count, MEM_CAT_IMAGE);
-        over_white = lam::temp_array<uint32_t>(count, MEM_CAT_IMAGE);
-        ok = over_black && over_white;
-    }
-    // recording resources outlive all raster passes; the eligible subset needs no reconstruction buffers.
-    for (int pass_index = 0; ok && pass_index < (transparent ? 1 : 2); pass_index++) {
-        RENDER_METRIC_ADD(layer_passes, 1);
-        uint32_t* pixels = transparent ? (uint32_t*)surface->pixels :
-            pass_index == 0 ? over_black.get() : over_white.get();
-        uint32_t backdrop = transparent ? 0 : pass_index == 0 ? 0xFF000000u : 0xFFFFFFFFu;
-        for (size_t i = 0, n = (size_t)width * (size_t)height; i < n; i++) pixels[i] = backdrop;
-        ImageSurface pass = {};
-        pass.format = IMAGE_FORMAT_UNKNOWN;
-        pass.width = width;
-        pass.height = height;
-        pass.encoded_width = width;
-        pass.encoded_height = height;
-        pass.orientation = 1;
-        pass.has_intrinsic_size = true;
-        pass.pitch = width * 4;
-        pass.pixels = pixels;
-        pass.alpha_mode = transparent ? IMAGE_ALPHA_PREMULTIPLIED : IMAGE_ALPHA_STRAIGHT;
-        RdtVector vec = {};
-        rdt_vector_init(&vec, pixels, width, height, width);
-        ok = vec.impl != nullptr;
-        if (ok) {
-            Bound clip = {0.0f, 0.0f, (float)width, (float)height};
-            dl_replay(&dl, &vec, &pass, &clip, &scratch, scale, nullptr);
-            rdt_vector_destroy(&vec);
-        }
-    }
-    if (ok && !transparent) render_pixel_resolve_matte(over_black.get(), over_white.get(),
-        (uint32_t*)surface->pixels, count, false);
-    surface->alpha_mode = transparent ? IMAGE_ALPHA_PREMULTIPLIED : IMAGE_ALPHA_STRAIGHT;
-    return ok;
-}
-
 static bool svg_layer_capture(RasterRenderContext* rdcon, SvgLayerRegistry* registry,
                               SvgLayerEntry* entry, Element* svg_elem, DomElement* dom_elem,
                               float viewport_width, float viewport_height, float scale,
@@ -8690,7 +8605,7 @@ static bool svg_layer_capture(RasterRenderContext* rdcon, SvgLayerRegistry* regi
     int height = entry->pixel_height;
     size_t count = (size_t)width * (size_t)height;
     size_t bytes = count * 4u;
-    if (bytes > SVG_LAYER_MAX_BYTES || registry->cached_bytes + bytes > SVG_LAYER_TOTAL_MAX_BYTES) {
+    if (bytes > RENDER_LAYER_MAX_BYTES || registry->cached_bytes + bytes > RENDER_LAYER_TOTAL_MAX_BYTES) {
         return false;
     }
     ImageSurface* surface = image_surface_create(width, height);
@@ -8798,7 +8713,7 @@ static bool svg_layer_paint(RasterRenderContext* rdcon, DomElement* dom_elem, El
     float phase_y = image ? origin_y - floorf(origin_y) : 0.0f;
     int width = (int)(image ? ceilf(content_rect->width * device_scale + phase_x) : roundf(content_rect->width * device_scale)); // INT_CAST_OK: layer pixel columns
     int height = (int)(image ? ceilf(content_rect->height * device_scale + phase_y) : roundf(content_rect->height * device_scale)); // INT_CAST_OK: layer pixel rows
-    if (width <= 0 || height <= 0 || (size_t)width * (size_t)height * 4u > SVG_LAYER_MAX_BYTES) {
+    if (width <= 0 || height <= 0 || (size_t)width * (size_t)height * 4u > RENDER_LAYER_MAX_BYTES) {
         return false;
     }
     SvgLayerRegistry* registry = svg_layer_registry_for_document(rdcon->ui_context->document);
@@ -8815,10 +8730,10 @@ static bool svg_layer_paint(RasterRenderContext* rdcon, DomElement* dom_elem, El
                      (scrolling_image || (entry->pixel_width == width && entry->pixel_height == height)) &&
                      entry->viewport_width == viewport_width && entry->viewport_height == viewport_height &&
                      (scrolling_image || (entry->phase_x == phase_x && entry->phase_y == phase_y)) &&
-                     entry->scale == layer_scale && svg_layer_paint_equal(&entry->paint, paint);
+                     entry->scale == layer_scale;
     if (!unchanged) {
         if (entry->surface) svg_layer_damage(rdcon, content_rect, device_scale, offset_x, offset_y);
-        svg_layer_entry_release_surface(registry, entry);
+        render_layer_release_surface(registry->cached_bytes, entry->surface);
         entry->element = dom_node_ref(dom_elem);
         entry->image_source = image ? image->self : lam::Handle<ImageSurface>{};
         *static_cast<SvgPaintStamp*>(entry) = stamp;
@@ -8830,12 +8745,15 @@ static bool svg_layer_paint(RasterRenderContext* rdcon, DomElement* dom_elem, El
         entry->viewport_height = viewport_height;
         entry->phase_x = phase_x;
         entry->phase_y = phase_y;
-        if (mode != SVG_LAYER_MODE_EAGER) return false;
     }
     bool captured = entry->surface == nullptr;
-    if (captured &&
-        !svg_layer_capture(rdcon, registry, entry, svg_elem, dom_elem,
-                           viewport_width, viewport_height, layer_scale, paint, image)) {
+    bool defer = !unchanged && mode != SVG_LAYER_MODE_EAGER;
+    if (captured && (defer || !svg_layer_capture(rdcon, registry, entry, svg_elem, dom_elem,
+            viewport_width, viewport_height, layer_scale, paint, image))) {
+        // only document work can prevent reuse. retry transient capture failures within the budget.
+        if (rdcon->document_list && rdcon->dl == rdcon->document_list &&
+            (size_t)width * height * 4 <= RENDER_LAYER_TOTAL_MAX_BYTES - registry->cached_bytes)
+            rdcon->svg_capture_pending = true;
         return false;
     }
     if (captured) svg_layer_damage(rdcon, content_rect, device_scale, offset_x, offset_y);
@@ -8924,7 +8842,7 @@ static SvgLayerEntry* svg_vector_prepare(RasterRenderContext* rdcon, DomElement*
             return nullptr;
         }
     }
-    svg_layer_entry_release_surface(registry, entry);
+    render_layer_release_surface(registry->cached_bytes, entry->surface);
     entry->element = dom_node_ref(element);
     *static_cast<SvgPaintStamp*>(entry) = stamp;
     entry->vector_content = true; entry->vector_state = SVG_VECTOR_UNTRIED;

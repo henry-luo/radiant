@@ -102,11 +102,6 @@ static void background_source_rects(UiContext* ui, ViewBlock* view, BackgroundGe
 
 }
 
-void render_background_layer_rects(UiContext* ui, ViewBlock* view, BackgroundGeometry* bg,
-        Rect rect, float s, Rect* position_rect, Rect* paint_rect) {
-    background_source_rects(ui, view, bg, rect, rect, s, position_rect, paint_rect);
-}
-
 typedef bool (*BackgroundSourceVisitor)(void*, ViewBlock*, Rect, Rect);
 
 static bool background_sources(ViewBlock* view, Rect rect,
@@ -2036,16 +2031,7 @@ bool render_paint_boundary_box(PaintList* paint, UiContext* ui, ViewBlock* view,
         constrain_corner_radii(&border.radius, rect.width, rect.height);
     }
     bool image = render_paint_boundary_layers(paint, ui, &box, rect, target, true, background_area);
-    if (!image && boundary.border) {
-        bool rounded = radiant_corner_has_radius(&border.radius);
-        if (!rounded || !render_paint_boundary_emit_solid_border(paint, &border, rect)) {
-            RdtPath* clip = rounded ? render_path_create_rounded_rect(rect, &border.radius) : nullptr;
-            if (clip) { paint_push_clip(paint, clip, nullptr); rdt_path_free(clip); }
-            for (size_t side = 0; side < 4; side++)
-                if (!render_paint_boundary_emit_border_side(paint, &border, rect, side)) return false;
-            if (clip) paint_pop_clip(paint);
-        }
-    }
+    if (!image && !render_paint_boundary_emit_sides(paint, boundary.border, rect)) return false;
     const OutlineProp* outline = boundary.outline;
     if (outline && outline->width > 0.0f && outline->color.a) {
         BorderProp ring = {};

@@ -1,6 +1,8 @@
 #include "render.hpp"
 #include "layout.hpp"
 #include "lib/mem.h"
+#include "lib/hashmap_helpers.h"
+#include <stdlib.h>
 #include "tagged.hpp"
 extern "C" {
 #include "lib/log.h"
@@ -165,14 +167,26 @@ unsigned radiant_stack_flow_phases(View* first_child) {
     return phases;
 }
 
-bool radiant_stack_in_paint_phase(View* view, RadiantPaintPhase phase) {
+RadiantPaintPhase radiant_stack_child_phase(View* view, RadiantPaintPhase phase) {
+    return radiant_stack_is_paint_atomic(view) || radiant_stack_is_float(view) ||
+        radiant_stack_is_out_of_flow_positioned(view) || radiant_stack_is_in_flow_positioned_step8(view)
+        ? RADIANT_PAINT_ALL : phase;
+}
+
+static bool radiant_stack_in_paint_phase(View* view, RadiantPaintPhase phase) {
     if (phase == RADIANT_PAINT_ALL) return true;
-    if (radiant_stack_is_in_flow_positioned_step8(view)) return false;
     if (radiant_stack_is_float(view)) return phase == RADIANT_PAINT_FLOATS;
     if (radiant_stack_is_paint_atomic(view) || view->view_type == RDT_VIEW_TEXT ||
         view->view_type == RDT_VIEW_MARKER) return phase == RADIANT_PAINT_FOREGROUND;
     // ordinary ancestors remain traversable to preserve each descendant's font/clip frame.
     return true;
+}
+
+RadiantFlowVisit radiant_stack_flow_visit(View* view, RadiantPaintPhase phase) {
+    if (radiant_stack_is_deferred_from_normal_flow(view)) return FLOW_SKIP;
+    if (radiant_stack_is_in_flow_positioned_step8(view))
+        return render_paint_phase_has_content(phase) ? FLOW_POSITIONED : FLOW_SKIP;
+    return radiant_stack_in_paint_phase(view, phase) ? FLOW_NORMAL : FLOW_SKIP;
 }
 
 RadiantPaintPhase radiant_stack_paint_phase(unsigned index) {
@@ -191,6 +205,26 @@ View* radiant_stack_path_child(View* ancestor, View* descendant) {
 }
 
 
+
+RadiantStackPath::RadiantStackPath(View* owner, View* layer) : target(layer) {
+    // leaf first, excluding both endpoints. Direct children need no allocation.
+    View* parent = layout_render_parent(layer);
+    while (parent && parent != owner) {
+        if (!ancestors.append(parent)) { scan = true; return; }
+        parent = layout_render_parent(parent);
+    }
+    if (parent != owner) { target = nullptr; return; }
+    remaining = ancestors.size() + 1; // include the destination exactly once
+}
+
+View* RadiantStackPath::next(View* parent) {
+    if (scan) return radiant_stack_path_child(parent, target);
+    if (!remaining) return nullptr;
+    remaining--;
+    return remaining ? ancestors[remaining - 1] : target;
+}
+
+static void stack_sort_views(ArrayList* views, ViewBlock* owner, bool tree_order);
 
 static void radiant_stack_collect_z_into(View* view, ArrayList* out, bool negative) {
     for (View* child = view; child; child = layout_paint_next(child)) {
@@ -213,7 +247,7 @@ static ArrayList* radiant_stack_collect_z_list(View* first_child, bool negative)
     ArrayList* views = arraylist_new(8);
     if (!views) return nullptr;
     radiant_stack_collect_z_into(first_child, views, negative);
-    radiant_stack_sort_in_paint_order(views);
+    stack_sort_views(views, nullptr, true);
     return views;
 }
 
@@ -245,7 +279,6 @@ static void radiant_stack_visit_z_descendants(View* owner, bool negative, bool r
 void radiant_stack_visit_positioned_children(ViewBlock* owner, bool reverse, void* context,
         bool (*visit)(void* context, View* owner, View* layer)) {
     ArrayList* views = radiant_stack_collect_positioned_children(owner, "[RAD_STACK_POSITIONED]");
-    radiant_stack_sort_in_paint_order(views);
     radiant_stack_visit_list(views, owner, reverse, context, visit);
 }
 
@@ -353,7 +386,7 @@ static void radiant_stack_collect_escaping_positioned(View* first, ViewBlock* ow
     }
 }
 
-ArrayList* radiant_stack_collect_positioned_children(ViewBlock* block, const char* log_prefix) {
+static ArrayList* stack_positioned_children(ViewBlock* block, const char* log_prefix) {
     if (!block) return NULL;
     if (!block->custom_layout_paint_prop()) {
         if (radiant_stack_is_context(block)) {
@@ -413,37 +446,96 @@ ArrayList* radiant_stack_collect_positioned_children(ViewBlock* block, const cha
     return views;
 }
 
-void radiant_stack_sort_in_paint_order(ArrayList* views) {
-    if (!views) return;
+// signed and zero-level DFS collectors already produce rendered tree order. A
+// containing-block list can mix sources, so rank those nodes along the projected tree.
+struct StackRank { View* view; int order; };
+HASHMAP_DEFINE_PTRKEY(stack_rank, StackRank, view)
 
-    // containing-block chains and in-flow lists have different collection order;
-    // equal stack levels must follow the DOM tree for paint and reverse hit testing.
-    for (int i = 1; i < views->length; i++) {
-        View* key = (View*)views->data[i];
-        int key_z = radiant_stack_view_z_index(key);
-        int j = i - 1;
-        while (j >= 0) {
-            View* current = (View*)views->data[j];
-            int current_z = radiant_stack_view_z_index(current);
-            if (current_z > key_z ||
-                (current_z == key_z && radiant_stack_compare_tree_order(current, key) > 0)) {
-                views->data[j + 1] = views->data[j];
-                j--;
-            } else {
-                break;
-            }
-        }
-        views->data[j + 1] = key;
+static void stack_rank_children(View* first, HashMap* ranks, int* next, int count) {
+    for (View* view = first; view && *next < count; view = layout_paint_next(view)) {
+        StackRank key = {view, 0};
+        StackRank* rank = (StackRank*)hashmap_get(ranks, &key);
+        if (rank) rank->order = (*next)++;
+        if (ViewElement* box = lam::view_as_element(view))
+            stack_rank_children(layout_paint_first_child(box), ranks, next, count);
     }
 }
 
-static bool radiant_stack_entry_after(const RadiantStackPaintEntry* left,
-                                      const RadiantStackPaintEntry* right) {
-    if (left->z != right->z) return left->z > right->z;
-    if (left->is_generated_layer != right->is_generated_layer) {
-        return !left->is_generated_layer;
+static int stack_entry_compare(const void* a, const void* b) {
+    const auto& left = *(const RadiantStackPaintEntry*)a;
+    const auto& right = *(const RadiantStackPaintEntry*)b;
+    if (left.z != right.z) return left.z < right.z ? -1 : 1;
+    if (left.is_generated_layer != right.is_generated_layer) return left.is_generated_layer ? -1 : 1;
+    if (left.order != right.order) return left.order < right.order ? -1 : 1;
+    // generated layers with the same explicit order come from one contiguous array.
+    if (left.is_generated_layer && left.layer != right.layer)
+        return left.layer.get() < right.layer.get() ? -1 : 1;
+    return 0;
+}
+
+static void stack_sort_entries(RadiantStackPaintEntry* entries, int count) {
+    for (int i = 1; i < count; i++) {
+        if (stack_entry_compare(&entries[i - 1], &entries[i]) > 0) {
+            qsort(entries, count, sizeof(*entries), stack_entry_compare);
+            break;
+        }
     }
-    return left->order > right->order;
+}
+
+static int stack_compare_views(const void* a, const void* b) {
+    View* left = *(View* const*)a;
+    View* right = *(View* const*)b;
+    int lz = radiant_stack_view_z_index(left), rz = radiant_stack_view_z_index(right);
+    if (lz != rz) return lz < rz ? -1 : 1;
+    return radiant_stack_compare_tree_order(left, right);
+}
+
+static void stack_sort_views(ArrayList* views, ViewBlock* owner, bool tree_order) {
+    if (!views || views->length < 2) return;
+    const int count = views->length;
+    int previous = radiant_stack_view_z_index((View*)views->data[0]);
+    int i = 1;
+    for (; i < count; i++) {
+        int z = radiant_stack_view_z_index((View*)views->data[i]);
+        if (previous > z || (previous == z && !tree_order &&
+                radiant_stack_compare_tree_order((View*)views->data[i-1], (View*)views->data[i]) > 0)) break;
+        previous = z;
+    }
+    if (i == count) return;
+    auto entries = lam::temp_array<RadiantStackPaintEntry>(count, MEM_CAT_RENDER);
+    HashMap* ranks = !tree_order && owner ? stack_rank_new(count) : nullptr;
+    int ranked = 0;
+    if (ranks) {
+        for (int j = 0; j < count; j++) {
+            StackRank key = {(View*)views->data[j], 0};
+            hashmap_set(ranks, &key);
+        }
+        stack_rank_children(layout_paint_first_child(owner), ranks, &ranked, count);
+    }
+    if (!entries || (!tree_order && ranked != count)) {
+        // unprojected entries and memory pressure still require the original tree tie-break.
+        qsort(views->data, count, sizeof(*views->data), stack_compare_views);
+    } else {
+        for (int j = 0; j < count; j++) {
+            View* view = (View*)views->data[j];
+            StackRank key = {view, j};
+            int order = ranks ? ((StackRank*)hashmap_get(ranks, &key))->order : j;
+            entries.get()[j] = {lam::up(view), nullptr, radiant_stack_view_z_index(view), order, false};
+        }
+        stack_sort_entries(entries.get(), count);
+        for (int j = 0; j < count; j++) views->data[j] = entries.get()[j].view.get();
+    }
+    if (ranks) hashmap_free(ranks);
+}
+
+void radiant_stack_sort_in_paint_order(ArrayList* views) {
+    stack_sort_views(views, nullptr, false);
+}
+
+ArrayList* radiant_stack_collect_positioned_children(ViewBlock* owner, const char* log_prefix) {
+    ArrayList* views = stack_positioned_children(owner, log_prefix);
+    if (views) stack_sort_views(views, owner, !owner->custom_layout_paint_prop() && radiant_stack_is_context(owner));
+    return views;
 }
 
 RadiantStackPaintList radiant_stack_collect_custom_layout_paint(ViewBlock* block) {
@@ -485,15 +577,7 @@ RadiantStackPaintList radiant_stack_collect_custom_layout_paint(ViewBlock* block
         entry->is_generated_layer = false;
     }
 
-    for (int i = 1; i < list.count; i++) {
-        RadiantStackPaintEntry key = list.entries[i];
-        int j = i - 1;
-        while (j >= 0 && radiant_stack_entry_after(&list.entries[j], &key)) {
-            list.entries[j + 1] = list.entries[j];
-            j--;
-        }
-        list.entries[j + 1] = key;
-    }
+    stack_sort_entries(list.entries.get(), list.count);
     return list;
 }
 

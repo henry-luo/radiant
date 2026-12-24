@@ -4731,7 +4731,7 @@ typedef struct EventContext {
     RdtEvent event;
     RadiantPaintPhase paint_phase;
     View* target;
-    lam::Up<View> stacking_path; // borrowed target while replaying a lifted signed layer's ancestry
+    struct RadiantStackPath* stacking_path; // borrowed during a lifted layer visit
     TextRect* target_text_rect;
     bool target_text_offset_valid;
     int target_text_offset;

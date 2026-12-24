@@ -4197,6 +4197,9 @@ void layout_scroll_container_extent(ViewBlock* block, bool is_root, float* width
                                     float* min_x, float* min_y) {
     if (!(block->scroller || is_root) || !block->is_element()) return;
     ViewElement* element = lam::view_require_element(block);
+    if (!is_root && block->scroll()->overflow_x == CSS_VALUE_CLIP &&
+        block->scroll()->overflow_y == CSS_VALUE_CLIP) return;
+    LayoutContentBounds bounds = layout_scrollable_content_bounds(element);
     BoxEdges border = layout_box_metrics(block).border;
     for (LayoutAxis axis : layout_axes()) {
         bool horizontal = layout_axis_is_horizontal(axis);
@@ -4204,8 +4207,7 @@ void layout_scroll_container_extent(ViewBlock* block, bool is_root, float* width
         if (!is_root && (horizontal ? block->scroll()->overflow_x : block->scroll()->overflow_y) == CSS_VALUE_CLIP)
             continue;
         // scroll ranges include visible descendants without changing an auto-height ancestor.
-        float low = 0.0f, high = 0.0f;
-        layout_in_flow_content_bounds(element, axis, true, &low, &high);
+        float low = bounds.low[axis], high = bounds.high[axis];
         float* extent = horizontal ? width : height;
         *extent = max(*extent, high + (horizontal ? border.right : border.bottom));
         float* origin = horizontal ? min_x : min_y;

@@ -5,6 +5,7 @@
 #include "radiant/view.hpp"
 #include "radiant/render.hpp"
 #include "radiant/event_hit_test.hpp"
+#include "radiant_render_test_utils.hpp"
 #include "radiant/event.hpp"
 #include "radiant/dom_backed_tree.hpp"
 #include "lambda/input/css/dom_lifecycle.hpp"
@@ -2600,6 +2601,27 @@ TEST_F(DynamicLayoutTest, ZeroPositionedSiblingsSharePaintAndHitOrder) {
         image_free(pixels);
         EXPECT_EQ(hit_at(60.0f,60.0f), element(index == 2 ? "background" : "foreground"));
     }
+}
+
+TEST_F(DynamicLayoutTest, PositionedSvgHitEntersForeignObjectOnce) {
+    load("<!doctype html><style>html,body{margin:0}svg{position:absolute;left:0;top:0}</style>"
+         "<svg width='240' height='120'><foreignObject x='10' y='10' width='120' height='80'>"
+         "<div id='inside' xmlns='http://www.w3.org/1999/xhtml' "
+         "style='position:relative;width:100%;height:100%;background:red'></div></foreignObject></svg>");
+    ASSERT_NE(element("inside"), nullptr);
+    EXPECT_EQ(hit_at(40.0f, 40.0f), element("inside"));
+}
+
+TEST_F(DynamicLayoutTest, UnorderedLayersKeepProjectedTreeOrderForEqualKeys) {
+    load("<!doctype html><style>body{margin:0}i{position:absolute;left:0;top:0;width:80px;"
+         "height:80px;background:red}</style><i style='z-index:9'></i><i style='z-index:2'></i>"
+         "<section><article><i id='top' style='z-index:9;background:blue'></i></article></section>"
+         "<i style='z-index:7'></i><i style='z-index:-2'></i>");
+    RenderOutputTarget target = {};
+    render_output_target_init(&target, RENDER_OUTPUT_SCREEN, nullptr);
+    ASSERT_EQ(render_output_render_view_tree_to_target(&ui, document->view_tree, &target), 0);
+    test_radiant_expect_surface_pixel(ui.surface, 40, 40, 0, 0, 255);
+    EXPECT_EQ(hit_at(40.0f, 40.0f), element("top"));
 }
 
 TEST_F(DynamicLayoutTest, StringListMarkersPaintAndRefreshAfterStyleChanges) {

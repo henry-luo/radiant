@@ -1,21 +1,6 @@
 #include "render.hpp"
 #include "lib/log.h"
 
-static Bound dl_replay_offset_clip_to_surface(const Bound* clip, ImageSurface* surface,
-                                              float offset_x, float offset_y) {
-    Bound bound;
-    // Tile replay historically clamps each edge only on the side that can exceed the tile.
-    bound.left = clip->left - offset_x;
-    if (bound.left < 0) bound.left = 0;
-    bound.top = clip->top - offset_y;
-    if (bound.top < 0) bound.top = 0;
-    bound.right = clip->right - offset_x;
-    if (bound.right > surface->width) bound.right = (float)surface->width;
-    bound.bottom = clip->bottom - offset_y;
-    if (bound.bottom > surface->height) bound.bottom = (float)surface->height;
-    return bound;
-}
-
 void dl_replay_fill_surface_rect(ImageSurface* surface,
                                  const DisplayReplayDirtyClip* dirty_clip,
                                  const DlFillSurfaceRect* fill) {
@@ -36,7 +21,7 @@ void dl_replay_fill_surface_rect_at_offset(ImageSurface* surface, ScratchArena* 
                                            float offset_x, float offset_y) {
     if (!fill) return;
     Rect rect = {fill->x - offset_x, fill->y - offset_y, fill->w, fill->h};
-    Bound bound = dl_replay_offset_clip_to_surface(&fill->clip, surface, offset_x, offset_y);
+    Bound bound = dl_replay_clip_at_offset(&fill->clip, surface, offset_x, offset_y);
 
     ClipShape shapes[RDT_MAX_CLIP_SHAPES];
     ClipShape* shape_ptrs[RDT_MAX_CLIP_SHAPES];
@@ -76,7 +61,7 @@ void dl_replay_blit_surface_scaled_at_offset(ImageSurface* surface, ScratchArena
     if (!source) return;
     Rect dst_rect = {blit->dst_x - offset_x, blit->dst_y - offset_y,
                      blit->dst_w, blit->dst_h};
-    Bound bound = dl_replay_offset_clip_to_surface(&blit->clip, surface, offset_x, offset_y);
+    Bound bound = dl_replay_clip_at_offset(&blit->clip, surface, offset_x, offset_y);
 
     ClipShape shapes[RDT_MAX_CLIP_SHAPES];
     ClipShape* shape_ptrs[RDT_MAX_CLIP_SHAPES];
@@ -112,7 +97,7 @@ void dl_replay_webview_layer_placeholder_at_offset(ImageSurface* surface,
 
     Rect dst_rect = {placeholder->dst_x - offset_x, placeholder->dst_y - offset_y,
                      placeholder->dst_w, placeholder->dst_h};
-    Bound bound = dl_replay_offset_clip_to_surface(&placeholder->clip, surface,
+    Bound bound = dl_replay_clip_at_offset(&placeholder->clip, surface,
                                                   offset_x, offset_y);
     RasterPaintContext raster = raster_paint_context(surface, &bound, nullptr, 0);
     raster_blit_surface_scaled(&raster, src, nullptr, &dst_rect, SCALE_MODE_LINEAR);

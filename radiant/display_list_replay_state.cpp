@@ -14,6 +14,7 @@ DisplayReplayDirtyClip dl_replay_push_dirty_clip(RdtVector* vec,
     clip.active = true;
 
     clip.path = lam::up(rdt_path_new());
+    if (!clip.path) { vec->failed = true; return clip; }
     float left = clip.bounds.left;
     float top = clip.bounds.top;
     float right = clip.bounds.right;
@@ -44,4 +45,25 @@ void dl_replay_intersect_dirty_clip(const DisplayReplayDirtyClip* clip, Bound* b
     if (bounds->top < clip->bounds.top) bounds->top = clip->bounds.top;
     if (bounds->right > clip->bounds.right) bounds->right = clip->bounds.right;
     if (bounds->bottom > clip->bounds.bottom) bounds->bottom = clip->bounds.bottom;
+}
+
+Bound dl_replay_clip_at_offset(const Bound* clip, const ImageSurface* surface,
+                                      float offset_x, float offset_y) {
+    float max_w = surface ? (float)surface->width : 0.0f;
+    float max_h = surface ? (float)surface->height : 0.0f;
+    Bound bound = {};
+    if (!clip) {
+        bound.right = max_w;
+        bound.bottom = max_h;
+        return bound;
+    }
+    bound.left = clip->left - offset_x;
+    if (bound.left < 0.0f) bound.left = 0.0f;
+    bound.top = clip->top - offset_y;
+    if (bound.top < 0.0f) bound.top = 0.0f;
+    bound.right = clip->right - offset_x;
+    if (bound.right > max_w) bound.right = max_w;
+    bound.bottom = clip->bottom - offset_y;
+    if (bound.bottom > max_h) bound.bottom = max_h;
+    return bound;
 }

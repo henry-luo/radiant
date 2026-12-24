@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "render_metrics.hpp"
 #include "render_effect_raster_fallback.hpp"
 #include "render_glyph_run_raster_lower.hpp"
 #include "layout.hpp"
@@ -656,29 +657,24 @@ TextRect* RenderTextPaintIterator::next(bool combine_visual_rtl) {
     return nullptr;
 }
 
-static bool render_text_trace_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        // Browser-scale pages hit text and glyph loops thousands of times; keep
-        // those diagnostics opt-in so normal rendering is not log-bound.
-        enabled = (getenv("RADIANT_TRACE_TEXT") || getenv("RADIANT_TRACE_RENDER")) ? 1 : 0;
-    }
-    return enabled != 0;
-}
-
 static void render_text_inline_background(RasterRenderContext* rdcon, ViewText* text_view,
                                           TextRect* text_rect, DomElement* parent_elem,
                                           float x, float y);
 static void render_text_inline_border(RasterRenderContext* rdcon, ViewText* text_view,
                                       TextRect* text_rect, DomElement* parent_elem,
                                       float x, float y, const Rect* bg_rect);
-static bool render_text_paint_background_and_shadows(RasterRenderContext* rdcon, unsigned char* str,
-                                              TextRect* text_rect, TextShadow* text_shadow,
-                                              CssEnum text_transform, bool preserve_spaces,
-                                              float space_width, float scaled_space_width,
-                                              float cjk_spacing, CssEnum justify_mode,
-                                              float x, float y, DomElement* parent_elem,
-                                              const RenderTextEmphasis* emphasis, bool collapse_segment_breaks);
+struct HorizontalTextRun {
+    unsigned char* source;
+    TextRect* rect;
+    const RenderTextEmphasis* emphasis;
+    CssEnum transform, justify;
+    bool preserve_spaces, collapse_segment_breaks;
+    float x, y, space_width, gap;
+    int selection_start, selection_end;
+};
+
+static bool render_text_paint_background_and_shadows(RasterRenderContext* rdcon,
+        const HorizontalTextRun& run, TextShadow* text_shadow, DomElement* parent_elem);
 static LoadedGlyph* render_text_load_glyph_for_paint(RasterRenderContext* rdcon,
                                                      uint32_t codepoint,
                                                      unsigned char* cursor,
@@ -859,6 +855,7 @@ static void render_native_cluster_emit(RenderNativeTextCluster* cluster,
 static void render_native_cluster_glyph(void* pointer, const GlyphBitmap* bitmap,
         float x, float y) {
     RenderNativeTextCluster* cluster = (RenderNativeTextCluster*)pointer;
+    RENDER_METRIC_ADD(horizontal_cluster_glyphs, 1);
     render_native_cluster_emit(cluster, bitmap,
         bitmap ? roundf(cluster->x + x * cluster->scale + (float)bitmap->bearing_x) : 0.0f,
         bitmap ? roundf(cluster->baseline_y + y * cluster->scale - (float)bitmap->bearing_y) : 0.0f, true);
@@ -869,7 +866,7 @@ static void render_native_cluster_emphasis(RenderNativeTextCluster* cluster,
     if (!emphasis || !emphasis->handle || !text_emphasis_marks_codepoint(first)) return;
     float x = 0.0f, y = 0.0f;
     LoadedGlyph* mark = render_text_emphasis_bitmap_glyph(emphasis, first, cluster->x,
-        cluster->baseline_y, advance * cluster->scale, cluster->scale, &x, &y);
+        cluster->baseline_y, advance, cluster->scale, &x, &y);
     Color saved = cluster->color;
     if (!cluster->shadow && !cluster->raster->font.style->text_emphasis_color_current)
         cluster->color = emphasis->color;
@@ -908,7 +905,7 @@ static bool render_native_paint_cluster(RenderNativeTextCluster* cluster,
                 return false;
             }
             if (paint) render_native_cluster_emphasis(cluster, emphasis, first,
-                unit_advance - text_character_spacing(cluster->raster->font.style, first));
+                (unit_advance - text_character_spacing(cluster->raster->font.style, first)) * cluster->scale);
             pen += unit_advance;
             unit += unit_bytes; context = following;
         }
@@ -930,6 +927,117 @@ static bool render_native_paint_cluster(RenderNativeTextCluster* cluster,
     }
     *justify = next; *bytes = source.source_bytes;
     return true;
+}
+
+// consume a borrowed bitmap before loading emphasis, which can reuse the same storage (D5.5.1).
+static float render_horizontal_glyph(RenderNativeTextCluster& cluster, const HorizontalTextRun& run,
+        uint32_t cp, unsigned char* cursor, unsigned char* end, const FontStyleDesc& style) {
+    RasterRenderContext* rdcon = cluster.raster;
+    float s = cluster.scale;
+    RENDER_METRIC_ADD(horizontal_glyph_loads, 1);
+    LoadedGlyph* glyph = cluster.shadow
+        ? font_load_glyph(font_box_handle(&rdcon->font), &style, cp, true)
+        : render_text_load_glyph_for_paint(rdcon, cp, cursor, end);
+    if (!glyph) {
+        float width = rdcon->font.style->space_width;
+        if (!cluster.shadow) {
+            Rect rect = render_text_missing_glyph_rect(&rdcon->font, cluster.x / s, run.y / s, width);
+            rect.x *= s; rect.y *= s; rect.width *= s; rect.height *= s;
+            rc_fill_surface_rect(rdcon, rdcon->ui_context->surface, &rect, render_text_missing_glyph_color().c,
+                &rdcon->block.clip, rdcon->clip_shapes, rdcon->clip_shape_depth);
+        }
+        return width * s;
+    }
+
+    uint64_t start = time_now_ns();
+    // bitmap bearings use the platform baseline without layout half-leading.
+    cluster.baseline_y = run.y + render_text_baseline_y(&rdcon->font, 0.0f) * s;
+    uint64_t draw = time_now_ns();
+    render_profiler_add_sample(rdcon->profiler, RENDER_PROFILE_FONT_METRICS, time_elapsed_ms_f(start, draw));
+    float advance = glyph->advance_x;
+    render_native_cluster_emit(&cluster, &glyph->bitmap,
+        roundf(cluster.x + glyph->bitmap.bearing_x), roundf(cluster.baseline_y - glyph->bitmap.bearing_y), true);
+    if (!cluster.shadow) cluster.color = rdcon->color;
+    render_native_cluster_emphasis(&cluster, run.emphasis, cp, advance);
+    if (!cluster.shadow) render_profiler_add_sample(rdcon->profiler, RENDER_PROFILE_GLYPH_DRAW,
+        time_elapsed_ms_f(draw, time_now_ns()));
+    return advance + text_character_spacing(rdcon->font.style, cp) * s;
+}
+
+// each shadow and the foreground walk the same source byte range with an independent pen.
+static float render_horizontal_text(const HorizontalTextRun& run, RenderNativeTextCluster& cluster) {
+    RasterRenderContext* rdcon = cluster.raster;
+    unsigned char* p = run.source + run.rect->start_index;
+    unsigned char* end = p + run.rect->length;
+    bool has_space = render_text_source_has_space(run.source, run.rect->start_index, run.preserve_spaces);
+    bool word_start = layout_text_source_word_start(run.source, run.rect->start_index);
+    TextJustifyContext justify = {};
+    FontStyleDesc style = {};
+    if (cluster.shadow) style = font_style_desc_from_prop(rdcon->font.style);
+    float gap = run.justify == CSS_VALUE_INTER_WORD ? 0.0f : run.gap;
+    float x = run.x;
+    while (p < end) {
+        if (is_space(*p)) {
+            if (render_text_space_survives(run.source, p, run.preserve_spaces, run.collapse_segment_breaks, has_space)) {
+                has_space = true;
+                if (text_justify_character_gap(&justify, ' ', run.justify)) x += gap;
+                x += run.space_width;
+            }
+            word_start = true;
+            p++;
+            continue;
+        }
+        has_space = false;
+        Color color = cluster.color;
+        if (!cluster.shadow) {
+            auto offset = p - run.source;
+            color = offset >= run.selection_start && offset < run.selection_end
+                ? cluster.parent->inl()->selection_color : rdcon->color;
+        }
+        cluster.color = color;
+        cluster.x = x;
+        cluster.baseline_y = run.y;
+        size_t bytes = 0;
+        float advance = 0.0f;
+        if (render_native_paint_cluster(&cluster, p, end, &justify, run.justify, gap, run.emphasis,
+                &bytes, &advance, run.transform, word_start)) {
+            p += bytes;
+            x = cluster.x + advance * cluster.scale;
+            word_start = false;
+            continue;
+        }
+        uint32_t codepoint;
+        int consumed = str_utf8_decode((const char*)p, (size_t)(end - p), &codepoint);
+        if (consumed <= 0) { p++; continue; }
+        p += consumed;
+        // variation selectors belong to the preceding glyph and must not initiate a font lookup.
+        if (codepoint == 0x00AD || text_codepoint_has_zero_advance(codepoint)) {
+            text_justify_character_gap(&justify, codepoint, run.justify);
+            continue;
+        }
+        uint32_t transformed[3];
+        int count = apply_text_transform_full(codepoint, run.transform, word_start, transformed);
+        word_start = false;
+        for (int i = 0; i < count; i++) {
+            uint32_t cp = transformed[i];
+            if (!cluster.shadow) {
+                cp = render_text_resolve_mathlive_fallback_glyph(cp);
+                if (!cp) cp = text_nul_glyph_codepoint(font_box_handle(&rdcon->font));
+            } else if (!cp) continue;
+            bool character_gap = text_justify_character_gap(&justify, cp, run.justify);
+            if (text_codepoint_has_zero_advance(cp)) continue;
+            if (gap > 0.0f && character_gap) x += gap;
+            float synthetic = 0.0f;
+            if (render_text_synthesized_space_advance(&rdcon->font, cp, &synthetic)) {
+                x += synthetic * cluster.scale;
+                continue;
+            }
+            cluster.x = x;
+            cluster.color = color;
+            x += render_horizontal_glyph(cluster, run, cp, p, end, style);
+        }
+    }
+    return x;
 }
 
 static unsigned preview_text_units(const unsigned char* p, const unsigned char* end) {
@@ -1061,7 +1169,7 @@ void render_text_view(RasterRenderContext* rdcon, ViewText* text_view) {
         render_text_inline_background(rdcon, text_view, text_rect, parent_elem, x, y);
         render_text_selection_rect(rdcon, text_view, text_rect);
 
-        if (text_orientation_is_vertical(layout_text_orientation_policy(text_view))) {
+        if (vertical_text) {
             PaintGlyphRun run = {};
             lam::Temp<char> content(render_text_rect_glyph_run(text_view, text_rect,
                 &rdcon->font, rdcon->color, rdcon->block.x / s, rdcon->block.y / s, &run,
@@ -1088,177 +1196,23 @@ void render_text_view(RasterRenderContext* rdcon, ViewText* text_view) {
         }
 
         x += text_rect->ruby_alignment_offset * s;
-        unsigned char* p = str + text_rect->start_index;  unsigned char* end = p + text_rect->length;
-        if (render_text_trace_enabled()) {
-        }
-
-        float scaled_space_width = rdcon->font.style->space_width * s;
         RenderTextJustification justification = render_text_justification(text_rect, text_justify);
-        float space_width = (text_space_advance(rdcon->font.style) + justification.word) * s;
-        float justification_per_gap = justification.character * s;
-
-        // Render the text with adjusted spacing
-        bool has_space = render_text_source_has_space(str, text_rect->start_index, preserve_spaces);
-        uint32_t codepoint;
-        bool is_word_start = layout_text_source_word_start(str, text_rect->start_index);
-        int char_index = text_rect->start_index;  // Track character offset for selection
-        TextJustifyContext justify_context = {};
-
-        bool shadow_prepass = text_shadow != nullptr;
-        if (shadow_prepass && !render_text_paint_background_and_shadows(rdcon, str, text_rect,
-                text_shadow, text_transform, preserve_spaces, space_width,
-                scaled_space_width, text_justify == CSS_VALUE_INTER_WORD ? 0.0f : justification_per_gap,
-                text_justify, x, y, parent_elem, &emphasis, ruby_segment_breaks)) {
+        bool selection = has_selection && has_selection_foreground;
+        HorizontalTextRun run = {str, text_rect, &emphasis, text_transform, text_justify,
+            preserve_spaces, ruby_segment_breaks, x, y,
+            (text_space_advance(rdcon->font.style) + justification.word) * s, justification.character * s,
+            selection ? sel_start : 0, selection ? sel_end : 0};
+        if (text_shadow && !render_text_paint_background_and_shadows(rdcon, run, text_shadow, parent_elem)) {
             rdcon->paint_failed = true;
             log_error("[TEXT_SHADOW_CAPTURE] native glyph layer capture failed");
         }
 
         // background/shadows precede underline/overline, then glyph ink and line-through.
         render_text_decorations(rdcon, str, text_rect, true);
-        while (p < end) {
-            // Check if current character is in selection range
-            bool is_selected = has_selection && char_index >= sel_start && char_index < sel_end;
-
-            // log_debug("draw character '%c'", *p);
-            if (is_space(*p)) {
-                if (render_text_space_survives(str, p, preserve_spaces, ruby_segment_breaks, has_space)) {
-                    has_space = true;
-                    if (text_justify_character_gap(&justify_context, ' ', text_justify))
-                        x += justification_per_gap;
-                    // Render space by advancing x position
-                    // All spaces are rendered (not just non-trailing) because layout has
-                    // already determined correct positioning including inter-element whitespace
-                    x += space_width;  // Use adjusted space width for justified text
-                }
-                // else  // skip consecutive spaces
-                is_word_start = true;  // Next non-space is word start
-                p++;
-                char_index++;
-            }
-            else {
-                has_space = false;
-                Color cluster_color = is_selected && has_selection_foreground
-                    ? parent_elem->inl()->selection_color : rdcon->color;
-                RenderNativeTextCluster cluster = {rdcon, nullptr, parent_elem, cluster_color,
-                    x, y, s, 0.0f, 0.0f,
-                    {INFINITY, INFINITY, -INFINITY, -INFINITY}, !shadow_prepass, false};
-                size_t cluster_bytes = 0; float cluster_advance = 0.0f;
-                if (render_native_paint_cluster(&cluster, p, end, &justify_context,
-                        text_justify, justification_per_gap, &emphasis, &cluster_bytes, &cluster_advance,
-                        text_transform, is_word_start)) {
-                    p += cluster_bytes;
-                    char_index += (int)cluster_bytes; // INT_CAST_OK: source byte offset used for selection.
-                    x = cluster.x + cluster_advance * s;
-                    is_word_start = false;
-                    rdcon->paint_failed = rdcon->paint_failed || cluster.failed;
-                    continue;
-                }
-                int bytes = str_utf8_decode((const char*)p, (size_t)(end - p), &codepoint);
-                if (bytes <= 0) { p++; char_index++; continue; }
-                p += bytes; char_index += bytes;
-
-                // Variation selectors are consumed by the preceding glyph; asking
-                // CoreText to paint them standalone triggers hidden UI-font lookup.
-                if (codepoint == 0x00AD || text_codepoint_has_zero_advance(codepoint)) {
-                    text_justify_character_gap(&justify_context, codepoint, text_justify);
-                    continue;
-                }
-
-                // Apply text-transform before loading glyph
-                uint32_t tt_out[3];
-                int tt_count = apply_text_transform_full(codepoint, text_transform, is_word_start, tt_out);
-                codepoint = tt_out[0];
-                is_word_start = false;
-
-                for (int tti = 0; tti < tt_count; tti++) {
-                    uint32_t render_cp = render_text_resolve_mathlive_fallback_glyph(tt_out[tti]);
-                    if (render_cp == 0) render_cp = text_nul_glyph_codepoint(font_box_handle(&rdcon->font));
-                    bool character_gap = text_justify_character_gap(&justify_context, render_cp, text_justify);
-                    if (text_codepoint_has_zero_advance(render_cp)) continue;
-                    if (justification_per_gap > 0.0f &&
-                        text_justify != CSS_VALUE_INTER_WORD &&
-                        character_gap) {
-                        x += justification_per_gap;
-                    }
-
-                    float synthetic_advance = 0.0f;
-                    if (render_text_synthesized_space_advance(&rdcon->font, render_cp, &synthetic_advance)) {
-                        x += synthetic_advance * s;
-                        continue;
-                    }
-
-                    static int glyph_debug_count = 0;
-                    if (render_text_trace_enabled() && glyph_debug_count < 500) {
-                        glyph_debug_count++;
-                    }
-
-                    LoadedGlyph* glyph = render_text_load_glyph_for_paint(rdcon, render_cp, p, end);
-                    if (!glyph) {
-                        // share the missing-glyph geometry with offscreen text captures.
-                        Rect rect = render_text_missing_glyph_rect(&rdcon->font, x / s, y / s, scaled_space_width / s);
-                        rect.x *= s; rect.y *= s; rect.width *= s; rect.height *= s;
-                        rc_fill_surface_rect(rdcon, rdcon->ui_context->surface, &rect, render_text_missing_glyph_color().c, &rdcon->block.clip, rdcon->clip_shapes, rdcon->clip_shape_depth);
-                        x += scaled_space_width;
-                    }
-                    else {
-                        // draw the glyph to the image buffer — use rendering ascender for glyph bitmap placement.
-                        // font_get_rendering_ascender() returns the raw platform ascent (e.g. CoreText ascent on
-                        // macOS) WITHOUT half-leading.  The glyph bitmap's bearing_y is measured from this
-                        // platform baseline, so we must use the same value here.  Layout uses
-                        // fprop->ascender (= init_ascender, which INCLUDES half-leading) for CSS vertical-
-                        // align math, but text_rect.y already incorporates lead_y so the absolute baseline
-                        // y = text_rect.y + rendering_ascender == init_ascender + lead_y  is correct.
-                        float ascend;
-                        {
-                            uint64_t tfm1 = time_now_ns();
-                            ascend = render_text_baseline_y(&rdcon->font, 0.0f) * rdcon->raster_scale;
-                            uint64_t tfm2 = time_now_ns();
-                            render_profiler_add_sample(rdcon->profiler, RENDER_PROFILE_FONT_METRICS,
-                                time_elapsed_ms_f(tfm1, tfm2));
-                        }
-                        // Debug: Check bitmap data for Monaco (capped to avoid log spam)
-                        static int bitmap_debug_count = 0;
-                        const char* _dbg_fname = font_box_handle(&rdcon->font) ? font_handle_get_family_name(font_box_handle(&rdcon->font)) : NULL;
-                        if (bitmap_debug_count < 50 && _dbg_fname &&
-                            strcmp(_dbg_fname, "Monaco") == 0) {
-                            bitmap_debug_count++;
-                        }
-
-                        uint64_t t3 = time_now_ns();
-
-                        if (parent_elem && !shadow_prepass) {
-                            Rect border = render_text_background_border_box(
-                                parent_elem, rdcon->block.x, rdcon->block.y, s);
-                            render_paint_text_background_glyph(rdcon, parent_elem, border, &glyph->bitmap,
-                                roundf(x + glyph->bitmap.bearing_x), roundf(y + ascend - glyph->bitmap.bearing_y));
-                        }
-                        Color glyph_saved_color = rdcon->color;
-                        if (is_selected && has_selection_foreground)
-                            rdcon->color = parent_elem->inl()->selection_color;
-                        draw_glyph(rdcon, &glyph->bitmap, lroundf(x + glyph->bitmap.bearing_x), lroundf(y + ascend - glyph->bitmap.bearing_y));
-                        rdcon->color = glyph_saved_color;
-                        float glyph_advance = glyph->advance_x;
-                        if (emphasis.handle && text_emphasis_marks_codepoint(render_cp)) {
-                            float mark_x, mark_y;
-                            LoadedGlyph* mark = render_text_emphasis_bitmap_glyph(&emphasis,
-                                render_cp, x, y + ascend, glyph_advance, s, &mark_x, &mark_y);
-                            if (mark) {
-                                Color text_color = rdcon->color;
-                                if (!rdcon->font.style->text_emphasis_color_current)
-                                    rdcon->color = emphasis.color;
-                                draw_glyph(rdcon, &mark->bitmap, mark_x, mark_y);
-                                rdcon->color = text_color;
-                            } else rdcon->paint_failed = true;
-                        }
-                        uint64_t t4 = time_now_ns();
-                        render_profiler_add_sample(rdcon->profiler, RENDER_PROFILE_GLYPH_DRAW,
-                            time_elapsed_ms_f(t3, t4));
-                        // advance to the next position (include letter-spacing)
-                        x += glyph_advance + text_character_spacing(rdcon->font.style, render_cp) * s;
-                    }
-                } // end for tti (full case mapping expansion)
-            }
-        }
+        RenderNativeTextCluster layer = {rdcon, nullptr, parent_elem, rdcon->color, x, y, s, 0.0f, 0.0f,
+            {INFINITY, INFINITY, -INFINITY, -INFINITY}, !text_shadow, false};
+        x = render_horizontal_text(run, layer);
+        rdcon->paint_failed = rdcon->paint_failed || layer.failed;
         x = render_text_trailing_marks(rdcon, text_rect, x, y);
         render_text_decorations(rdcon, str, text_rect, false);
     }
@@ -1430,13 +1384,10 @@ typedef struct SkipInkGap {
     float x1;
 } SkipInkGap;
 
-static bool render_text_paint_background_and_shadows(RasterRenderContext* rdcon, unsigned char* str,
-                                              TextRect* text_rect, TextShadow* text_shadow,
-                                              CssEnum text_transform, bool preserve_spaces,
-                                              float space_width, float scaled_space_width,
-                                              float cjk_spacing, CssEnum justify_mode,
-                                              float x, float y, DomElement* parent_elem,
-                                              const RenderTextEmphasis* emphasis, bool collapse_segment_breaks) {
+static bool render_text_paint_background_and_shadows(RasterRenderContext* rdcon,
+        const HorizontalTextRun& run, TextShadow* text_shadow, DomElement* parent_elem) {
+    unsigned char* str = run.source;
+    TextRect* text_rect = run.rect;
     if (!rdcon || !str || !text_rect || !text_shadow ||
         !font_box_handle(&rdcon->font) || !rdcon->font.style) return false;
     float s = rdcon->raster_scale;
@@ -1456,130 +1407,11 @@ static bool render_text_paint_background_and_shadows(RasterRenderContext* rdcon,
             CSS_TEXT_DECO_UNDERLINE | CSS_TEXT_DECO_OVERLINE,
             opaque_shadow, false, true};
         if (!direct) record_text_decoration_lines(&decoration, str, text_rect);
-        float left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
-        unsigned char* sp = str + text_rect->start_index;
-        unsigned char* s_end = sp + text_rect->length;
-        float sx_pos = x;
-        bool s_has_space = render_text_source_has_space(str, text_rect->start_index, preserve_spaces);
-        FontStyleDesc sd = font_style_desc_from_prop(rdcon->font.style);
-        bool s_word_start = layout_text_source_word_start(str, text_rect->start_index);
-        TextJustifyContext justify_context = {};
-
-        while (sp < s_end) {
-            if (is_space(*sp)) {
-                if (render_text_space_survives(str, sp, preserve_spaces, collapse_segment_breaks, s_has_space)) {
-                    s_has_space = true;
-                    if (text_justify_character_gap(&justify_context, ' ', justify_mode))
-                        sx_pos += cjk_spacing;
-                    sx_pos += space_width;
-                }
-                s_word_start = true;
-                sp++;
-                continue;
-            }
-
-            s_has_space = false;
-            RenderNativeTextCluster cluster = {rdcon, &shadow_list, parent_elem, opaque_shadow,
-                sx_pos, y, s,
-                roundf(shadow->offset_x * s), roundf(shadow->offset_y * s),
-                {INFINITY, INFINITY, -INFINITY, -INFINITY}, !background_painted, false};
-            size_t cluster_bytes = 0; float cluster_advance = 0.0f;
-            if (render_native_paint_cluster(&cluster, sp, s_end, &justify_context,
-                    justify_mode, cjk_spacing, emphasis, &cluster_bytes, &cluster_advance,
-                    text_transform, s_word_start)) {
-                sp += cluster_bytes;
-                sx_pos = cluster.x + cluster_advance * s;
-                s_word_start = false;
-                left = fminf(left, cluster.ink.left); top = fminf(top, cluster.ink.top);
-                right = fmaxf(right, cluster.ink.right); bottom = fmaxf(bottom, cluster.ink.bottom);
-                decoration.failed = decoration.failed || cluster.failed;
-                continue;
-            }
-            uint32_t s_cp;
-            int s_bytes = str_utf8_decode((const char*)sp, (size_t)(s_end - sp), &s_cp);
-            if (s_bytes <= 0) {
-                sp++;
-                continue;
-            }
-            sp += s_bytes;
-
-            if (s_cp == 0x00AD) {
-                continue;
-            }
-
-            uint32_t s_tt_out[3];
-            int s_tt_count = apply_text_transform_full(s_cp, text_transform, s_word_start, s_tt_out);
-            s_word_start = false;
-
-            for (int sti = 0; sti < s_tt_count; sti++) {
-                uint32_t s_tt_cp = s_tt_out[sti];
-                if (s_tt_cp == 0) {
-                    continue;
-                }
-                bool character_gap = text_justify_character_gap(&justify_context, s_tt_cp, justify_mode);
-                if (text_codepoint_has_zero_advance(s_tt_cp)) continue;
-                if (cjk_spacing > 0.0f && character_gap)
-                    sx_pos += cjk_spacing;
-
-                float synthetic_advance = 0.0f;
-                if (render_text_synthesized_space_advance(&rdcon->font, s_tt_cp, &synthetic_advance)) {
-                    sx_pos += synthetic_advance * s;
-                    continue;
-                }
-
-                LoadedGlyph* s_glyph = font_load_glyph(font_box_handle(&rdcon->font), &sd, s_tt_cp, true);
-                if (!s_glyph) {
-                    sx_pos += scaled_space_width;
-                    continue;
-                }
-
-                float s_ascend;
-                {
-                    uint64_t tfm1 = time_now_ns();
-                    s_ascend = render_text_baseline_y(&rdcon->font, 0.0f) * rdcon->raster_scale;
-                    uint64_t tfm2 = time_now_ns();
-                    render_profiler_add_sample(rdcon->profiler, RENDER_PROFILE_FONT_METRICS,
-                        time_elapsed_ms_f(tfm1, tfm2));
-                }
-
-                float glyph_x = roundf(sx_pos + s_glyph->bitmap.bearing_x);
-                float glyph_y = roundf(y + s_ascend - s_glyph->bitmap.bearing_y);
-                // blank glyphs still advance the pen, but have no mask to record in the shadow.
-                if (render_glyph_bitmap_has_ink(&s_glyph->bitmap)) {
-                    if (!background_painted && parent_elem) {
-                        Rect border = render_text_background_border_box(
-                            parent_elem, rdcon->block.x, rdcon->block.y, s);
-                        render_paint_text_background_glyph(rdcon, parent_elem, border, &s_glyph->bitmap, glyph_x, glyph_y);
-                    }
-                    float sx = glyph_x + roundf(shadow->offset_x * s);
-                    float sy = glyph_y + roundf(shadow->offset_y * s);
-                    int count = shadow_list.item_count();
-                    dl_draw_glyph(&shadow_list, &s_glyph->bitmap,
-                        (int)sx, (int)sy, opaque_shadow, false, nullptr, nullptr, 0); // INT_CAST_OK: rounded glyph bitmap destination pixels
-                    if (shadow_list.item_count() != count + 1) decoration.failed = true;
-                    left = fminf(left, sx); top = fminf(top, sy);
-                    right = fmaxf(right, sx + (float)s_glyph->bitmap.width);
-                    bottom = fmaxf(bottom, sy + (float)s_glyph->bitmap.height);
-                }
-                // loading the mark reuses LoadedGlyph storage; retain the text advance first (D5.5.1).
-                float text_advance = s_glyph->advance_x;
-                if (emphasis && emphasis->handle && text_emphasis_marks_codepoint(s_tt_cp)) {
-                    float mark_x, mark_y;
-                    LoadedGlyph* mark = render_text_emphasis_bitmap_glyph(emphasis, s_tt_cp,
-                        sx_pos + roundf(shadow->offset_x * s),
-                        y + s_ascend + roundf(shadow->offset_y * s),
-                        text_advance, s, &mark_x, &mark_y);
-                    if (!mark) decoration.failed = true;
-                    else if (render_glyph_bitmap_has_ink(&mark->bitmap)) {
-                        int mark_count = shadow_list.item_count();
-                        dl_draw_glyph(&shadow_list, &mark->bitmap,
-                            (int)mark_x, (int)mark_y, opaque_shadow, false, nullptr, nullptr, 0); // INT_CAST_OK: rounded emphasis bitmap destination pixels
-                        if (shadow_list.item_count() != mark_count + 1) decoration.failed = true;
-                    }
-                }
-                sx_pos += text_advance + text_character_spacing(rdcon->font.style, s_tt_cp) * s;
-            }
-        }
+        RenderNativeTextCluster layer = {rdcon, &shadow_list, parent_elem, opaque_shadow, run.x, run.y, s,
+            roundf(shadow->offset_x * s), roundf(shadow->offset_y * s),
+            {INFINITY, INFINITY, -INFINITY, -INFINITY}, !background_painted, false};
+        render_horizontal_text(run, layer);
+        decoration.failed = decoration.failed || layer.failed;
 
         if (direct) {
             // opaque sharp shadows need no capture; recording directly avoids intermediate AA rounding.
@@ -1611,8 +1443,8 @@ static bool render_text_paint_background_and_shadows(RasterRenderContext* rdcon,
         record_text_decoration_lines(&decoration, str, text_rect);
         if (decoration.failed) success = false;
         Bound content = dl_content_bounds(&shadow_list);
-        left = fminf(left, content.left); top = fminf(top, content.top);
-        right = fmaxf(right, content.right); bottom = fmaxf(bottom, content.bottom);
+        float left = fminf(layer.ink.left, content.left), top = fminf(layer.ink.top, content.top);
+        float right = fmaxf(layer.ink.right, content.right), bottom = fmaxf(layer.ink.bottom, content.bottom);
         background_painted = true;
         if (decoration.failed || !(right > left && bottom > top) || !shadow->color.a) {
             dl_destroy(&shadow_list); arenas.destroy(); return;

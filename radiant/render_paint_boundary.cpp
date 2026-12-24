@@ -188,6 +188,29 @@ bool render_paint_boundary_emit_border_side(PaintList* paint, const BorderProp* 
     return render_border_emit_side(rect, border, side, false, render_paint_boundary_path, paint);
 }
 
+bool render_paint_boundary_emit_sides(PaintList* paint, const BorderProp* border, Rect rect) {
+    if (!border) return true;
+    // resolve percentages on a copy. A fragment can have a different size from the source box.
+    BorderProp normalized = *border;
+    resolve_border_radius_percentages(&normalized.radius, rect.width, rect.height);
+    constrain_corner_radii(&normalized.radius, rect.width, rect.height);
+    bool rounded = radiant_corner_has_radius(&normalized.radius);
+    if (rounded) {
+        if (render_paint_boundary_emit_solid_border(paint, &normalized, rect)) return true;
+        RdtPath* clip = render_path_create_rounded_rect(rect, &normalized.radius);
+        if (!clip) return false;
+        int start = paint_list_count(paint);
+        paint_push_clip(paint, clip, nullptr);
+        rdt_path_free(clip);
+        if (paint_list_count(paint) == start) return false;
+    }
+    bool ok = true;
+    for (size_t side = 0; ok && side < 4; side++)
+        ok = render_border_emit_side(rect, &normalized, side, rounded, render_paint_boundary_path, paint);
+    if (rounded) paint_pop_clip(paint);
+    return ok;
+}
+
 static const TableCellProp* boundary_collapsed_cell(ViewBlock* view) {
     if (!view || view->view_type != RDT_VIEW_TABLE_CELL) return nullptr;
     const TableCellProp* cell = view->cell_prop();
@@ -244,7 +267,7 @@ bool render_paint_boundary_emit_simple(PaintList* paint_list, ViewBlock* view, R
     if (render_background_uses_table_layers(view)) return false;
     if (render_document_propagated_body_background(view)) return false;
     if (render_paint_boundary_emit_fragmented_simple(paint_list, view, rect)) return true;
-    // continuous SVG/PDF retain their direct per-side painter beyond the uniform-color fast path.
+    // mixed colors require the shared per-side path painter.
     if (view->bound->border && !boundary_border_uniform_color(view->bound->border)) return false;
     return render_paint_boundary_emit_box(paint_list, view->bound, rect);
 }

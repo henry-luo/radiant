@@ -23,18 +23,6 @@ Rect render_geometry_boundary_rect(const ViewBlock* view, Rect wrapper) {
 }
 
 
-#define DEBUG_RENDER_BLOCK 0
-
-static bool render_block_trace_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        // Color inheritance traces fire for nearly every block on full pages;
-        // keep them opt-in to avoid turning rendering into log I/O.
-        enabled = getenv("RADIANT_TRACE_RENDER") ? 1 : 0;
-    }
-    return enabled != 0;
-}
-
 static bool render_block_clip_empty(const Bound* clip) {
     return !clip || clip->right <= clip->left || clip->bottom <= clip->top;
 }
@@ -58,63 +46,71 @@ static bool render_block_has_visible_child_overflow(RasterRenderContext* rdcon, 
         return false;
     }
 
-    float min_x = 0.0f, max_x = 0.0f;
-    float min_y = 0.0f, max_y = 0.0f;
-    layout_in_flow_content_bounds_cached(lam::view_require_element(block), LAYOUT_AXIS_X, true,
-                                         rdcon ? rdcon->content_bounds_cache : NULL,
-                                         &min_x, &max_x);
-    layout_in_flow_content_bounds_cached(lam::view_require_element(block), LAYOUT_AXIS_Y, true,
-                                         rdcon ? rdcon->content_bounds_cache : NULL,
-                                         &min_y, &max_y);
-    // Relative zero-height vlist rows paint their struts outside the border box.
-    return min_x < 0.0f || max_x > block->width ||
-           min_y < 0.0f || max_y > block->height ||
+    LayoutContentBounds bounds = layout_scrollable_content_bounds(
+        lam::view_require_element(block), rdcon ? rdcon->content_bounds_cache : nullptr);
+    // relative zero-height rows can paint text beyond the computed content boxes.
+    return bounds.low.x < 0.0f || bounds.high.x > block->width ||
+           bounds.low.y < 0.0f || bounds.high.y > block->height ||
            render_text_subtree_overflows_block(rdcon, block);
+}
+
+static RenderBlockVisit& block_visit(RasterRenderContext* rdcon, ViewBlock* block,
+                                     RenderBlockVisit& local) {
+    // direct painting of a projected box must leave its caller's visit intact.
+    RenderBlockVisit& visit = rdcon->visit && (!rdcon->visit->view || rdcon->visit->view == block)
+        ? *rdcon->visit : local;
+    float scale = rdcon->raster_scale > 0 ? rdcon->raster_scale : 1.0f;
+    // offscreen layers can change the coordinate origin inside the same dispatch.
+    if (visit.view != block || visit.x != rdcon->block.x || visit.y != rdcon->block.y ||
+        visit.scale != scale) {
+        visit = {};
+        visit.view = block;
+        visit.x = rdcon->block.x;
+        visit.y = rdcon->block.y;
+        visit.scale = scale;
+        visit.transformed = rdcon->has_transform || transform_has_functions(block->transform_prop());
+    }
+    return visit;
+}
+
+static Rect block_visual_bounds(RasterRenderContext* rdcon, RenderBlockVisit& visit) {
+    if (!visit.measured) {
+        visit.border = render_geometry_block_border_rect(&rdcon->block, visit.view, visit.scale);
+        float outset = render_geometry_block_visual_overflow(visit.view, visit.scale) * visit.scale;
+        visit.visual = view_geometry_expand_rect(visit.border, outset);
+        visit.measured = true;
+    }
+    return visit.visual;
+}
+
+static bool block_bounds_miss(RasterRenderContext* rdcon, RenderBlockVisit& visit, Bound area) {
+    if (visit.transformed || view_geometry_bounds_intersect(
+            view_geometry_rect_to_bound(block_visual_bounds(rdcon, visit)), area)) return false;
+    if (!visit.overflow_checked) {
+        visit.overflow = render_block_has_visible_child_overflow(rdcon, visit.view);
+        visit.overflow_checked = true;
+    }
+    return !visit.overflow;
 }
 
 bool render_block_dirty_misses(RasterRenderContext* rdcon, ViewBlock* block) {
     if (!rdcon || !block || !rdcon->has_dirty_union) return false;
-
-    float s = rdcon->raster_scale > 0 ? rdcon->raster_scale : 1.0f;
-    float visual_overflow = render_geometry_block_visual_overflow(block, s) * s;
-    Rect marker_rect = view_geometry_expand_rect(
-        render_geometry_block_border_rect(&rdcon->block, block, s),
-        visual_overflow);
-    Bound dirty = {
-        rdcon->dirty_union.left * s,
-        rdcon->dirty_union.top * s,
-        rdcon->dirty_union.right * s,
-        rdcon->dirty_union.bottom * s
-    };
-    bool has_transform = rdcon->has_transform ||
-        transform_has_functions(block->transform_prop());
-    return !has_transform &&
-        !view_geometry_bounds_intersect(view_geometry_rect_to_bound(marker_rect), dirty) &&
-        !render_block_has_visible_child_overflow(rdcon, block);
+    RenderBlockVisit local = {};
+    auto& visit = block_visit(rdcon, block, local);
+    const Bound& dirty = rdcon->dirty_union;
+    float s = visit.scale;
+    return block_bounds_miss(rdcon, visit,
+        {dirty.left * s, dirty.top * s, dirty.right * s, dirty.bottom * s});
 }
 
 bool render_block_viewport_misses(RasterRenderContext* rdcon, ViewBlock* block) {
     if (!rdcon || !block) return false;
-
-    View* view = static_cast<View*>(block);
-    if (!view->parent) return false;
-    if (block->tag_id == MARKUP_NAME_HTML || block->tag_id == MARKUP_NAME_BODY) return false;
-
-    bool has_transform = rdcon->has_transform ||
-        transform_has_functions(block->transform_prop());
-    if (has_transform) return false;
-
-    if (block->position && block->positionp()->first_abs_child) {
+    RenderBlockVisit local = {};
+    auto& visit = block_visit(rdcon, block, local);
+    if (visit.viewport_admitted || !block->parent || block->tag_id == MARKUP_NAME_HTML ||
+        block->tag_id == MARKUP_NAME_BODY || (block->position && block->positionp()->first_abs_child))
         return false;
-    }
-    float s = rdcon->raster_scale > 0 ? rdcon->raster_scale : 1.0f;
-    float visual_overflow = render_geometry_block_visual_overflow(block, s) * s;
-    Rect marker_rect = view_geometry_expand_rect(
-        render_geometry_block_border_rect(&rdcon->block, block, s),
-        visual_overflow);
-    Bound marker_bound = view_geometry_rect_to_bound(marker_rect);
-    return !view_geometry_bounds_intersect(marker_bound, rdcon->block.clip) &&
-        !render_block_has_visible_child_overflow(rdcon, block);
+    return block_bounds_miss(rdcon, visit, rdcon->block.clip);
 }
 
 struct RenderRetainedDirtySource {
@@ -150,7 +146,9 @@ static bool render_block_solid_box(RasterRenderContext* rdcon, ViewBlock* block,
         !render_paint_background_is_simple(bound->background)) return false;
     float scale = rdcon->raster_scale;
     if (!isfinite(scale) || scale <= 0) return false;
-    *rect = render_geometry_block_border_rect(&rdcon->block, block, scale);
+    RenderBlockVisit local = {};
+    auto& visit = block_visit(rdcon, block, local);
+    *rect = visit.measured ? visit.border : render_geometry_block_border_rect(&rdcon->block, block, scale);
     RdtMatrix density = rdt_matrix_scale(scale, scale);
     float x = rect->x / scale, y = rect->y / scale;
     float left, top, right, bottom;
@@ -215,17 +213,9 @@ bool render_block_try_retained_fragment(RasterRenderContext* rdcon, ViewBlock* b
     }
     if (!rdcon->has_dirty_union) return false;
 
-    float s = rdcon->raster_scale > 0 ? rdcon->raster_scale : 1.0f;
-    float visual_overflow = render_geometry_block_visual_overflow(block, s) * s;
-    Rect marker_rect = view_geometry_expand_rect(
-        render_geometry_block_border_rect(&rdcon->block, block, s),
-        visual_overflow);
-    Bound marker_bound = {
-        marker_rect.x,
-        marker_rect.y,
-        marker_rect.x + marker_rect.width,
-        marker_rect.y + marker_rect.height
-    };
+    RenderBlockVisit local = {};
+    Bound marker_bound = view_geometry_rect_to_bound(
+        block_visual_bounds(rdcon, block_visit(rdcon, block, local)));
     RenderRetainedDirtySource source = {
         rdcon->ui_context ? rdcon->ui_context->document.get() : nullptr,
         static_cast<View*>(block)
@@ -248,11 +238,8 @@ RenderElementMarkerScope render_element_marker_begin(RasterRenderContext* rdcon,
         return scope;
     }
 
-    float s = rdcon->raster_scale > 0 ? rdcon->raster_scale : 1.0f;
-    float visual_overflow = render_geometry_block_visual_overflow(block, s) * s;
-    Rect marker_rect = view_geometry_expand_rect(
-        render_geometry_block_border_rect(&rdcon->block, block, s),
-        visual_overflow);
+    RenderBlockVisit local = {};
+    Rect marker_rect = block_visual_bounds(rdcon, block_visit(rdcon, block, local));
     uint32_t view_id = static_cast<View*>(block)->id;
     if (rdcon->presentation_damage && rdcon->dl == rdcon->presentation_damage_list.get())
         presentation_damage_note_candidate(rdcon->presentation_damage.get(), block);
@@ -310,7 +297,10 @@ static bool render_collapsed_borders(RasterRenderContext* rdcon, ViewBlock* view
 void render_bound(RasterRenderContext* rdcon, ViewBlock* view) {
     if (!render_paint_phase_has_boundary(rdcon->paint_phase, view)) return;
     float s = rdcon->raster_scale;
-    Rect rect = render_geometry_boundary_rect(view, render_geometry_block_border_rect(&rdcon->block, view, s));
+    RenderBlockVisit local = {};
+    auto& visit = block_visit(rdcon, view, local);
+    Rect rect = render_geometry_boundary_rect(view, visit.measured ? visit.border :
+        render_geometry_block_border_rect(&rdcon->block, view, s));
     Rect solid_rect = {}; Color solid_color = {};
     if (render_block_solid_box(rdcon, view, &solid_rect, &solid_color)) {
         // this complete atomic box has no other paint; its canonical leaf needs no caller clip snapshot.
@@ -375,31 +365,6 @@ void render_outline_deferred(RasterRenderContext* rdcon, ViewBlock* view) {
     rdcon->block = saved;
 }
 
-static void render_block_debug_rect(RasterRenderContext* rdcon, Rect rect, Bound* clip) {
-    RdtPath* p = rdt_path_new();
-    rdt_path_move_to(p, rect.x, rect.y);
-    rdt_path_line_to(p, rect.x + rect.width, rect.y);
-    rdt_path_line_to(p, rect.x + rect.width, rect.y + rect.height);
-    rdt_path_line_to(p, rect.x, rect.y + rect.height);
-    rdt_path_close(p);
-
-    float dash_pattern[2] = {8.0f, 8.0f};
-    Color debug_color;
-    debug_color.r = 255; debug_color.g = 0; debug_color.b = 0; debug_color.a = 100;
-
-    RdtPath* clip_p = rdt_path_new();
-    rdt_path_add_rect(clip_p, clip->left, clip->top,
-                      clip->right - clip->left, clip->bottom - clip->top, 0, 0);
-    rc_push_clip(rdcon, clip_p, NULL);
-
-    rc_stroke_path(rdcon, p, debug_color, 2.0f, RDT_CAP_BUTT, RDT_JOIN_MITER,
-                   dash_pattern, 2, NULL);
-
-    rc_pop_clip(rdcon);
-    rdt_path_free(clip_p);
-    rdt_path_free(p);
-}
-
 typedef struct RenderBlockPhase {
     BlockBlot parent_block;
     FontBox parent_font;
@@ -419,11 +384,6 @@ typedef struct RenderBlockChildrenPhase {
     uint64_t start_time;
     bool has_children;
 } RenderBlockChildrenPhase;
-
-typedef struct RenderBlockPaintResult {
-    double children_time;
-    bool painted;
-} RenderBlockPaintResult;
 
 static bool render_block_skip_paint(RasterRenderContext* rdcon, ViewBlock* block, bool allow_solid_box) {
     if (!rdcon || !block) {
@@ -523,17 +483,6 @@ static void render_block_paint_self(RasterRenderContext* rdcon, ViewBlock* block
     float s = rdcon->raster_scale;
     rdcon->block.x = phase->parent_block.x + block->x * s;
     rdcon->block.y = phase->parent_block.y + block->y * s;
-
-    if (DEBUG_RENDER_BLOCK) {
-        Rect rc;
-        rc.x = rdcon->block.x - (block->bound ? block->boundary()->margin.left * s : 0);
-        rc.y = rdcon->block.y - (block->bound ? block->boundary()->margin.top * s : 0);
-        rc.width = block->width * s +
-            (block->bound ? (block->boundary()->margin.left + block->boundary()->margin.right) * s : 0);
-        rc.height = block->height * s +
-            (block->bound ? (block->boundary()->margin.top + block->boundary()->margin.bottom) * s : 0);
-        render_block_debug_rect(rdcon, rc, &rdcon->block.clip);
-    }
 }
 
 static bool block_should_paint_children(ViewBlock* block) {
@@ -550,12 +499,7 @@ static bool block_should_paint_children(ViewBlock* block) {
 static void render_block_apply_inherited_color(RasterRenderContext* rdcon, ViewBlock* block) {
     if (!rdcon || !block) return;
     if (block->in_line && block->inl()->has_color) {
-        if (render_block_trace_enabled()) {
-        }
         rdcon->color = block->inl()->color;
-    } else {
-        if (render_block_trace_enabled()) {
-        }
     }
 }
 
@@ -608,7 +552,12 @@ static void render_block_walk_children_phase(RasterRenderContext* rdcon, ViewBlo
     if (!custom_painted) {
         render_children(rdcon, layout_paint_first_child(block), true);
     }
-    if (phase->overflow_clip_scope.active) render_clip_pop_scope(rdcon, &phase->overflow_clip_scope);
+    if (phase->overflow_clip_scope.active) {
+        uint64_t start = time_now_ns();
+        render_clip_pop_scope(rdcon, &phase->overflow_clip_scope);
+        render_profiler_add_sample(rdcon->profiler, RENDER_PROFILE_OVERFLOW_CLIP,
+            time_elapsed_ms_f(start, time_now_ns()));
+    }
     phase->content_block = rdcon->block;
     // positioned layers apply the owner's overflow only when its containing block requires it.
     rdcon->block = phase->owner_block;
@@ -622,8 +571,9 @@ static void render_block_walk_children_phase(RasterRenderContext* rdcon, ViewBlo
 }
 
 // signed layers share ancestry replay, retaining intervening scroll/overflow scopes.
-static void render_raster_stacking_path(RasterRenderContext* rdcon, View* owner, View* target) {
-    View* child = radiant_stack_path_child(owner, target);
+static void render_raster_stacking_path(RasterRenderContext* rdcon, View* owner, RadiantStackPath& path) {
+    View* target = path.target;
+    View* child = path.next(owner);
     if (!child) return;
     if (child == target) {
         BlockBlot saved = rdcon->block;
@@ -641,7 +591,7 @@ static void render_raster_stacking_path(RasterRenderContext* rdcon, View* owner,
         ViewElement* span = lam::view_as_element(child);
         if (span && span->font) setup_font(rdcon->ui_context, &rdcon->font, span->font);
         if (span && span->in_line && span->inl()->has_color) rdcon->color = span->inl()->color;
-        render_raster_stacking_path(rdcon, child, target);
+        render_raster_stacking_path(rdcon, child, path);
         rdcon->font = font; rdcon->color = color;
         return;
     }
@@ -661,7 +611,7 @@ static void render_raster_stacking_path(RasterRenderContext* rdcon, View* owner,
     bool overflow_applies = radiant_stack_overflow_applies(target, block);
     RenderClipScope overflow = {};
     if (overflow_applies) overflow = render_block_push_contents_scope(rdcon, block);
-    render_raster_stacking_path(rdcon, child, target);
+    render_raster_stacking_path(rdcon, child, path);
     if (overflow.active) render_clip_pop_scope(rdcon, &overflow);
     if (legacy_clip.active) render_clip_pop_scope(rdcon, &legacy_clip);
     if (css_clip.active) render_clip_pop_scope(rdcon, &css_clip);
@@ -675,7 +625,8 @@ static bool render_raster_stacking_layer(void* context, View* owner, View* layer
     RenderClipScope overflow = {};
     if (block && radiant_stack_overflow_applies(layer, owner))
         overflow = render_block_push_contents_scope(rdcon, block);
-    render_raster_stacking_path(rdcon, owner, layer);
+    RadiantStackPath path(owner, layer);
+    render_raster_stacking_path(rdcon, owner, path);
     if (overflow.active) render_clip_pop_scope(rdcon, &overflow);
     rdcon->block = saved;
     return true;
@@ -695,18 +646,8 @@ static double render_block_finish_children_phase(RasterRenderContext* rdcon, Vie
                                                  RenderBlockChildrenPhase* phase) {
     if (!phase) return 0;
 
-    if (phase->has_children) {
-        if (phase->overflow_clip_scope.active) {
-            uint64_t toc1 = time_now_ns();
-            render_clip_pop_scope(rdcon, &phase->overflow_clip_scope);
-            uint64_t toc2 = time_now_ns();
-            render_profiler_add_sample(rdcon->profiler, RENDER_PROFILE_OVERFLOW_CLIP,
-                time_elapsed_ms_f(toc1, toc2));
-        }
-
-        if (render_paint_phase_has_content(rdcon->paint_phase))
-            render_block_deferred_child_outlines(rdcon, block);
-    }
+    if (phase->has_children && render_paint_phase_has_content(rdcon->paint_phase))
+        render_block_deferred_child_outlines(rdcon, block);
 
     return time_elapsed_ms_f(phase->start_time, time_now_ns());
 }
@@ -801,10 +742,9 @@ static void raster_block_paint_finish(RenderPaintBlockDriver* ctx, ViewBlock* bl
     render_block_log_end();
 }
 
-static RenderBlockPaintResult render_block_run_paint_pipeline(RasterRenderContext* rdcon,
+static RenderPaintBlockResult render_block_run_paint_pipeline(RasterRenderContext* rdcon,
                                                               ViewBlock* block,
                                                               void (*content)(RasterRenderContext*, ViewBlock*)) {
-    RenderBlockPaintResult result = {};
     RasterBlockPaintDriver driver = {};
     driver.rdcon = rdcon;driver.content=content;
     RenderPaintBlockOps ops = {};
@@ -813,14 +753,11 @@ static RenderBlockPaintResult render_block_run_paint_pipeline(RasterRenderContex
     ops.paint_self = raster_block_paint_self;
     ops.paint_children = raster_block_paint_children;
     ops.finish = raster_block_paint_finish;
-    RenderPaintBlockResult shared_result = render_paint_block_run(&ops, block);
-    result.children_time = shared_result.children_time;
-    result.painted = shared_result.painted;
-    return result;
+    return render_paint_block_run(&ops, block);
 }
 
 static void render_block_finish_profile(RasterRenderContext* rdcon,
-                                        RenderBlockPaintResult* result,
+                                        RenderPaintBlockResult* result,
                                         uint64_t start_time) {
     if (!rdcon || !result || !result->painted) return;
     double this_total = time_elapsed_ms_f(start_time, time_now_ns());
@@ -846,7 +783,7 @@ void render_block_view_content(RasterRenderContext* rdcon, ViewBlock* block,
     // an external producer can start drawing after a formerly empty background-only recording.
     if (render_block_skip_paint(rdcon, block, !content)) return;
 
-    RenderBlockPaintResult result = {};
+    RenderPaintBlockResult result = {};
     Css3dPaintContext* enclosing = rdcon->css3d_context;
     bool preserve = radiant::transform_preserves_3d(block);
     if (rdcon->dl && !enclosing && preserve) {
