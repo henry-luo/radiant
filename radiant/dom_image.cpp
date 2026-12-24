@@ -79,6 +79,18 @@ static bool image_source_pending(DomDocumentResourceData* data) {
     return false;
 }
 
+extern "C" bool dom_engine_poll_snapshot_image_work(DomDocument* doc) {
+    if (!doc) return false;
+    bool had_work = false;
+    for (DomImageSource* source = image_sources; source; source = source->next) {
+        if (source->document != doc || !source->pending) continue;
+        // a newly completed image still needs its queued load task in this frame.
+        image_source_pending(source);
+        had_work = true;
+    }
+    return had_work;
+}
+
 bool radiant_document_has_pending_image_load_blockers(DomDocument* doc) {
     for (DomImageSource* source = image_sources; source; source = source->next) {
         if (source->document != doc || !source->pending) continue;
@@ -108,28 +120,29 @@ extern "C" bool dom_engine_set_image_source(DomElement* element,const char* name
     if (!source->url) return image_source_complete(element, false);
     auto* ui=(UiContext*)element->doc->js.host_ui_context;
     if(!ui) return image_source_complete(element, false);
-    // A live cache miss queues the transfer; a warm image completes immediately.
+    // Admit the URL to this document's manager before decoding. A shared disk
+    // cache hit can become ready during admission, even for a detached Image.
     radiant_request_live_image(element->doc, ui, source->url, element);
+    NetworkResource* resource = nullptr;
+    if (element->doc->resource_manager && radiant_url_is_http(source->url) &&
+            document_dependency_admits(element->doc, source->url)) {
+        resource = resource_manager_load(element->doc->resource_manager, source->url, RESOURCE_IMAGE,
+            radiant_html_fetch_priority(element->get_attribute("fetchpriority"), PRIORITY_NORMAL), nullptr);
+    }
     ImageSurface* image=load_document_image(element->doc,ui,name);
     if(image) {
         source->surface=image->self;if(element->embed) element->embed->img=lam::up(image);
         return image_source_complete(element, true);
     }
-    if (element->doc->resource_manager && document_dependency_admits(element->doc, name)) {
-        Url* absolute = dom_document_resolve_url(element->doc, name);
-        if (absolute && radiant_url_is_http(absolute)) {
-            NetworkResource* resource = resource_manager_load(element->doc->resource_manager,
-                url_get_href(absolute), RESOURCE_IMAGE,
-                radiant_html_fetch_priority(element->get_attribute("fetchpriority"), PRIORITY_NORMAL), nullptr);
-            if (resource && resource->state != STATE_COMPLETED && resource->state != STATE_CACHED &&
-                resource->state != STATE_FAILED) {
-                source->pending_url = mem_strdup(url_get_href(absolute), MEM_CAT_RENDER);
-                if (source->pending_url) { source->pending = resource; if (pending) *pending = true; }
-                url_destroy(absolute);
-                return source->pending ? false : image_source_complete(element, false);
-            }
+    // The transfer can finish across the decoder's ready check. Completion
+    // polling handles that transition and reports failure for undecodable bytes.
+    if (resource && resource->state != STATE_FAILED) {
+        source->pending_url = mem_strdup(source->url, MEM_CAT_RENDER);
+        if (source->pending_url) {
+            source->pending = resource;
+            if (pending) *pending = true;
+            return false;
         }
-        if (absolute) url_destroy(absolute);
     }
     return image_source_complete(element, false);
 }

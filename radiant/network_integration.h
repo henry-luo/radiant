@@ -55,6 +55,7 @@ void radiant_discover_document_resources(DomDocument* doc);
 
 // Queue stylesheet links introduced by the current connected DOM mutation batch.
 void radiant_discover_inserted_stylesheet_resources(DomDocument* doc);
+bool radiant_stylesheet_link_requests(DomElement* owner, const char* url);
 
 // overlap parsed eager image requests with blocking CSS using the normal source selector.
 bool radiant_image_is_eager(DomElement* image);

@@ -144,10 +144,13 @@ void radiant_recascade_document_styles(DomDocument* document, DomElement* root,
                                       SelectorMatcher* matcher = nullptr);
 bool radiant_update_stylesheet_viewport(DomDocument* document, CssEngine* engine,
                                        float width, float height);
+bool radiant_css_conditional_rule_is_active(const CssRule* rule, CssEngine* engine);
 void radiant_cascade_styles_for_element(DomElement* element);
 // Reuse a caller-owned matcher for repeated element-local recascades.
 void radiant_cascade_styles_for_element_with_matcher(DomElement* element,
                                                      SelectorMatcher* matcher);
+// Refresh stale ancestors in root-to-leaf order using their leaf-first chain.
+void radiant_cascade_styles_for_chain(const ArrayList* chain, SelectorMatcher* matcher);
 void radiant_apply_css_rule_to_element(DomElement* element, CssRule* rule,
                                        SelectorMatcher* matcher, Pool* pool,
                                        CssEngine* engine);
@@ -2117,6 +2120,7 @@ typedef struct PositionProp {
         struct { float top_percent, right_percent, bottom_percent, left_percent; };
         float inset_percents[4];
     };
+    float inset_pixel_offsets[4]; // pixel terms of insets with a percentage component
     int z_index;            // stacking order
     bool has_z_index;       // numeric zero creates a context; auto does not
     int custom_layout_z_index; // layout(fn) pass-scoped stacking overlay
@@ -2167,18 +2171,22 @@ typedef struct PositionProp {
     float sticky_placed_x, sticky_placed_y;
 } PositionProp;
 
-// Keep the three physical inset lanes coupled so logical-position resolution
-// cannot update a value without its percentage and presence metadata.
+// Layout can overwrite the resolved inset without changing its computed terms.
 typedef struct RadiantInsetSide {
     lam::Up<float> value;
     lam::Up<float> percent;
     lam::Up<bool> has;
+    lam::Up<float> pixel_offset;
+
+    float resolve(float basis) const {
+        return isnan(*percent) ? *value : *pixel_offset + *percent * basis / 100.0f;
+    }
 } RadiantInsetSide;
 
 inline RadiantInsetSide radiant_inset_side(PositionProp* position, CssBoxSide side) {
     int index = side <= CSS_BOX_SIDE_LEFT ? side : CSS_BOX_SIDE_TOP;
     return {lam::up(&position->inset_values[index]), lam::up(&position->inset_percents[index]),
-            lam::up(&position->inset_present[index])};
+            lam::up(&position->inset_present[index]), lam::up(&position->inset_pixel_offsets[index])};
 }
 
 /**
@@ -3138,13 +3146,6 @@ typedef struct ViewTable : ViewBlock {
     template <typename Fn> void each_body_row(Fn fn);
     template <typename Fn> void each_column_source(Fn fn);
     template <typename Predicate> ViewTableCell* find_cell(Predicate predicate);
-
-    // Get first cell when table acts as its own row (is_annoy_tr)
-    // Returns nullptr if table doesn't act as a row
-    ViewTableCell* first_direct_cell();
-
-    // Get next cell when table acts as its own row
-    ViewTableCell* next_direct_cell(ViewTableCell* current);
 
     // Check if table acts as its own tbody
     inline bool acts_as_tbody() {
@@ -4183,7 +4184,7 @@ typedef struct CssAnimatedProp {
         Color color;            // ANIM_VAL_COLOR
         struct {
             float value;
-            bool is_percent;
+            float inset_percent;
             CssEnum keyword; // computed nonnumeric endpoint, or CSS_VALUE__UNDEF
         } length;               // ANIM_VAL_LENGTH
         struct {
@@ -4381,6 +4382,10 @@ typedef struct CssTransitionValue {
         float f;
         Color color;
         struct {
+            float pixels;
+            float inset_percent;
+        } length;
+        struct {
             float value;
             bool is_auto;
         } aspect_ratio;
@@ -4512,6 +4517,7 @@ float convert_lambda_length_to_px(const CssValue* value, LayoutContext* lycon,
                                    CssPropertyCode prop_id);
 Color resolve_color_value(LayoutContext* lycon, const CssValue* value);
 bool resolve_color_scheme_is_dark(LayoutContext* lycon, int pseudo_type = 0);
+bool resolve_system_color(CssEnum keyword, bool dark, Color* color);
 Color resolve_text_color_value(LayoutContext* lycon, const CssValue* value);
 float resolve_css_opacity_value(LayoutContext* lycon, const CssValue* value);
 bool resolve_pseudo_color(LayoutContext* lycon, StyleTree* pseudo_style,
@@ -4942,6 +4948,7 @@ typedef struct DocumentJsHostConfig {
     bool scripting_disabled;    // DomDocument::scripting_disabled for the loaded document
     bool microphone_granted;   // D11.3.2: initial document only, never inherited
     bool embedded_document;    // optional child responses do not reject the main capture
+    DomElement* embedding_element; // borrowed on the host thread before running child scripts
 } DocumentJsHostConfig;
 int document_js_host_post_load_settle_ms(int fallback, bool explicitly_set);
 DocumentJsHostConfig document_js_host_config_inherit(UiContext* uicon,

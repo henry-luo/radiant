@@ -416,6 +416,9 @@ void render_walk_inline(RenderBackend* backend, RenderWalkState* state, ViewSpan
             state->x + span->x, state->y + span->y, RENDER_CLIP_SHAPE);
 
     if (View* children = layout_paint_first_child(span)) {
+        bool owns_stack = radiant_stack_is_context(span);
+        bool paint_layers = owns_stack && render_paint_phase_has_content(backend->ctx->paint_phase);
+        ViewBlock* box = lam::unsafe_view_block_api_span(span);
         PaintEffectGroup group = {};
         bool has_effect_group = render_walk_inline_effect_group(span, &group);
         bool opened_effect_group = has_effect_group &&
@@ -429,7 +432,12 @@ void render_walk_inline(RenderBackend* backend, RenderWalkState* state, ViewSpan
             backend->begin_inline_children(backend->ctx, span);
         }
 
-        render_walk_children(backend, state, children);
+        if (paint_layers) render_walk_negative_z_descendants(backend, state, box);
+        render_walk_children(backend, state, children, owns_stack);
+        if (paint_layers) {
+            render_walk_positioned_children(backend, state, box);
+            render_walk_positive_z_descendants(backend, state, span);
+        }
 
         if (backend->end_inline_children) {
             backend->end_inline_children(backend->ctx, span);

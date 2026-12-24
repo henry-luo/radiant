@@ -1152,18 +1152,9 @@ static ShadowImageCache* shadow_image_cache_for(DomDocument* document) {
     if (!document) return nullptr;
     ShadowImageCache* cache = (ShadowImageCache*)document->services.shadow_image_cache;
     if (cache) return cache;
-    MemContext* context = (MemContext*)document->services.mem_ctx;
-    Pool* pool = mem_pool_create(context ? context : mem_context_process(MEM_ROLE_RENDER),
-                                 MEM_ROLE_RENDER, "shadow_image.cache");
-    if (!pool) return nullptr;
-    cache = (ShadowImageCache*)pool_calloc(pool, sizeof(ShadowImageCache));
-    if (!cache || !dom_document_add_resource(document, cache, shadow_image_cache_destroy)) {
-        mem_pool_destroy(pool);
-        return nullptr;
-    }
-    cache->pool = lam::own(pool);
-    cache->document = lam::up(document);
-    document->services.shadow_image_cache = cache;
+    cache = render_document_registry_create<ShadowImageCache>(
+        document, "shadow_image.cache", shadow_image_cache_destroy);
+    if (cache) document->services.shadow_image_cache = cache;
     return cache;
 }
 

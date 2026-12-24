@@ -6901,7 +6901,7 @@ bool scene3d_control_pose_batch(Scene3dEntry* entry, DomElement* root, const Sce
     return true;
 }
 bool scene3d_control_prepare_services(Scene3dEntry* entry, DomElement* root) {
-    return scene3d_prepare_services(entry, root);
+    return scene3d_prepare_services(entry, root) && scene3d_audio_reserve_clip(entry->audio);
 }
 bool scene3d_control_prepare_audio(Scene3dEntry* entry, DomElement* root) {
     return scene3d_prepare_audio(entry, root);

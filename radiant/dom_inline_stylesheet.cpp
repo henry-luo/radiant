@@ -34,6 +34,15 @@ static void dom_record_inline_stylesheets_in_subtree(DomDocument* doc,
         DomElement* element = static_cast<DomElement*>(node);
         if (element->tag_name() && str_icmp_cstr(element->tag_name(), "style") == 0) {
             radiant_dom_record_inline_stylesheet_owner(doc, element);
+        } else if (dom_element_is_html_tag(element, MARKUP_NAME_LINK)) {
+            // a loaded link can stop contributing rules when a containing subtree is removed.
+            for (int i = 0; i < doc->stylesheet_count; i++) {
+                const CssStylesheet* sheet = doc->stylesheets[i];
+                if (sheet && sheet->owner_element == element) {
+                    radiant_dom_record_inline_stylesheet_owner(doc, element);
+                    break;
+                }
+            }
         }
         if (dom_element_is_html_tag(element, MARKUP_NAME_TEMPLATE)) return;
         if (element->shadow_root_element())
@@ -74,7 +83,7 @@ void radiant_dom_record_inline_stylesheet_mutation(DomDocument* doc,
     if (kind == DOM_JS_MUTATION_CHILD_INSERT ||
         kind == DOM_JS_MUTATION_CHILD_REMOVE ||
         kind == DOM_JS_MUTATION_TREE_REPLACE) {
-        // A subtree replacement can introduce several <style> descendants.
+        // a subtree replacement can change several stylesheet owners at once.
         dom_record_inline_stylesheets_in_subtree(doc, target);
     }
     DomElement* style = dom_inline_stylesheet_mutation_owner(target, parent);

@@ -184,6 +184,11 @@ void render_inline_view(RasterRenderContext* rdcon, ViewSpan* view_span) {
     render_profiler_increment(rdcon->profiler, RENDER_PROFILE_INLINE);
     FontBox pa_font = rdcon->font;  Color pa_color = rdcon->color;
 
+    ViewBlock* box = lam::unsafe_view_block_api_span(view_span);
+    bool owns_stack = radiant_stack_is_context(view_span);
+    // inline opacity groups the decorations and every descendant, including generated text.
+    RenderEffectGroup effects = owns_stack ? render_effect_group_begin(rdcon, box, &rdcon->block)
+                                          : RenderEffectGroup{};
     bool self_hidden = view_visibility_is_hidden(view_span);
 
     // Render border/outline for inline elements.
@@ -201,7 +206,7 @@ void render_inline_view(RasterRenderContext* rdcon, ViewSpan* view_span) {
         if (border_is_fragment_painted) {
             view_span->bound->border = nullptr;
         }
-        render_bound(rdcon, lam::unsafe_view_block_api_span(view_span));
+        render_bound(rdcon, box);
         view_span->bound->background = lam::own(saved_bg);
         if (border_is_fragment_painted) {
             view_span->bound->border = lam::own(saved_border);
@@ -221,12 +226,14 @@ void render_inline_view(RasterRenderContext* rdcon, ViewSpan* view_span) {
             if (render_inline_trace_enabled()) {
             }
         }
-        render_children(rdcon, view);
+        if (owns_stack) render_block_paint_children(rdcon, box);
+        else render_children(rdcon, view);
     }
     else {
     }
     // Inline links use the same deferred CSS outline path as block controls.
     if (render_paint_phase_has_content(rdcon->paint_phase))
-        render_outline_deferred(rdcon, lam::unsafe_view_block_api_span(view_span));
+        render_outline_deferred(rdcon, box);
+    if (owns_stack) render_effect_group_finish(&effects, box, &rdcon->block.clip);
     rdcon->font = pa_font;  rdcon->color = pa_color;
 }

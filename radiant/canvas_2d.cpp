@@ -219,19 +219,9 @@ static CanvasRegistry* canvas_registry_for_document(DomDocument* document,
     if (!document) return nullptr;
     CanvasRegistry* registry = (CanvasRegistry*)document->services.canvas_registry;
     if (registry || !create) return registry;
-    // the document takes ownership once its resource hook is registered
-    MemContext* context = (MemContext*)document->services.mem_ctx;
-    Pool* pool = mem_pool_create(context ? context : mem_context_process(MEM_ROLE_RENDER),
-                                 MEM_ROLE_RENDER, "canvas.registry");
-    if (!pool) return nullptr;
-    registry = (CanvasRegistry*)pool_calloc(pool, sizeof(CanvasRegistry));
-    if (!registry || !dom_document_add_resource(document, registry, canvas_registry_destroy)) {
-        mem_pool_destroy(pool);
-        return nullptr;
-    }
-    registry->pool = lam::own(pool);
-    registry->document = lam::up(document);
-    document->services.canvas_registry = registry;
+    registry = render_document_registry_create<CanvasRegistry>(
+        document, "canvas.registry", canvas_registry_destroy);
+    if (registry) document->services.canvas_registry = registry;
     return registry;
 }
 
@@ -324,8 +314,14 @@ static void canvas_request_repaint(CanvasEntry* entry) {
     doc_state_request_repaint(state);
 }
 
-static void canvas_note_pixels_changed(CanvasEntry* entry) {
+static void canvas_advance_pixel_generation(CanvasEntry* entry) {
     if (entry && entry->surface) image_surface_bump_generation(entry->surface);
+    // A canvas inside foreignObject also changes the enclosing SVG raster.
+    if (entry) dom_layer_note_mutation(entry->element);
+}
+
+static void canvas_note_pixels_changed(CanvasEntry* entry) {
+    canvas_advance_pixel_generation(entry);
     canvas_request_repaint(entry);
 }
 
@@ -345,7 +341,7 @@ static bool canvas_effects_spread(DomElement* element) {
 // repaints in full.
 static void canvas_note_region_changed(CanvasEntry* entry, uint32_t x, uint32_t y,
                                        uint32_t width, uint32_t height) {
-    image_surface_bump_generation(entry->surface);
+    canvas_advance_pixel_generation(entry);
     DomElement* element = entry->element;
     DocState* state = element && element->doc ? element->doc->state : nullptr;
     if (!state) return;

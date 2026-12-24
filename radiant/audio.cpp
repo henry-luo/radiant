@@ -17,7 +17,10 @@
 
 // a MIDI session plays as a voice of its document's sub-mix (Radiant_Design_Speech §3.2).
 static const float MIDI_DEFAULT_REVERB = 0.2f;
-static constexpr size_t AUDIO_DECODED_SLOTS = 128, AUDIO_DOCUMENT_PCM_LIMIT = 512u * 1024u * 1024u;
+static constexpr unsigned AUDIO_DOCUMENT_READERS = 128, AUDIO_DOCUMENT_VOICES = 96;
+static constexpr size_t AUDIO_OWNER_READERS = AUDIO_SCENE_READERS + 4; // MIDI occupies up to four separate slots
+static_assert(AUDIO_OWNER_READERS <= UINT16_MAX, "audio slot index width");
+static size_t audio_slot_index(uint64_t token) { return token & 0xffffu; }
 struct AudioSlot {
     uint64_t token; RdtAudio* audio; MidiPlayer* midi; AudioVoiceId voice; DomNodeRef owner; AudioRouteId route; float reverb;
     AudioSubmixId submix;
@@ -44,8 +47,18 @@ struct DocumentAudio : DomDocumentResourceData {
     double last_tick_ms;          // offline output: frame clock at the previous tick
     double pending_frames;        // offline output: fractional frames not yet rendered
     AudioOwnerHook owners[8];      // the existing per-document Scene3D viewport bound
-    struct { uint64_t id; size_t bytes; } storage[AUDIO_DECODED_SLOTS];
-    DocumentAudio() : slots(MEM_CAT_RENDER, 0), activated(false), submix(0), virtual_output(false), last_tick_ms(-1), pending_frames(0), owners{}, storage{} {}
+    struct Storage {
+        uint64_t id;
+        size_t bytes;
+        AudioStream* stream;
+        AudioVoiceId voice;
+        AudioRouteId route;
+    };
+    lam::ArrayList<Storage> storage{MEM_CAT_RENDER, 0};
+    RdtAudioUsage usage{};
+    size_t pcm_limit = AUDIO_PCM_DEFAULT, reader_limit = AUDIO_DOCUMENT_READERS;
+    unsigned voice_limit = AUDIO_DOCUMENT_VOICES;
+    DocumentAudio() : slots(MEM_CAT_RENDER, 0), activated(false), submix(0), virtual_output(false), last_tick_ms(-1), pending_frames(0), owners{} {}
 };
 
 static void audio_slot_close(AudioSlot* slot) {
@@ -57,8 +70,13 @@ static void audio_slot_close(AudioSlot* slot) {
     if (slot->midi) midi_player_close(slot->midi);
     *slot = {};
 }
+static void stream_retire(DocumentAudio::Storage& item) {
+    audio_voice_remove(item.voice); item.voice = 0;
+    audio_stream_destroy(item.stream); item.stream = nullptr;
+}
 static void document_audio_destroy(DomDocumentResourceData* data) {
     auto* audio = static_cast<DocumentAudio*>(data);
+    for (auto& item : audio->storage) if (item.stream) stream_retire(item);
     for (AudioSlot& slot : audio->slots) audio_slot_close(&slot);
     // also retires voices other services (speech) still hold; their handles go stale.
     audio_submix_destroy(audio->submix);
@@ -82,10 +100,22 @@ static DocumentAudio* document_audio(DomDocument* doc, bool create = false) {
 
 static AudioSlot* document_audio_slot(DomDocument* doc, uint64_t token) {
     DocumentAudio* audio = token ? document_audio(doc) : nullptr;
-    if (audio) for (AudioSlot& slot : audio->slots) if (slot.token == token) return &slot;
+    size_t index = audio_slot_index(token);
+    if (audio && index < audio->slots.size() && audio->slots[index].token == token) return &audio->slots[index];
     return nullptr;
 }
 bool radiant_audio_prepare_document(DomDocument* doc) { return document_audio(doc, true) != nullptr; }
+bool radiant_audio_enable_scene(DomDocument* doc) {
+    auto* audio = document_audio(doc, true);
+    if (!audio || (audio->submix && !audio_submix_voice_limit(audio->submix, AUDIO_BUS_VOICES))) return false;
+    audio->reader_limit = AUDIO_SCENE_READERS; audio->voice_limit = AUDIO_BUS_VOICES;
+    return true;
+}
+bool radiant_audio_pcm_budget(DomDocument* doc, size_t bytes) {
+    auto* audio = document_audio(doc, true);
+    if (!audio || !bytes || bytes < audio->usage.bytes || bytes > SIZE_MAX / 2) return false;
+    audio->pcm_limit = bytes; return true;
+}
 bool radiant_audio_bind_owner(DomDocument* doc, void* owner, AudioOwnerPoll poll) {
     auto* audio = document_audio(doc, true);
     if (!audio || !owner || !poll) return false;
@@ -103,63 +133,112 @@ static uint64_t audio_slot_add(DocumentAudio* audio, AudioSlot slot) {
     static pthread_mutex_t token_mutex = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t next_token = 1;
     pthread_mutex_lock(&token_mutex);
-    uint64_t token = next_token <= INT64_MAX ? next_token++ : 0;
+    uint64_t serial = next_token <= (INT64_MAX >> 16) ? next_token++ : 0;
     pthread_mutex_unlock(&token_mutex);
-    if (token) {
-        slot.token = token;
-        for (AudioSlot& empty : audio->slots) if (!empty.token) { empty = slot; return token; }
-        if (audio->slots.append(slot)) return token;
+    // low bits address the slot directly. Always compare the full generation on lookup.
+    size_t index = 0;
+    while (index < audio->slots.size() && audio->slots[index].token) index++;
+    if (serial && index <= UINT16_MAX && (!slot.audio || rdt_audio_charge(slot.audio, &audio->usage))) {
+        slot.token = (serial << 16) | index;
+        if (index < audio->slots.size()) { audio->slots[index] = slot; return slot.token; }
+        if (audio->slots.append(slot)) return slot.token;
     }
     audio_slot_close(&slot);
     return 0;
 }
-struct AudioDocumentUsage { size_t count, bytes; };
-static bool document_audio_usage(DocumentAudio* audio, AudioDocumentUsage* usage) {
-    AudioMixAccess access(audio->submix); if (!access.valid) return false;
-    *usage = {};
-    for (const auto& storage : audio->storage) if (storage.id) { usage->count++; usage->bytes += storage.bytes; }
-    for (const AudioSlot& slot : audio->slots) if (slot.audio) {
-        auto storage = rdt_audio_storage(slot.audio);
-        bool shared = false;
-        for (const AudioSlot& before : audio->slots) {
-            if (&before == &slot) break;
-            if (before.audio && rdt_audio_storage(before.audio).owner == storage.owner) { shared = true; break; }
-        }
-        size_t bytes = storage.player_bytes + (shared ? 0 : storage.shared_bytes);
-        if (bytes > AUDIO_DOCUMENT_PCM_LIMIT - usage->bytes) return false;
-        usage->bytes += bytes; usage->count++;
-    }
-    return true;
+static size_t audio_available(const DocumentAudio* audio) {
+    return audio && audio->usage.count < audio->reader_limit ? audio->pcm_limit - audio->usage.bytes : 0;
 }
 uint64_t radiant_audio_storage_acquire(DomDocument* doc, size_t bytes) {
-    auto* audio = document_audio(doc, true); AudioDocumentUsage usage;
-    if (!audio || !bytes || !document_audio_usage(audio, &usage) || usage.count >= AUDIO_DECODED_SLOTS ||
-        bytes > AUDIO_DOCUMENT_PCM_LIMIT - usage.bytes) return 0;
-    for (auto& storage : audio->storage) if (!storage.id) {
-        uint64_t id = audio_bus_identity(); if (!id) return 0;
-        storage = {id, bytes}; return id;
-    }
-    return 0;
+    auto* audio = document_audio(doc, true);
+    if (!bytes || bytes > audio_available(audio)) return 0;
+    uint64_t id = audio_bus_identity(); if (!id) return 0;
+    size_t i = 0;
+    while (i < audio->storage.size() && audio->storage[i].id) i++;
+    if (i < audio->storage.size()) audio->storage[i] = {id, bytes};
+    else if (!audio->storage.append({id, bytes})) return 0;
+    audio->usage.count++; audio->usage.bytes += bytes;
+    return id;
 }
 void radiant_audio_storage_release(DomDocument* doc, uint64_t id) {
     auto* audio = document_audio(doc);
-    if (audio && id) for (auto& storage : audio->storage) if (storage.id == id) { storage = {}; break; }
+    if (audio && id) for (auto& storage : audio->storage) if (storage.id == id) {
+        if (storage.stream) stream_retire(storage);
+        audio->usage.bytes -= storage.bytes; audio->usage.count--; storage = {}; break;
+    }
+}
+// document-owned procedural audio shares the PCM budget and bus with clip readers.
+// only the ring is visible to the callback. Reservation rows may move on the UI thread.
+static void stream_poll(DocumentAudio::Storage& item) {
+    if (!item.stream || !item.voice) return;
+    if (audio_voice_loss(item.voice) != AUDIO_VOICE_OK) audio_stream_fail(item.stream);
+    if (audio_stream_snapshot(item.stream).state != AUDIO_STREAM_PLAYING) {
+        audio_voice_remove(item.voice); item.voice = 0;
+    }
+}
+static DocumentAudio::Storage* document_stream(DomDocument* doc, uint64_t token) {
+    auto* audio = document_audio(doc);
+    if (audio && token) for (auto& item : audio->storage) if (item.id == token && item.stream) return &item;
+    return nullptr;
+}
+uint64_t radiant_audio_stream_open(DomDocument* doc, unsigned frames) {
+    auto id = radiant_audio_storage_acquire(doc, audio_stream_storage_bytes(frames));
+    if (!id) return 0;
+    for (auto& item : document_audio(doc)->storage) if (item.id == id) {
+        item.stream = audio_stream_create(frames);
+        if (item.stream) return id;
+        break;
+    }
+    radiant_audio_storage_release(doc, id); return 0;
+}
+unsigned radiant_audio_stream_write(DomDocument* doc, uint64_t id, uint64_t frame, const float* samples, unsigned frames) {
+    auto* item = document_stream(doc, id);
+    return item ? audio_stream_write(item->stream, frame, samples, frames) : 0;
+}
+bool radiant_audio_stream_start(DomDocument* doc, uint64_t id, uint64_t frame, float gain, AudioRouteId route) {
+    auto* item = document_stream(doc, id);
+    if (!item || item->voice || !isfinite(gain) || gain < 0 || gain > 1 ||
+        (gain > 0 && !radiant_document_may_start_audio(doc))) return false;
+    auto mix = radiant_document_submix(doc);
+    if (!audio_submix_route_valid(mix, route) || !audio_submix_prepare_output(mix, true, nullptr)) return false;
+    AudioMixAccess access(mix);
+    if (!access.valid || !mix || (frame && frame < audio_submix_clock(mix))) return false;
+    auto voice = audio_voice_add(mix, audio_stream_mix, item->stream, nullptr, route, false);
+    if (!voice) return false;
+    if (!audio_stream_play_at(item->stream, frame)) { audio_voice_remove_locked(voice); return false; }
+    audio_stream_gain(item->stream, gain);
+    item->voice = voice; item->route = route;
+    audio_voice_set_active_locked(voice, true); return true;
+}
+bool radiant_audio_stream_snapshot(DomDocument* doc, uint64_t id, AudioStreamSnapshot* snapshot) {
+    auto* item = document_stream(doc, id);
+    if (!item || !snapshot) return false;
+    stream_poll(*item); *snapshot = audio_stream_snapshot(item->stream); return true;
+}
+bool radiant_audio_stream_finish(DomDocument* doc, uint64_t id) {
+    auto* item = document_stream(doc, id);
+    if (!item) return false;
+    audio_stream_finish(item->stream); return true;
+}
+bool radiant_audio_stream_close(DomDocument* doc, uint64_t id) {
+    if (!document_stream(doc, id)) return false;
+    radiant_audio_storage_release(doc, id); return true;
 }
 uint64_t radiant_audio_open(DomDocument* doc, const void* bytes, size_t length) {
     if (!doc || !bytes || !length) return 0;
-    DocumentAudio* audio = document_audio(doc, true); AudioDocumentUsage usage;
-    if (!audio || !document_audio_usage(audio, &usage) || usage.count == AUDIO_DECODED_SLOTS) return 0;
-    RdtAudio* player = rdt_audio_open_bytes_limit(bytes, length, AUDIO_DOCUMENT_PCM_LIMIT - usage.bytes);
+    auto* audio = document_audio(doc, true);
+    size_t remaining = audio_available(audio);
+    if (!remaining) return 0;
+    RdtAudio* player = rdt_audio_open_bytes_limit(bytes, length, remaining);
     return player ? audio_slot_add(audio, {0, player, nullptr, {}}) : 0;
 }
 size_t radiant_audio_available_pcm(DomDocument* doc) {
-    auto* audio = document_audio(doc, true); AudioDocumentUsage usage;
-    return audio && document_audio_usage(audio, &usage) && usage.count < AUDIO_DECODED_SLOTS ? AUDIO_DOCUMENT_PCM_LIMIT - usage.bytes : 0;
+    return audio_available(document_audio(doc, true));
 }
 uint64_t radiant_audio_adopt(DomDocument* doc, RdtAudio* player) {
     if (!player) return 0;
     auto* audio = document_audio(doc, true);
-    if (!audio || rdt_audio_storage_bytes(player) > radiant_audio_available_pcm(doc)) { rdt_audio_destroy(player); return 0; }
+    if (rdt_audio_storage_bytes(player) > audio_available(audio)) { rdt_audio_destroy(player); return 0; }
     return audio_slot_add(audio, {0, player, nullptr, {}});
 }
 const AudioProviderOps* radiant_audio_provider(const char* name) {
@@ -247,13 +326,13 @@ static RdtAudio* audio_clone_slot(AudioSlot* slot) {
     DecodedPlayerAccess access(slot); return access.value ? rdt_audio_clone(access.value) : nullptr;
 }
 uint64_t radiant_audio_clone_ready(DomDocument* doc, uint64_t asset, const RdtAudioParameters* parameters, float gain) {
-    auto* source = document_audio_slot(doc, asset); auto* audio = document_audio(doc); AudioDocumentUsage usage;
+    auto* source = document_audio_slot(doc, asset); auto* audio = document_audio(doc);
     if (!source || !source->audio || !audio || !isfinite(gain) || gain < 0 || gain > 1 ||
-        !document_audio_usage(audio, &usage) || usage.count == AUDIO_DECODED_SLOTS) return 0;
+        !audio_available(audio)) return 0;
     auto* clone = audio_clone_slot(source);
     if (!clone) return 0;
     if (!rdt_audio_parameters(clone, parameters) || !rdt_audio_gain(clone, gain) ||
-        rdt_audio_storage(clone).player_bytes > AUDIO_DOCUMENT_PCM_LIMIT - usage.bytes) { rdt_audio_destroy(clone); return 0; }
+        rdt_audio_storage(clone).player_bytes > audio_available(audio)) { rdt_audio_destroy(clone); return 0; }
     return audio_slot_add(audio, {0, clone, nullptr, 0, {}});
 }
 bool radiant_audio_identity(DomDocument* doc, uint64_t token, uint64_t identity) {
@@ -287,14 +366,15 @@ struct AudioCueOwner {
     DomDocument* document;
     AudioSubmixId submix;
     AudioCueQueue* queue;
-    struct { uint64_t token; bool owned; } readers[AUDIO_DECODED_SLOTS];
+    struct { uint64_t token; bool owned; } readers[AUDIO_OWNER_READERS];
     void* observer;
     AudioCueOwnerNotice notice;
 };
 AudioCueQueue* audio_cue_owner_queue(AudioCueOwner* owner) { return owner ? owner->queue : nullptr; }
 void audio_cue_owner_unbind_locked(AudioCueOwner* owner, uint64_t token, bool remove_voice) {
     audio_cues_detach_locked(owner->queue, token, audio_submix_clock(owner->submix), AUDIO_CUE_CANCELLED);
-    for (auto& reader : owner->readers) if (reader.token == token) reader = {};
+    auto index = audio_slot_index(token);
+    if (index < AUDIO_OWNER_READERS && owner->readers[index].token == token) owner->readers[index] = {};
     radiant_audio_unbind_lease_locked(owner->document, token, owner, remove_voice);
     audio_submix_refresh_work_locked(owner->submix);
 }
@@ -303,8 +383,8 @@ static bool audio_cue_owner_notice(void* data, uint64_t token, AudioPlayerNotice
     bool locked = audio_submix_lock(owner->submix);
     bool pending = audio_cues_pending_locked(owner->queue, token);
     if (notice != AUDIO_PLAYER_PENDING) {
-        bool owned = false;
-        for (const auto& reader : owner->readers) if (reader.token == token) owned = reader.owned;
+        auto index = audio_slot_index(token);
+        bool owned = index < AUDIO_OWNER_READERS && owner->readers[index].token == token && owner->readers[index].owned;
         if (notice == AUDIO_PLAYER_LOST) audio_cues_detach_locked(owner->queue, token, audio_submix_clock(owner->submix), AUDIO_CUE_LOST);
         // a caller taking over an owned reader starts a new transport, outside its private render route.
         audio_cue_owner_unbind_locked(owner, token, notice == AUDIO_PLAYER_MANUAL && owned);
@@ -324,24 +404,29 @@ AudioCueOwner* audio_cue_owner_create(DomDocument* document, AudioSubmixId submi
 }
 bool audio_cue_owner_bind_locked(AudioCueOwner* owner, uint64_t token, bool owned, bool voice,
     AudioRouteId route, AudioPlayerLease* lease, bool* new_voice, bool* new_binding) {
-    unsigned slot = AUDIO_DECODED_SLOTS;
-    for (unsigned i = 0; i < AUDIO_DECODED_SLOTS; i++) if (owner->readers[i].token == token) { slot = i; break; }
-    if (slot == AUDIO_DECODED_SLOTS) for (unsigned i = 0; i < AUDIO_DECODED_SLOTS; i++) if (!owner->readers[i].token) { slot = i; break; }
-    if (slot == AUDIO_DECODED_SLOTS || !radiant_audio_bind_lease_locked(owner->document, token, owner->submix,
+    auto slot = audio_slot_index(token);
+    if (slot >= AUDIO_OWNER_READERS || (owner->readers[slot].token && owner->readers[slot].token != token) ||
+        !radiant_audio_bind_lease_locked(owner->document, token, owner->submix,
         owner, audio_cue_owner_notice, voice, route, lease, new_voice, new_binding)) return false;
     owner->readers[slot] = {token, owned || owner->readers[slot].owned}; return true;
 }
 void audio_cue_owner_collect(AudioCueOwner* owner) {
     if (!owner || !audio_submix_lock(owner->submix)) return;
-    uint64_t retired[AUDIO_CUE_CAPACITY]; unsigned count = audio_cues_collect_locked(owner->queue, retired, AUDIO_CUE_CAPACITY);
-    for (unsigned i = 0; i < count; i++) audio_cue_owner_unbind_locked(owner, retired[i], false);
+    uint64_t retired[AUDIO_CUE_LIVE_LIMIT];
+    unsigned count = audio_cues_collect_locked(owner->queue, retired, AUDIO_CUE_LIVE_LIMIT);
+    // the collector already removed these prepared readers from the deadline queue.
+    for (unsigned i = 0; i < count; i++) {
+        auto index = audio_slot_index(retired[i]);
+        if (index < AUDIO_OWNER_READERS && owner->readers[index].token == retired[i]) owner->readers[index] = {};
+        radiant_audio_unbind_lease_locked(owner->document, retired[i], owner, false);
+    }
     audio_submix_unlock(owner->submix);
     for (unsigned i = 0; i < count; i++) radiant_audio_close(owner->document, retired[i]);
 }
 void audio_cue_owner_destroy(AudioCueOwner* owner) {
     if (!owner) return;
     audio_submix_unbind_driver(owner->submix, owner->queue);
-    uint64_t retired[AUDIO_DECODED_SLOTS]; unsigned count = 0;
+    uint64_t retired[AUDIO_OWNER_READERS]; unsigned count = 0;
     bool locked = audio_submix_lock(owner->submix);
     for (auto& reader : owner->readers) if (reader.token) {
         if (reader.owned) retired[count++] = reader.token;
@@ -366,10 +451,9 @@ uint64_t radiant_audio_source_start(DomDocument* doc, uint64_t asset, uint64_t r
         ~Candidate() { rdt_audio_destroy(value); }
     } candidate{audio_clone_slot(source)};
     if (!candidate.value || !rdt_audio_parameters(candidate.value, parameters)) return 0;
-    auto* audio = document_audio(doc); AudioDocumentUsage usage;
+    auto* audio = document_audio(doc);
     auto storage = rdt_audio_storage(candidate.value);
-    if (!audio || !document_audio_usage(audio, &usage) ||
-        (!reuse && (usage.count == AUDIO_DECODED_SLOTS || storage.player_bytes > AUDIO_DOCUMENT_PCM_LIMIT - usage.bytes))) return 0;
+    if (!audio || (!reuse && storage.player_bytes > audio_available(audio))) return 0;
     if (!reuse) {
         reuse = audio_slot_add(audio, {0, candidate.value, nullptr, 0, {}});
         candidate.value = nullptr;
@@ -408,6 +492,8 @@ bool radiant_audio_graph_may_edit(DomDocument* doc, AudioGraphId graph) {
     AudioGraphSnapshot snapshot;
     if (audio_submix_graph_snapshot(audio->submix, graph, &snapshot) && snapshot.active) return false;
     // DSP tail state excludes dry provider inputs; gate those before staged controls publish (D11.3.1).
+    for (const auto& item : audio->storage) if (item.stream && item.voice &&
+        audio_submix_graph_has_route(audio->submix, graph, item.route) && audio_stream_snapshot(item.stream).gain > 0) return false;
     for (const auto& slot : audio->slots) if (audio_submix_graph_has_route(audio->submix, graph, slot.route)) {
         if (slot.midi) {
             auto info = midi_player_info(slot.midi);
@@ -424,8 +510,8 @@ bool radiant_audio_graph_may_edit(DomDocument* doc, AudioGraphId graph) {
 bool radiant_audio_graph_commit(DomDocument* doc, AudioGraphId graph, AudioGraph* prepared,
     const AudioPlayerRoute* routes, unsigned count, const char** error) {
     if (error) *error = nullptr;
-    if (!doc || count > AUDIO_DECODED_SLOTS || (count && !routes)) return false;
-    AudioRouteChange changes[AUDIO_DECODED_SLOTS]; unsigned living = 0;
+    if (!doc || count > AUDIO_BUS_VOICES || (count && !routes)) return false;
+    AudioRouteChange changes[AUDIO_BUS_VOICES]; unsigned living = 0;
     for (unsigned i = 0; i < count; i++) {
         auto* slot = document_audio_slot(doc, routes[i].token);
         if (!slot || !slot->audio) return false;
@@ -461,8 +547,8 @@ bool radiant_audio_info(DomDocument* doc, uint64_t token, RdtAudioInfo* info) {
 }
 bool radiant_audio_usage(DomDocument* doc, size_t* players, size_t* bytes) {
     if (!players || !bytes) return false;
-    AudioDocumentUsage usage = {}; auto* audio = document_audio(doc);
-    if (audio && !document_audio_usage(audio, &usage)) return false;
+    auto* audio = document_audio(doc);
+    auto usage = audio ? audio->usage : RdtAudioUsage{};
     *players = usage.count; *bytes = usage.bytes; return true;
 }
 bool radiant_audio_play(DomDocument* doc, uint64_t token, float volume) {
@@ -609,6 +695,7 @@ AudioSubmixId radiant_document_submix(DomDocument* doc) {
         audio->virtual_output = ui && ui->headless;
 #endif
         audio->submix = audio_submix_create(audio->virtual_output);
+        if (audio->submix) audio_submix_voice_limit(audio->submix, audio->voice_limit);
     }
     if (audio && !audio_submix_has_work(audio->submix)) {
         // anchor before the first voice, so its first frame neither loses time nor consumes idle time.
@@ -624,6 +711,11 @@ uint64_t radiant_audio_frame(DomDocument* doc) {
     auto* audio = document_audio(doc); return audio ? audio_submix_clock(audio->submix) : 0;
 }
 
+static void audio_poll_readers(DocumentAudio* audio) {
+    for (auto& item : audio->storage) if (item.voice) stream_poll(item);
+    // prepared, silent bank readers have no transport or route to poll.
+    for (auto& slot : audio->slots) if (slot.voice || slot.routing) audio_slot_poll(&slot);
+}
 bool radiant_audio_tick(DomDocument* doc, double now_ms) {
     audio_bus_poll();
     bool capture_pending = radiant_capture_tick(doc);
@@ -634,7 +726,7 @@ bool radiant_audio_tick(DomDocument* doc, double now_ms) {
         auto hook = audio->owners[i]; if (hook.poll) hook.poll(hook.owner, now_ms);
     }
     radiant_media_audio_tick(doc);
-    for (AudioSlot& slot : audio->slots) audio_slot_poll(&slot);
+    audio_poll_readers(audio);
     // offline output: the sub-mix follows this document's frame clock while it has voices.
     double delta_ms = audio->last_tick_ms < 0 ? 0 : now_ms - audio->last_tick_ms;
     audio->last_tick_ms = now_ms;
@@ -651,7 +743,7 @@ bool radiant_audio_tick(DomDocument* doc, double now_ms) {
 bool radiant_audio_frames_pending(DomDocument* doc) {
     // device output still needs main-owner polling to retire ended readers and completed tails.
     DocumentAudio* audio = document_audio(doc);
-    if (audio) for (AudioSlot& slot : audio->slots) audio_slot_poll(&slot);
+    if (audio) audio_poll_readers(audio);
     return radiant_capture_pending(doc) || (audio && audio_submix_has_work(audio->submix));
 }
 

@@ -4,6 +4,7 @@
 #include "rdt_audio.h"
 #include "midi_player.hpp"
 #include "audio_bus.hpp"
+#include "audio_stream.hpp"
 struct DomDocument;
 struct DomNode;
 struct DomElement;
@@ -22,6 +23,10 @@ uint64_t radiant_audio_open(DomDocument* document, const void* bytes, size_t len
 // output-free preparation registers the quota owner before borrowers; adoption always consumes the player.
 size_t radiant_audio_available_pcm(DomDocument* document);
 bool radiant_audio_prepare_document(DomDocument* document);
+// Scene3D selects the expanded profile. The host can tune retained PCM independently.
+static constexpr size_t AUDIO_SCENE_READERS = 8704, AUDIO_PCM_DEFAULT = 512u * 1024u * 1024u;
+bool radiant_audio_enable_scene(DomDocument* document);
+bool radiant_audio_pcm_budget(DomDocument* document, size_t bytes);
 uint64_t radiant_audio_adopt(DomDocument* document, RdtAudio* player);
 // scene sources retain independent players over an existing immutable sample owner.
 // reuse replaces a prepared player at a buffer boundary; rejection preserves the old player.
@@ -41,6 +46,14 @@ bool radiant_audio_usage(DomDocument* document, size_t* players, size_t* bytes);
 // native streaming providers share the document's PCM/player budget; reservation IDs never alias.
 uint64_t radiant_audio_storage_acquire(DomDocument* document, size_t bytes);
 void radiant_audio_storage_release(DomDocument* document, uint64_t reservation);
+// document-owned stereo float producer, 48 kHz. Write on the control thread.
+// start uses absolute document frames, or zero for the next buffer. Close releases the ring.
+uint64_t radiant_audio_stream_open(DomDocument* document, unsigned frames = AUDIO_STREAM_CAPACITY);
+unsigned radiant_audio_stream_write(DomDocument* document, uint64_t id, uint64_t frame, const float* samples, unsigned frames);
+bool radiant_audio_stream_start(DomDocument* document, uint64_t id, uint64_t frame, float gain, AudioRouteId route = 0);
+bool radiant_audio_stream_snapshot(DomDocument* document, uint64_t id, AudioStreamSnapshot* snapshot);
+bool radiant_audio_stream_finish(DomDocument* document, uint64_t id);
+bool radiant_audio_stream_close(DomDocument* document, uint64_t id);
 // native main-thread sampling only; these hooks never run on the audio callback.
 typedef void (*AudioOwnerPoll)(void* owner, double now_ms);
 bool radiant_audio_bind_owner(DomDocument* document, void* owner, AudioOwnerPoll poll);

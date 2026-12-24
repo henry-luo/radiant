@@ -62,7 +62,7 @@ struct CssResolvedStyle {
     uint8_t dependencies;
     uint8_t preferred_percentages;
     CssStyleMiss last_miss;
-    bool valid, reusable, viewport_dependent, root_font_dependent;
+    bool valid, reusable, viewport_dependent, root_font_dependent, query_probe;
 };
 
 CssStyleMiss css_resolved_style_last_miss(DomElement* element) {
@@ -248,7 +248,7 @@ static const char* css_custom_identity(LayoutContext* context, DomElement* eleme
 bool css_resolved_style_cache_allowed(LayoutContext* context, DomElement* element) {
     if (!context || !element || !context->doc || !context->pool ||
         !context->doc->view_tree || context->pool != context->doc->view_tree->prop_pool ||
-        context->css_query_probe || context->selected_style ||
+        context->selected_style ||
         (context->anchor_frame && context->anchor_frame->active &&
          context->anchor_frame->block == element) ||
         context->doc->view_tree->model || element->doc != context->doc ||
@@ -270,6 +270,12 @@ static uint64_t css_font_generation(LayoutContext* context) {
 
 static CssStyleMiss css_style_input_change(LayoutContext* context, DomElement* element,
                                            const CssResolvedStyle* style) {
+    // provisional geometry can reuse its computed inputs within the same pass.
+    // the committed pass resolves its own inputs before it can publish effects.
+    if (style->query_probe != context->css_query_probe ||
+        (style->query_probe && style->layout_generation != context->doc->view_tree->layout_generation)) {
+        return CSS_STYLE_VIEW_RESET;
+    }
     // the document query epoch advances for any element edit. Per-element
     // versions and inherited/context keys already identify the affected styles.
     if (style->specified != element->specified_style || style->style_version != element->style_version) {
@@ -290,11 +296,16 @@ static CssStyleMiss css_style_input_change(LayoutContext* context, DomElement* e
     return CSS_STYLE_MISS_COUNT;
 }
 
+static bool css_style_has_motion_sample(DomElement* element) {
+    const CssTransitionElemState* transition = element->transition_state_prop();
+    return element->web_animation_state() || (transition && transition->active_count);
+}
+
 uint32_t css_resolved_style_input_revision(LayoutContext* context, DomElement* element) {
     if (!element || !css_resolved_style_cache_allowed(context, element)) return 0;
     CssResolvedStyle* style = element->layout_cache
         ? element->layout_cache->resolved_style.get() : nullptr;
-    return style && style->valid && !element->web_animation_state() &&
+    return style && style->valid && !css_style_has_motion_sample(element) &&
         style->layout_generation == context->doc->view_tree->layout_generation &&
         css_style_input_change(context, element, style) == CSS_STYLE_MISS_COUNT
         ? style->revision : 0;
@@ -442,6 +453,7 @@ static void css_geometry_transfer(LayoutContext* context, DomElement* element,
         for (size_t side = 0; side < 4; side++) {
             css_transfer_value<capture>(&position->inset_values[side], &geometry->insets[side]);
             css_transfer_value<capture>(&position->inset_percents[side], &geometry->inset_percents[side]);
+            css_transfer_value<capture>(&position->inset_pixel_offsets[side], &geometry->inset_pixel_offsets[side]);
             css_transfer_value<capture>(&position->inset_present[side], &geometry->inset_present[side]);
         }
         css_transfer_value<capture>(&position->position, &geometry->position);
@@ -563,10 +575,11 @@ void CssStyleRecordScope::commit() {
     if ((element->blk && (element->block()->containment().container_axes ||
         element->block()->containment().content_visibility != CSS_VALUE_VISIBLE)) ||
         (element->font && element->font->initial_letter_computed_font_size > 0.0f) ||
-        element->web_animation_state()) css_style_unsupported(recording, CSS_STYLE_EFFECT);
+        css_style_has_motion_sample(element)) css_style_unsupported(recording, CSS_STYLE_EFFECT);
     recording->specified = element->specified_style;
     recording->style_version = element->style_version;
     recording->layout_generation = context->doc->view_tree->layout_generation;
+    recording->query_probe = context->css_query_probe;
     recording->parent = css_style_parent(element);
     recording->parent_revision = css_parent_revision(context, element);
     recording->own_font = css_font_key(element->font);
@@ -605,10 +618,10 @@ void css_resolved_style_record(LayoutContext* context, CssPropertyCode property,
     const CssDeclaration* declaration, const CssValue* value, int64_t priority) {
     CssResolvedStyle* style = context->css_style_recording;
     if (!style || style->element != context->view || !style->reusable) return;
-    if ((property == CSS_PROPERTY_ANIMATION || property == CSS_PROPERTY_ANIMATION_NAME ||
-        property == CSS_PROPERTY_TRANSITION || property == CSS_PROPERTY_TRANSITION_PROPERTY ||
-        property == CSS_PROPERTY_TRANSITION_DURATION) && !css_value_keyword_equals(value, CSS_VALUE_NONE)) {
-        // transition snapshots exist even without an effect; only authored motion excludes reuse.
+    if ((property == CSS_PROPERTY_ANIMATION || property == CSS_PROPERTY_ANIMATION_NAME) &&
+        !css_value_keyword_equals(value, CSS_VALUE_NONE)) {
+        // Keyframe effects can start during resolution. A transition declaration
+        // alone doesn't change the computed style until a property changes.
         css_style_unsupported(style, CSS_STYLE_EFFECT);
         return;
     }
@@ -723,7 +736,7 @@ bool css_resolved_style_apply(LayoutContext* context, DomElement* element) {
     if (!element->layout_cache || !element->layout_cache->resolved_style)
         return css_style_miss(nullptr, CSS_STYLE_COLD);
     CssResolvedStyle* style = element->layout_cache->resolved_style;
-    if (element->web_animation_state()) return css_style_miss(style, CSS_STYLE_EFFECT);
+    if (css_style_has_motion_sample(element)) return css_style_miss(style, CSS_STYLE_EFFECT);
     if (!style->valid) return css_style_miss(style, style->last_miss);
     if (style->layout_generation != context->doc->view_tree->layout_generation)
         return css_style_miss(style, CSS_STYLE_VIEW_RESET);

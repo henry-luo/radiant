@@ -7,7 +7,7 @@ struct AudioStream {
     ma_pcm_rb ring;
     float* samples;
     unsigned capacity;
-    uint64_t frame, written, underrun_frames;
+    uint64_t frame, written, underrun_frames, start;
     float gain;
     int state, finished;
 };
@@ -34,7 +34,7 @@ void audio_stream_destroy(AudioStream* stream) {
 void audio_stream_reset(AudioStream* stream, uint64_t frame) {
     if (!stream) return;
     ma_pcm_rb_reset(&stream->ring);
-    stream->frame = stream->written = frame; stream->underrun_frames = 0;
+    stream->start = 0; stream->frame = stream->written = frame; stream->underrun_frames = 0;
     stream->finished = 0; stream->state = AUDIO_STREAM_READY;
 }
 void audio_stream_fail(AudioStream* stream) {
@@ -73,6 +73,10 @@ bool audio_stream_play(AudioStream* stream) {
     if (!stream || stream_state(stream) == AUDIO_STREAM_ERROR || stream_state(stream) == AUDIO_STREAM_ENDED) return false;
     __atomic_store_n(&stream->state, AUDIO_STREAM_PLAYING, __ATOMIC_RELEASE); return true;
 }
+bool audio_stream_play_at(AudioStream* stream, uint64_t frame) {
+    if (frame == UINT64_MAX || !audio_stream_play(stream)) return false;
+    stream->start = frame; return true;
+}
 void audio_stream_pause(AudioStream* stream) {
     if (stream && stream_state(stream) == AUDIO_STREAM_PLAYING) __atomic_store_n(&stream->state, AUDIO_STREAM_PAUSED, __ATOMIC_RELEASE);
 }
@@ -88,9 +92,15 @@ AudioStreamSnapshot audio_stream_snapshot(AudioStream* stream) {
         ma_pcm_rb_available_read(&stream->ring), stream->capacity, gain,
         __atomic_load_n(&stream->finished, __ATOMIC_ACQUIRE) != 0};
 }
-void audio_stream_mix(void* source, float* output, uint32_t frames, uint64_t) {
+void audio_stream_mix(void* source, float* output, uint32_t frames, uint64_t clock) {
     auto* stream = (AudioStream*)source;
     if (!stream || !output || stream_state(stream) != AUDIO_STREAM_PLAYING) return;
+    // scheduling silence precedes the producer timeline and is never an underrun.
+    if (clock < stream->start) {
+        uint64_t skip = stream->start - clock;
+        if (skip >= frames) return;
+        output += skip * 2; frames -= (uint32_t)skip;
+    }
     unsigned done = 0; float gain; __atomic_load(&stream->gain, &gain, __ATOMIC_ACQUIRE);
     while (done < frames) {
         ma_uint32 count = frames - done; void* samples = nullptr;

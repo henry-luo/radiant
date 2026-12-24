@@ -27,18 +27,6 @@ static TextDirection get_static_position_block_context_direction(ViewElement* pa
 static bool static_position_parent_uses_right_block_start(ViewElement* parent);
 static void layout_view_absolute_origin(ViewBlock* view, float* out_x, float* out_y);
 
-static float relative_inset_offset(bool has_start, float start, float start_percent,
-                                   bool has_end, float end, float end_percent,
-                                   float containing_size) {
-    if (has_start) {
-        return !isnan(start_percent) ? start_percent * containing_size / 100.0f : start;
-    }
-    if (has_end) {
-        return !isnan(end_percent) ? -end_percent * containing_size / 100.0f : -end;
-    }
-    return 0.0f;
-}
-
 static float sticky_axis_offset(bool has_start, float start,
                                 bool has_end, float end,
                                 float viewport_start, float viewport_end,
@@ -59,12 +47,9 @@ static float sticky_axis_offset(bool has_start, float start,
     return offset;
 }
 
-static float sticky_inset_value(bool has_inset, float value, float percent,
+static float sticky_inset_value(RadiantInsetSide inset,
                                float scrollport_size) {
-    if (!has_inset) return 0.0f;
-    // CSS Position 3 resolves sticky inset percentages against the scrollport;
-    // ignoring the percentage lane turns declarations such as top:40% into zero.
-    return !isnan(percent) ? percent * scrollport_size / 100.0f : value;
+    return *inset.has ? inset.resolve(scrollport_size) : 0.0f;
 }
 
 static float sticky_scrollport_axis_size(ViewBlock* block, LayoutAxis axis) {
@@ -139,9 +124,8 @@ float layout_relative_axis_offset(ViewBlock* block, bool horizontal, float conta
     // opposing relative insets prefer the containing flow's logical start edge.
     if (has_start && has_end && !layout_logical_start_is_physical_start(containing, axis))
         has_start = false;
-    return relative_inset_offset(
-        has_start, *refs.insets.start.value, *refs.insets.start.percent,
-        has_end, *refs.insets.end.value, *refs.insets.end.percent, containing_size);
+    if (has_start) return refs.insets.start.resolve(containing_size);
+    return has_end ? -refs.insets.end.resolve(containing_size) : 0.0f;
 }
 
 void layout_relative_position_offset(ViewBlock* block, float* offset_x_out, float* offset_y_out) {
@@ -377,12 +361,8 @@ void layout_sticky_positioned(LayoutContext* lycon, ViewBlock* block) {
     for (LayoutAxis axis : layout_axes()) {
         LayoutAxisRefs geometry(block, axis);
         LayoutAxisRefs insets(block->position, axis);
-        float start_inset = sticky_inset_value(
-            *insets.insets.start.has, *insets.insets.start.value,
-            *insets.insets.start.percent, scroll_end[axis]);
-        float end_inset = sticky_inset_value(
-            *insets.insets.end.has, *insets.insets.end.value,
-            *insets.insets.end.percent, scroll_end[axis]);
+        float start_inset = sticky_inset_value(insets.insets.start, scroll_end[axis]);
+        float end_inset = sticky_inset_value(insets.insets.end, scroll_end[axis]);
         // sticky constraints use the post-scroll position relative to the scrollport;
         // the visual-rect calculation applies this same scroll translation later.
         float element_start = geometry.get_position() - applied[axis] +
@@ -2197,14 +2177,14 @@ void re_resolve_abs_children_vertical(LayoutContext* lycon,
 
         if (child->position && child->positionp()->has_top && !isnan(child->positionp()->top_percent)) {
             float old_top = child->positionp()->top;
-            child->position->top = child->position->top_percent * cb_height / 100.0f;
+            child->position->top = radiant_inset_side(child->position, CSS_BOX_SIDE_TOP).resolve(cb_height);
             if (child->positionp()->top != old_top) {
                 child->y = cb.padding_y + child->positionp()->top + (child->bound ? child->boundary()->margin.top : 0);
             }
         }
 
         if (child->position && child->positionp()->has_bottom && !isnan(child->positionp()->bottom_percent)) {
-            child->position->bottom = child->position->bottom_percent * cb_height / 100.0f;
+            child->position->bottom = radiant_inset_side(child->position, CSS_BOX_SIDE_BOTTOM).resolve(cb_height);
         }
 
         bool is_form_control = child->form_control();

@@ -2,6 +2,8 @@
 #include "audio.hpp"
 
 // proposal §9.2: copied commands and prepared readers, owned by the document submix.
+// offline plans keep a smaller fixed event array. Live queues support many batches.
+static constexpr unsigned AUDIO_CUE_LIVE_LIMIT = 4096;
 static constexpr unsigned AUDIO_CUE_CAPACITY = 64, AUDIO_CUE_BATCH = 32, AUDIO_CUE_TRACKS = 32, AUDIO_CUE_HISTORY = 256;
 enum AudioCueOp { AUDIO_CUE_PLAY, AUDIO_CUE_PAUSE, AUDIO_CUE_RESUME, AUDIO_CUE_STOP };
 enum AudioCueLate { AUDIO_CUE_REJECT, AUDIO_CUE_NOW, AUDIO_CUE_DROP };
@@ -21,12 +23,20 @@ struct AudioCueRow {
     AudioCueStatus status;
     bool held;
 };
-struct AudioCueSnapshot {
+struct AudioCueSummary {
     uint64_t epoch, sequence, next_id, history_dropped;
     unsigned pending_count, history_count, receipt_count;
-    AudioCueRow pending[AUDIO_CUE_CAPACITY], history[AUDIO_CUE_HISTORY];
+    AudioCueRow history[AUDIO_CUE_HISTORY];
     uint64_t receipt[AUDIO_CUE_BATCH];
     bool scene_work;
+};
+// live snapshots can approach one MiB. Allocate before taking submix exclusion.
+struct AudioCueSnapshot : AudioCueSummary {
+    AudioCueRow* pending;
+    AudioCueSnapshot();
+    ~AudioCueSnapshot();
+    AudioCueSnapshot(const AudioCueSnapshot&) = delete;
+    AudioCueSnapshot& operator=(const AudioCueSnapshot&) = delete;
 };
 struct AudioCueQueue;
 AudioCueQueue* audio_cues_create(AudioSubmixId submix, uint64_t epoch);
@@ -43,6 +53,7 @@ void audio_cues_clock_locked(AudioCueQueue* queue, uint64_t clock, double second
 void audio_cues_reset_locked(AudioCueQueue* queue, uint64_t epoch, uint64_t clock);
 bool audio_cues_cancel_locked(AudioCueQueue* queue, uint64_t event, uint64_t clock);
 unsigned audio_cues_collect_locked(AudioCueQueue* queue, uint64_t* tokens, unsigned capacity);
+void audio_cues_summary_locked(AudioCueQueue* queue, AudioCueSummary* summary);
 void audio_cues_snapshot_locked(AudioCueQueue* queue, AudioCueSnapshot* snapshot);
 // explicit virtual owners also flush commands exactly at their selected final sample.
 void audio_cues_apply_locked(AudioCueQueue* queue, uint64_t clock);

@@ -222,40 +222,6 @@ void rc_apply_filter(RasterRenderContext* rdcon, float x, float y, float w, floa
     paint_record_apply_filter(&target, "rc_apply_filter", x, y, w, h, filter, clip, backdrop_clip);
 }
 
-void rc_box_blur_region(RasterRenderContext* rdcon, int rx, int ry, int rw, int rh,
-                        float blur_radius, int clip_type, const float* clip_params,
-                        int exclude_type, const float* exclude_params,
-                        bool premultiply_source,
-                        bool tint_source, Color tint_color) {
-    PaintRecordTarget target = rc_record_target(rdcon);
-    paint_record_box_blur_region(&target, "rc_box_blur_region",
-                                 rx, ry, rw, rh, blur_radius,
-                                 clip_type, clip_params, exclude_type, exclude_params,
-                                 premultiply_source, tint_source, tint_color);
-}
-
-void rc_box_blur_inset(RasterRenderContext* rdcon, int rx, int ry, int rw, int rh,
-                       int pad, float blur_radius, uint32_t bg_color) {
-    PaintRecordTarget target = rc_record_target(rdcon);
-    paint_record_box_blur_inset(&target, "rc_box_blur_inset",
-                                rx, ry, rw, rh, pad, blur_radius, bg_color);
-}
-
-void rc_shadow_clip_save(RasterRenderContext* rdcon, int rx, int ry, int rw, int rh) {
-    PaintRecordTarget target = rc_record_target(rdcon);
-    paint_record_shadow_clip_save(&target, "rc_shadow_clip_save", rx, ry, rw, rh);
-}
-
-void rc_shadow_clip_restore(RasterRenderContext* rdcon, int exclude_type, const float* exclude_params,
-                            int save_rx, int save_ry, int save_rw, int save_rh,
-                            int restore_inside) {
-    PaintRecordTarget target = rc_record_target(rdcon);
-    paint_record_shadow_clip_restore(&target, "rc_shadow_clip_restore",
-                                     exclude_type, exclude_params,
-                                     save_rx, save_ry, save_rw, save_rh,
-                                     restore_inside);
-}
-
 void rc_outer_shadow(RasterRenderContext* rdcon,
                      float shadow_x, float shadow_y, float shadow_w, float shadow_h,
                      float sr_tl, float sr_tr, float sr_br, float sr_bl,

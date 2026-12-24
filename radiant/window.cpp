@@ -1814,7 +1814,8 @@ static int view_doc_in_window_with_events_internal(const char* doc_file,
                                                    const RenderPagedOptions* paged_options = nullptr,
                                                    bool fullscreen = false,
                                                    int inspector_fd = -1,
-                                                   bool microphone_granted = false, bool preview = false) {
+                                                   bool microphone_granted = false, bool preview = false,
+                                                   bool wraps_source_document = false) {
     // Baseline runners must not create a visible window, including child processes.
     if (getenv("LAMBDA_TEST_HEADLESS")) headless = true;
     if (!radiant_window_host_begin(paged_options)) {
@@ -2116,7 +2117,9 @@ static int view_doc_in_window_with_events_internal(const char* doc_file,
             log_info("view: browsing session created");
         }
 
-        radiant_document_ensure_state(doc, "view_doc_in_window");
+        if (DocState* state = radiant_document_ensure_state(doc, "view_doc_in_window")) {
+            state->wraps_source_document = wraps_source_document;
+        }
         view_attach_event_log(doc, file_to_load);
 
         // Process @font-face rules before layout.
@@ -2397,10 +2400,12 @@ int view_lambda_document_transform_with_events(const char* document_file,
         const LambdaDocumentTransformConfig* transform,
         const LambdaDocumentTransformOption* options, int option_count,
         const char* event_file, bool headless, const char** font_dirs,
-        int font_dir_count, bool enable_event_log, bool enable_state_dump, bool fullscreen, bool microphone_granted) {
+        int font_dir_count, bool enable_event_log, bool enable_state_dump, bool fullscreen,
+        bool microphone_granted, bool wraps_source_document) {
     return view_doc_in_window_with_events_internal(document_file, transform, options,
         option_count, event_file, headless, font_dirs, font_dir_count,
-        enable_event_log, enable_state_dump, UI_APP_MODE_VIEW, nullptr, fullscreen, -1, microphone_granted);
+        enable_event_log, enable_state_dump, UI_APP_MODE_VIEW, nullptr, fullscreen, -1,
+        microphone_granted, false, wraps_source_document);
 }
 
 int edit_doc_in_window_with_events(const char* document_file, bool source_surface,

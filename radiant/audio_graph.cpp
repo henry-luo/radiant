@@ -82,9 +82,9 @@ static unsigned graph_slot(const AudioGraph* graph, const char* name) {
 static AudioRouteId graph_route_identity(unsigned owner, unsigned slot) {
     static uint64_t next = 1;
     uint64_t value = __atomic_load_n(&next, __ATOMIC_RELAXED);
-    do { if (!value || value >= (UINT64_MAX >> 8)) return 0; }
+    do { if (!value || value >= (UINT64_MAX >> AUDIO_ROUTE_BITS)) return 0; }
     while (!__atomic_compare_exchange_n(&next, &value, value + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    return (value << 8) | (owner * AUDIO_GRAPH_BUSES + slot + 1);
+    return (value << AUDIO_ROUTE_BITS) | (owner * AUDIO_GRAPH_BUSES + slot + 1);
 }
 static bool effect_valid(const AudioEffectConfig& c) {
     return c.kind < AUDIO_EFFECT_KINDS && c.kind >= AUDIO_EFFECT_LOWPASS && graph_name(c.sidechain, true) &&
@@ -252,7 +252,7 @@ AudioRouteId audio_graph_route(const AudioGraph* graph, const char* name) {
     unsigned slot = graph_slot(graph, name); return slot == NO_BUS ? 0 : graph->nodes[slot].route;
 }
 bool audio_graph_contains(const AudioGraph* graph, AudioRouteId route) {
-    unsigned flat = (unsigned)(route & 255);
+    unsigned flat = audio_route_index(route);
     if (!graph || !flat || flat > AUDIO_GRAPH_OWNERS * AUDIO_GRAPH_BUSES || (flat - 1) / AUDIO_GRAPH_BUSES != graph->owner) return false;
     const auto& node = graph->nodes[(flat - 1) % AUDIO_GRAPH_BUSES]; return node.present && node.route == route;
 }
@@ -290,7 +290,7 @@ void audio_graph_begin(AudioGraph* graph, unsigned frames) {
 }
 bool audio_graph_input(AudioGraph* graph, AudioRouteId route, const float* input, unsigned frames) {
     if (!audio_graph_contains(graph, route) || frames > AUDIO_GRAPH_CHUNK) return false;
-    auto& node = graph->nodes[((unsigned)(route & 255) - 1) % AUDIO_GRAPH_BUSES];
+    auto& node = graph->nodes[(audio_route_index(route) - 1) % AUDIO_GRAPH_BUSES];
     if (node.input_enabled && !graph->faulted) for (unsigned i = 0; i < frames * 2; i++) node.samples[i] += input[i];
     return true;
 }

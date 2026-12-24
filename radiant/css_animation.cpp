@@ -181,7 +181,7 @@ static bool parse_property_value(CssPropertyCode prop_id, const char* val,
             const CssValue* value = declaration->value;
             // keep units and variable/math trees until the element's style context exists.
             out->expression = value;
-            out->value.length.is_percent = value->type == CSS_VALUE_TYPE_PERCENTAGE;
+            out->value.length.inset_percent = 0.0f;
             out->value.length.keyword = CSS_VALUE__UNDEF;
             out->value.length.value = NAN;
             double pixels = 0.0;
@@ -547,7 +547,7 @@ static void keyframe_registry_scan(KeyframeRegistry* registry,
                                    Pool* pool) {
     for (int si = 0; si < count; si++) {
         CssStylesheet* sheet = sheets[si];
-        if (!sheet || sheet->disabled) continue;
+        if (!sheet || sheet->disabled || !css_stylesheet_has_connected_owner(sheet)) continue;
         for (size_t ri = 0; ri < sheet->rule_count; ri++) {
             CssRule* rule = sheet->rules[ri];
             if (!rule || rule->type != CSS_RULE_KEYFRAMES ||
@@ -799,8 +799,8 @@ static bool css_animation_compute_property(CssAnimState* state, LayoutContext* l
                 *computed->value.transform = function;
             }
             return true;
-        case ANIM_VAL_LENGTH:
-            computed->value.length.is_percent = false;
+        case ANIM_VAL_LENGTH: {
+            computed->value.length.inset_percent = 0.0f;
             computed->value.length.keyword = CSS_VALUE__UNDEF;
             if (value->type == CSS_VALUE_TYPE_KEYWORD &&
                 value->data.keyword != CSS_VALUE_THIN && value->data.keyword != CSS_VALUE_MEDIUM &&
@@ -809,8 +809,17 @@ static bool css_animation_compute_property(CssAnimState* state, LayoutContext* l
                 computed->value.length.value = 0.0f;
                 return true;
             }
+            CssPropertyCode id = property->property_code;
+            if (value->type == CSS_VALUE_TYPE_PERCENTAGE &&
+                (id == CSS_PROPERTY_TOP || id == CSS_PROPERTY_RIGHT ||
+                 id == CSS_PROPERTY_BOTTOM || id == CSS_PROPERTY_LEFT)) {
+                computed->value.length.value = 0.0f;
+                computed->value.length.inset_percent = value->data.percentage.value;
+                return true;
+            }
             computed->value.length.value = resolve_length_value(lycon, property->property_code, value);
             return isfinite(computed->value.length.value);
+        }
         case ANIM_VAL_BACKGROUND_POSITION:
             computed->value.background_position = {};
             if (value->type == CSS_VALUE_TYPE_PERCENTAGE)
@@ -898,7 +907,8 @@ static void css_animation_interpolate_length(const CssAnimatedProp* from,
             from->value.length.value, to->value.length.value, progress);
         result->value.length.keyword = CSS_VALUE__UNDEF;
         result->expression = nullptr;
-        result->value.length.is_percent = false;
+        result->value.length.inset_percent = css_interpolate_float(
+            from->value.length.inset_percent, to->value.length.inset_percent, progress);
     }
 }
 
@@ -910,6 +920,7 @@ struct CssAnimationLengthSlot {
     float* flow_value = nullptr;
     CssEnum* flow_type = nullptr;
     bool allow_negative = false;
+    float* inset_pixel_offset = nullptr;
 };
 
 static CssAnimationLengthSlot css_animation_length_slot(DomElement* element,
@@ -982,7 +993,7 @@ static CssAnimationLengthSlot css_animation_length_slot(DomElement* element,
             if (!position) return {};
             RadiantInsetSide inset = radiant_inset_side(position, side);
             return {inset.value.get(), nullptr, inset.percent.get(), inset.has.get(),
-                    nullptr, nullptr, true};
+                    nullptr, nullptr, true, inset.pixel_offset.get()};
         }
         default: return {};
     }
@@ -1001,8 +1012,11 @@ static bool capture_underlying_length(DomElement* element, CssPropertyCode id,
     out->property_code = id;
     out->value_type = ANIM_VAL_LENGTH;
     out->composite = CSS_ANIM_COMPOSITE_REPLACE;
-    out->value.length.value = value;
-    out->value.length.is_percent = false;
+    // The positioned layout pass writes the resolved pixel offset back into
+    // the used slot. Comparing it with a later cascade starts a false transition.
+    bool has_inset_percent = slot.inset_pixel_offset && !isnan(*slot.percent);
+    out->value.length.value = has_inset_percent ? *slot.inset_pixel_offset : value;
+    out->value.length.inset_percent = has_inset_percent ? *slot.percent : 0.0f;
     out->expression = nullptr;
     out->value.length.keyword = keyword;
     return true;
@@ -1382,7 +1396,7 @@ static bool capture_underlying_value(DomElement* element, CssPropertyCode proper
                 out->value.length.value = svg_resolve_length(text ? text : metadata->initial_value,
                     &lengths, SVG_LENGTH_DIAGONAL, NAN);
             }
-            out->value.length.is_percent = false;
+            out->value.length.inset_percent = 0.0f;
             out->expression = nullptr;
             return isfinite(out->value.length.value);
         }
@@ -1494,6 +1508,7 @@ static bool apply_animated_value(DomElement* element, CssAnimatedProp* prop) {
                 *slot.value = 0.0f;
                 if (slot.type) *slot.type = prop->value.length.keyword;
                 if (slot.percent) *slot.percent = NAN;
+                if (slot.inset_pixel_offset) *slot.inset_pixel_offset = 0.0f;
                 if (slot.present) *slot.present = false;
                 if (slot.flow_value) *slot.flow_value = *slot.value;
                 if (slot.flow_type) *slot.flow_type = prop->value.length.keyword;
@@ -1506,13 +1521,19 @@ static bool apply_animated_value(DomElement* element, CssAnimatedProp* prop) {
         // easing can extrapolate beyond valid endpoints; signed spacing remains legal.
         float value = slot.allow_negative ? prop->value.length.value
             : fmaxf(0.0f, prop->value.length.value);
-        layout_changed = *slot.value != value ||
+        float percent = slot.inset_pixel_offset ? prop->value.length.inset_percent : 0.0f;
+        bool percent_changed = slot.percent && (isnan(*slot.percent)
+            ? percent != 0.0f : percent == 0.0f || *slot.percent != percent);
+        float current_pixels = slot.inset_pixel_offset && !isnan(*slot.percent)
+            ? *slot.inset_pixel_offset : *slot.value;
+        layout_changed = current_pixels != value ||
             (slot.present && !*slot.present) ||
             (slot.type && *slot.type != CSS_VALUE__UNDEF) ||
-            (slot.percent && !isnan(*slot.percent));
-        *slot.value = value;
+            percent_changed;
+        if (layout_changed) *slot.value = value;
         if (slot.type) *slot.type = CSS_VALUE__UNDEF;
-        if (slot.percent) *slot.percent = NAN;
+        if (slot.percent) *slot.percent = percent != 0.0f ? percent : NAN;
+        if (slot.inset_pixel_offset) *slot.inset_pixel_offset = percent != 0.0f ? value : 0.0f;
         if (slot.present) *slot.present = true;
         if (slot.flow_value) *slot.flow_value = *slot.value;
         if (slot.flow_type) *slot.flow_type = CSS_VALUE__UNDEF;
@@ -1638,19 +1659,16 @@ static bool apply_animated_value(DomElement* element, CssAnimatedProp* prop) {
     return layout_changed;
 }
 
-static float css_animation_composite_length(CssAnimState* state,
-                                            CssAnimatedProp* prop,
-                                            float value) {
-    if (!state || !prop || prop->composite == CSS_ANIM_COMPOSITE_REPLACE) {
-        return value;
-    }
+static void css_animation_composite_length(CssAnimState* state, CssAnimatedProp* prop) {
+    if (!state || prop->composite == CSS_ANIM_COMPOSITE_REPLACE) return;
     CssAnimatedProp* underlying = find_underlying_prop(state, prop->property_code);
     if (!underlying || underlying->value.length.keyword != CSS_VALUE__UNDEF ||
-        prop->value.length.keyword != CSS_VALUE__UNDEF) return value;
+        prop->value.length.keyword != CSS_VALUE__UNDEF) return;
 
     // Keyframe composition was previously discarded, so additive sizing effects
     // replaced the underlying used value instead of composing over it.
-    return value + underlying->value.length.value;
+    prop->value.length.value += underlying->value.length.value;
+    prop->value.length.inset_percent += underlying->value.length.inset_percent;
 }
 
 static float css_interpolate_aspect_ratio(float from, float to, float t) {
@@ -1766,8 +1784,7 @@ static bool css_animation_property_pair(CssAnimState* state, const CssAnimatedPr
 
 static void css_animation_composite_endpoint(CssAnimState* state, CssAnimatedProp* property) {
     if (property->value_type == ANIM_VAL_LENGTH) {
-        property->value.length.value = css_animation_composite_length(
-            state, property, property->value.length.value);
+        css_animation_composite_length(state, property);
     } else if (property->value_type == ANIM_VAL_ASPECT_RATIO &&
                property->composite != CSS_ANIM_COMPOSITE_REPLACE) {
         CssAnimatedProp* underlying = find_underlying_prop(state, property->property_code);
@@ -2900,35 +2917,38 @@ void css_animation_resolve(DomElement* element, LayoutContext* lycon) {
 // scalar storage is shared by opacity and lengths; the value type keeps their
 // interpolation/application semantics distinct.
 
-// Read the current used value of a transitionable property from the element's
-// view props (the symmetric read side of apply_animated_value). Returns false
-// if the property is unsupported or its used value is not currently determinable.
-static bool css_transition_read_used_value(DomElement* element,
-                                           CssPropertyCode prop_id,
-                                           CssAnimValueType* out_type,
-                                           float* out_f, Color* out_color,
-                                           float* out_ratio, bool sampled = false,
-                                           const bool* svg = nullptr) {
-    CssAnimatedProp used = {};
-    const CssAnimatedProp* current = sampled
-        ? css_animation_current_presentation(element, prop_id, false) : nullptr;
-    if (current) used = *current;
-    else if (!capture_underlying_value(element, prop_id, &used, svg)) return false;
-    switch (used.value_type) {
+static bool css_transition_extract_value(const CssAnimatedProp& prop,
+        CssAnimValueType type, CssTransitionValue* out) {
+    if (type != prop.value_type) return false;
+    switch (type) {
         case ANIM_VAL_LENGTH:
-            if (used.value.length.keyword != CSS_VALUE__UNDEF) return false;
-            *out_f = used.value.length.value;
+            if (prop.value.length.keyword != CSS_VALUE__UNDEF ||
+                !isfinite(prop.value.length.value)) return false;
+            out->value.length = {prop.value.length.value, prop.value.length.inset_percent};
             break;
-        case ANIM_VAL_FLOAT: *out_f = used.value.f; break;
-        case ANIM_VAL_COLOR: *out_color = used.value.color; break;
+        case ANIM_VAL_FLOAT: out->value.f = prop.value.f; break;
+        case ANIM_VAL_COLOR: out->value.color = prop.value.color; break;
         case ANIM_VAL_ASPECT_RATIO:
-            if (used.value.aspect_ratio.is_auto) return false;
-            *out_ratio = used.value.aspect_ratio.value;
+            if (prop.value.aspect_ratio.is_auto) return false;
+            out->value.aspect_ratio = {prop.value.aspect_ratio.value, false};
             break;
         default: return false;
     }
-    *out_type = used.value_type;
     return true;
+}
+
+static bool css_transition_values_equal(const CssTransitionValue& a,
+        const CssTransitionValue& b, CssAnimValueType type) {
+    switch (type) {
+        case ANIM_VAL_LENGTH:
+            return fabsf(a.value.length.pixels - b.value.length.pixels) <= .0001f &&
+                   fabsf(a.value.length.inset_percent - b.value.length.inset_percent) <= .0001f;
+        case ANIM_VAL_FLOAT: return fabsf(a.value.f - b.value.f) <= .0001f;
+        case ANIM_VAL_COLOR: return a.value.color.c == b.value.color.c;
+        case ANIM_VAL_ASPECT_RATIO:
+            return fabsf(a.value.aspect_ratio.value - b.value.aspect_ratio.value) <= .0001f;
+        default: return false;
+    }
 }
 
 // Map a transition property to the same value type used by keyframes.
@@ -2948,21 +2968,9 @@ static bool css_transition_read_style_value(DomElement* element,
                                             CssTransitionValue* out) {
     if (!element || !out) return false;
 
-    CssAnimValueType read_type;
-    float used_f = 0.0f;
-    float used_ratio = 0.0f;
-    Color used_color; used_color.c = 0;
-    if (css_transition_read_used_value(element, prop_id, &read_type,
-                                       &used_f, &used_color, &used_ratio)) {
-        if (read_type == ANIM_VAL_FLOAT) out->value.f = used_f;
-        else if (read_type == ANIM_VAL_LENGTH) out->value.f = used_f;
-        else if (read_type == ANIM_VAL_COLOR) out->value.color = used_color;
-        else if (read_type == ANIM_VAL_ASPECT_RATIO) {
-            out->value.aspect_ratio.value = used_ratio;
-            out->value.aspect_ratio.is_auto = false;
-        }
-        return read_type == vt;
-    }
+    CssAnimatedProp used = {};
+    if (capture_underlying_value(element, prop_id, &used) &&
+        css_transition_extract_value(used, vt, out)) return true;
 
     if (!element->specified_style || !element->doc) return false;
     CssDeclaration* declaration = dom_element_get_specified_value(element, prop_id);
@@ -2972,21 +2980,8 @@ static bool css_transition_read_style_value(DomElement* element,
     if (!serialized) return false;
 
     CssAnimatedProp parsed = {};
-    if (!parse_property_value(prop_id, serialized, &parsed,
-                              element->doc->document_pool) || parsed.value_type != vt) {
-        return false;
-    }
-    if (vt == ANIM_VAL_FLOAT) out->value.f = parsed.value.f;
-    else if (vt == ANIM_VAL_LENGTH) {
-        if (!isfinite(parsed.value.length.value)) return false;
-        out->value.f = parsed.value.length.value;
-    }
-    else if (vt == ANIM_VAL_COLOR) out->value.color = parsed.value.color;
-    else if (vt == ANIM_VAL_ASPECT_RATIO) {
-        out->value.aspect_ratio.value = parsed.value.aspect_ratio.value;
-        out->value.aspect_ratio.is_auto = parsed.value.aspect_ratio.is_auto;
-    }
-    return true;
+    return parse_property_value(prop_id, serialized, &parsed, element->doc->document_pool) &&
+           css_transition_extract_value(parsed, vt, out);
 }
 
 void css_transition_capture_before_change(DomElement* element, CssPropertyCode prop_id) {
@@ -3048,9 +3043,10 @@ void css_transition_tick(AnimationInstance* anim, float t) {
                                       : css_interpolate_float(st->from.value.f, st->to.value.f, t);
             break;
         case ANIM_VAL_LENGTH:
-            interp.value.length.value = finished ? st->to.value.f
-                : css_interpolate_float(st->from.value.f, st->to.value.f, t);
-            interp.value.length.is_percent = false;
+            interp.value.length.value = finished ? st->to.value.length.pixels
+                : css_interpolate_float(st->from.value.length.pixels, st->to.value.length.pixels, t);
+            interp.value.length.inset_percent = finished ? st->to.value.length.inset_percent
+                : css_interpolate_float(st->from.value.length.inset_percent, st->to.value.length.inset_percent, t);
             break;
         case ANIM_VAL_COLOR:
             interp.value.color = finished ? st->to.value.color
@@ -3104,19 +3100,12 @@ void css_transition_finish(AnimationInstance* anim) {
     // raw back-pointer is kept, to stay safe across view-pool relayouts).
     CssTransitionElemState* es = (CssTransitionElemState*)st->element->transition_state_prop();
     if (es) {
+        if (es->active_count) es->active_count--;
         for (int i = 0; i < es->track_count; i++) {
             if (es->tracks[i].property_code == st->property_code) {
                 es->tracks[i].value_type = st->value_type;
                 es->tracks[i].has_snapshot = true;
-                if (st->value_type == ANIM_VAL_FLOAT) es->tracks[i].snapshot.value.f = st->to.value.f;
-                else if (st->value_type == ANIM_VAL_LENGTH) es->tracks[i].snapshot.value.f = st->to.value.f;
-                else if (st->value_type == ANIM_VAL_COLOR) es->tracks[i].snapshot.value.color = st->to.value.color;
-                else if (st->value_type == ANIM_VAL_ASPECT_RATIO) {
-                    es->tracks[i].snapshot.value.aspect_ratio.value =
-                        st->to.value.aspect_ratio.value;
-                    es->tracks[i].snapshot.value.aspect_ratio.is_auto =
-                        st->to.value.aspect_ratio.is_auto;
-                }
+                es->tracks[i].snapshot = st->to;
                 break;
             }
         }
@@ -3141,6 +3130,8 @@ static void css_transition_cancel(AnimationInstance* anim) {
         anim->state = nullptr;
         return;
     }
+    CssTransitionElemState* owner = st->element->transition_state_prop();
+    if (owner && owner->active_count) owner->active_count--;
     double now = anim->start_time;
     if (st->ui_context && st->ui_context->document) {
         DocState* doc_state = (DocState*)st->ui_context->document->state;
@@ -3210,22 +3201,17 @@ bool css_transition_select_config(const CssTransitionList* list, CssPropertyCode
 
 static void css_transition_start(AnimationScheduler* scheduler, DomElement* element,
                                  CssTransitionTrack* track, const CssTransitionProp* tp,
-                                 CssAnimValueType vt, float from_f, Color from_c,
-                                 float from_ratio, float to_f, Color to_c,
-                                 float to_ratio, double now, Pool* pool,
+                                 CssAnimValueType vt, CssTransitionValue from,
+                                 CssTransitionValue to, double now, Pool* pool,
                                  UiContext* ui_context) {
     // If a transition for this property is already running, reverse/interrupt from
     // its current interpolated value: cancel the old one and start fresh so we don't
     // stack instances. The current applied used value IS the interpolated value.
     AnimationInstance* existing = css_transition_find_running(scheduler, element, track->property_code);
     if (existing) {
-        CssAnimValueType cvt; float cf = 0; float cr = 0; Color cc; cc.c = 0;
-        if (css_transition_read_used_value(element, track->property_code,
-                                           &cvt, &cf, &cc, &cr, true)) {
-            if (cvt == ANIM_VAL_FLOAT || cvt == ANIM_VAL_LENGTH) from_f = cf;
-            else if (cvt == ANIM_VAL_COLOR) from_c = cc;
-            else if (cvt == ANIM_VAL_ASPECT_RATIO) from_ratio = cr;
-        }
+        CssTransitionState* state = (CssTransitionState*)existing->state;
+        if (state->presentation_sample_valid)
+            css_transition_extract_value(state->presentation_sample, vt, &from);
         animation_scheduler_cancel(scheduler, existing);
     }
 
@@ -3236,17 +3222,8 @@ static void css_transition_start(AnimationScheduler* scheduler, DomElement* elem
     st->pool = pool;
     st->property_code = track->property_code;
     st->value_type = vt;
-    if (vt == ANIM_VAL_FLOAT || vt == ANIM_VAL_LENGTH) {
-        st->from.value.f = from_f;
-        st->to.value.f = to_f;
-    }
-    else if (vt == ANIM_VAL_COLOR) { st->from.value.color = from_c; st->to.value.color = to_c; }
-    else {
-        st->from.value.aspect_ratio.value = from_ratio;
-        st->from.value.aspect_ratio.is_auto = false;
-        st->to.value.aspect_ratio.value = to_ratio;
-        st->to.value.aspect_ratio.is_auto = false;
-    }
+    st->from = from;
+    st->to = to;
 
     AnimationInstance* inst = animation_instance_create(scheduler);
     if (!inst) {
@@ -3272,6 +3249,7 @@ static void css_transition_start(AnimationScheduler* scheduler, DomElement* elem
 
     animation_update_layout_bounds(inst, static_cast<View*>(element));
 
+    element->transition_state_prop()->active_count++;
     animation_scheduler_add(scheduler, inst);
 
     log_debug("css-transition: started prop=%d for <%s> (dur=%.3fs delay=%.3fs)",
@@ -3342,10 +3320,10 @@ void css_transition_resolve(DomElement* element, LayoutContext* lycon) {
         CssPropertyCode prop_id = metadata->property;
         CssAnimValueType vt = metadata->animation_type;
 
-        CssAnimValueType read_vt; float new_f = 0.0f; float new_ratio = 0.0f;
-        Color new_c; new_c.c = 0;
-        if (!css_transition_read_used_value(element, prop_id, &read_vt,
-                                            &new_f, &new_c, &new_ratio, false, &svg)) {
+        CssAnimatedProp used = {};
+        CssTransitionValue target = {};
+        if (!capture_underlying_value(element, prop_id, &used, &svg) ||
+            !css_transition_extract_value(used, vt, &target)) {
             continue; // used value not determinable this pass — skip
         }
 
@@ -3362,10 +3340,7 @@ void css_transition_resolve(DomElement* element, LayoutContext* lycon) {
         }
         if (running) {
             CssTransitionState* active = (CssTransitionState*)running->state;
-            bool same_target = (vt == ANIM_VAL_FLOAT || vt == ANIM_VAL_LENGTH)
-                ? fabsf(active->to.value.f - new_f) <= .0001f
-                : vt == ANIM_VAL_COLOR ? active->to.value.color.c == new_c.c
-                : fabsf(active->to.value.aspect_ratio.value - new_ratio) <= .0001f;
+            bool same_target = css_transition_values_equal(active->to, target, vt);
             // Retained relayout resets view properties, not the DOM-owned
             // transition. Preserve the new target before restoring the old sample.
             if (same_target || allow_start) {
@@ -3384,32 +3359,10 @@ void css_transition_resolve(DomElement* element, LayoutContext* lycon) {
             }
         }
 
-        bool changed = false;
-        float from_f = new_f; float from_ratio = new_ratio;
-        Color from_c = new_c;
-        if (track->has_snapshot) {
-            if (vt == ANIM_VAL_FLOAT || vt == ANIM_VAL_LENGTH) {
-                from_f = track->snapshot.value.f;
-                changed = (fabsf(track->snapshot.value.f - new_f) > 0.0001f);
-            } else if (vt == ANIM_VAL_COLOR) {
-                from_c = track->snapshot.value.color;
-                changed = (track->snapshot.value.color.c != new_c.c);
-            } else if (vt == ANIM_VAL_ASPECT_RATIO) {
-                from_ratio = track->snapshot.value.aspect_ratio.value;
-                changed = fabsf(from_ratio - new_ratio) > 0.0001f;
-            }
-        } else if (track->has_pending_from) {
-            if (vt == ANIM_VAL_FLOAT || vt == ANIM_VAL_LENGTH) {
-                from_f = track->pending_from.value.f;
-                changed = fabsf(from_f - new_f) > 0.0001f;
-            } else if (vt == ANIM_VAL_COLOR) {
-                from_c = track->pending_from.value.color;
-                changed = (from_c.c != new_c.c);
-            } else if (vt == ANIM_VAL_ASPECT_RATIO) {
-                from_ratio = track->pending_from.value.aspect_ratio.value;
-                changed = fabsf(from_ratio - new_ratio) > 0.0001f;
-            }
-        }
+        CssTransitionValue from = target;
+        if (track->has_snapshot) from = track->snapshot;
+        else if (track->has_pending_from) from = track->pending_from;
+        bool changed = !css_transition_values_equal(from, target, vt);
 
         if (allow_start && (changed || running) && covered) {
             if (!track->has_snapshot && track->has_pending_from) {
@@ -3419,9 +3372,7 @@ void css_transition_resolve(DomElement* element, LayoutContext* lycon) {
                 track->snapshot = track->pending_from;
             }
             css_transition_start(scheduler, element, track, &timing, vt,
-                                 from_f, from_c, from_ratio, new_f, new_c,
-                                 new_ratio, now, pool,
-                                 lycon->ui_context);
+                                 from, target, now, pool, lycon->ui_context);
             // Headless layout has no frame before serialization; apply the
             // transition's current time so its negative delay affects this pass.
             AnimationInstance* started = css_transition_find_running(scheduler, element, prop_id);
@@ -3439,12 +3390,7 @@ void css_transition_resolve(DomElement* element, LayoutContext* lycon) {
             // no active transition — track the current used value as the baseline
             track->value_type = vt;
             track->has_snapshot = true;
-            if (vt == ANIM_VAL_FLOAT || vt == ANIM_VAL_LENGTH) track->snapshot.value.f = new_f;
-            else if (vt == ANIM_VAL_COLOR) track->snapshot.value.color = new_c;
-            else if (vt == ANIM_VAL_ASPECT_RATIO) {
-                track->snapshot.value.aspect_ratio.value = new_ratio;
-                track->snapshot.value.aspect_ratio.is_auto = false;
-            }
+            track->snapshot = target;
         }
         track->has_pending_from = false;
     }

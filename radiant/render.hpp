@@ -3949,17 +3949,6 @@ void rc_apply_blend_mode(RasterRenderContext* rdcon, int x0, int y0, int w, int 
 void rc_apply_filter(RasterRenderContext* rdcon, float x, float y, float w, float h,
                      FilterProp* filter, const Bound* clip,
                      const BackdropFilterClip* backdrop_clip = nullptr);
-void rc_box_blur_region(RasterRenderContext* rdcon, int rx, int ry, int rw, int rh,
-                        float blur_radius, int clip_type, const float* clip_params,
-                        int exclude_type = 0, const float* exclude_params = nullptr,
-                        bool premultiply_source = false,
-                        bool tint_source = false, Color tint_color = Color{});
-void rc_box_blur_inset(RasterRenderContext* rdcon, int rx, int ry, int rw, int rh,
-                       int pad, float blur_radius, uint32_t bg_color);
-void rc_shadow_clip_save(RasterRenderContext* rdcon, int rx, int ry, int rw, int rh);
-void rc_shadow_clip_restore(RasterRenderContext* rdcon, int exclude_type, const float* exclude_params,
-                            int save_rx, int save_ry, int save_rw, int save_rh,
-                            int restore_inside);
 void rc_outer_shadow(RasterRenderContext* rdcon,
                      float shadow_x, float shadow_y, float shadow_w, float shadow_h,
                      float sr_tl, float sr_tr, float sr_br, float sr_bl,
@@ -4269,12 +4258,6 @@ uint32_t render_pixel_bilinear_mix(const uint8_t* p11, const uint8_t* p21,
 void render_pixel_source_over_coverage(uint8_t* destination, Color color,
                                        uint32_t coverage);
 
-void render_composite_source_over_premul(ImageSurface* surface, const uint32_t* backdrop,
-                                         int x0, int y0, int width, int height, uint8_t opacity = 255);
-void render_composite_opacity(ImageSurface* surface, const uint32_t* backdrop,
-                              int x0, int y0, int width, int height,
-                              float opacity);
-
 // ===== render_filter.hpp =====
 /**
  * CSS Filter Rendering
@@ -4414,6 +4397,25 @@ void render_svg_filter_resample_source(const RdtSvgFilterRun* run, const ImageSu
     Bound source_bounds, Bound grid, ImageSurface* output);
 bool render_svg_filter_spend_work(const RdtSvgFilterRun* run, size_t work);
 bool render_memory_allow_allocation(MemContext* memory, size_t bytes);
+
+// the registry owns its pool once its cleanup is registered with the document.
+template <typename Registry>
+Registry* render_document_registry_create(DomDocument* document, const char* label,
+        DomDocumentResourceDestroyFn destroy) {
+    MemContext* context = static_cast<MemContext*>(document->services.mem_ctx);
+    Pool* pool = mem_pool_create(context ? context : mem_context_process(MEM_ROLE_RENDER),
+                                 MEM_ROLE_RENDER, label);
+    if (!pool) return nullptr;
+    Registry* registry = static_cast<Registry*>(pool_calloc(pool, sizeof(Registry)));
+    if (!registry || !dom_document_add_resource(document, registry, destroy)) {
+        mem_pool_destroy(pool);
+        return nullptr;
+    }
+    registry->pool = lam::own(pool);
+    registry->document = lam::up(document);
+    return registry;
+}
+
 bool render_surface_allocation_size(float width, float height, size_t* bytes);
 ImageSurface* render_surface_create_budgeted(MemContext* memory, float width, float height);
 // owned raster helper result; the caller destroys the surface after copying/encoding it.
@@ -4579,9 +4581,15 @@ int ui_context_init(UiContext* uicon, bool headless, float requested_device_scal
 bool ui_context_cleanup(UiContext* uicon);
 void ui_context_create_surface(UiContext* uicon, int pixel_width, int pixel_height);
 
+struct LayoutContainerBaseline {
+    uint64_t key;
+    bool valid;
+};
+
+LayoutContainerBaseline layout_capture_container_baseline(DomDocument* doc);
 // paged: lay the document out as a page flow for that composition (layout_paged.cpp)
 void layout_html_doc(UiContext* uicon, DomDocument* doc, bool is_reflow,
-                     struct PagedFlowState* paged = nullptr);
+                     struct PagedFlowState* paged = nullptr, LayoutContainerBaseline containers = {});
 // shared continuous-document checkpoint; true means a current geometry snapshot exists.
 bool layout_update_document(UiContext* uicon, DomDocument* doc);
 bool layout_document_geometry_current(UiContext* uicon, DomDocument* doc);

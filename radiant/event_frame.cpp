@@ -85,7 +85,7 @@ static bool tick_embedded_document_animation(View* view, void* user_data) {
     ViewBlock* block = lam::view_require_block(view);
     DomDocument* embedded = block->embed ? block->embedp()->doc : nullptr;
     if (embedded) {
-        if (tick->depth < MAX_IFRAME_DEPTH && embedded->js.host_ui_context &&
+        if (tick->depth < MAX_EMBEDDED_DOCUMENT_DEPTH && embedded->js.host_ui_context &&
             embedded->js.mutation_count > 0 &&
             !layout_is_active(embedded) && radiant_event_host_allow_frame_reflow()) {
             // a parent callback can mutate its child's CSS; commit it at the same frame boundary.
@@ -106,7 +106,7 @@ static bool tick_embedded_document_animation(View* view, void* user_data) {
 
 static void tick_document_animation_tree(DomDocument* document,
                                          DocumentAnimationTick* tick) {
-    if (!document || !tick || tick->depth > MAX_IFRAME_DEPTH) return;
+    if (!document || !tick || tick->depth > MAX_EMBEDDED_DOCUMENT_DEPTH) return;
     DocState* state = document->state;
     AnimationScheduler* scheduler = state ? state->animation_scheduler : nullptr;
     if (scheduler && tick->anchor_host_time) {

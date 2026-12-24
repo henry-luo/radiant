@@ -230,17 +230,35 @@ static void discover_stylesheet_link(DomElement* link, void* user_data) {
     DomDocument* doc = (DomDocument*)user_data;
     const char* href = link->get_attribute("href");
     if (!href || !radiant_html_has_token(link->get_attribute("rel"), "stylesheet")) return;
-    // this delivery path publishes into the document's stylesheet list.
-    if (dom_shadow_root(link)) return;
     log_debug("network: discovered stylesheet: %s", href);
     // the parser loads local styles synchronously; the resource manager owns HTTP delivery.
     queue_resolved_http_resource(doc, href, RESOURCE_CSS,
         radiant_html_fetch_priority(link->get_attribute("fetchpriority"), PRIORITY_HIGH), link);
 }
 
+bool radiant_stylesheet_link_requests(DomElement* owner, const char* url) {
+    if (!owner || !url || !dom_element_is_connected(owner) ||
+        !radiant_document_resource_is_active(owner) ||
+        !radiant_html_has_token(owner->get_attribute("rel"), "stylesheet")) return false;
+    const char* href = owner->get_attribute("href");
+    if (!href || !*href) return false;
+    lam::Temp<char> absolute(resolve_url(href, owner->doc));
+    return absolute && strcmp(absolute.get(), url) == 0;
+}
+
+static bool discover_stylesheet_tree_node(DomNode* node, void* document) {
+    DomElement* element = node->as_element();
+    if (!element || !radiant_document_resource_is_active(node)) return true;
+    if (element->tag() == MARKUP_NAME_LINK) discover_stylesheet_link(element, document);
+    if (DomElement* shadow = element->shadow_root_element()) {
+        view_geometry_walk_dom_tree(shadow, discover_stylesheet_tree_node, document);
+    }
+    return true;
+}
+
 void radiant_discover_inserted_stylesheet_resources(DomDocument* doc) {
     if (doc->js.mutation_record_overflow) {
-        find_elements_by_selector(doc->root, "link", discover_stylesheet_link, doc);
+        view_geometry_walk_dom_tree(doc->root, discover_stylesheet_tree_node, doc);
         return;
     }
     // late links arrive outside the loader's document-wide discovery pass.
@@ -250,7 +268,7 @@ void radiant_discover_inserted_stylesheet_resources(DomDocument* doc) {
             continue;
         DomElement* subtree = record.target ? record.target->as_element() : nullptr;
         if (subtree && subtree->doc == doc && dom_element_is_connected(subtree))
-            find_elements_by_selector(subtree, "link", discover_stylesheet_link, doc);
+            view_geometry_walk_dom_tree(subtree, discover_stylesheet_tree_node, doc);
     }
 }
 
@@ -337,6 +355,22 @@ bool radiant_image_is_eager(DomElement* img) {
 
 static void prefetch_eager_img_callback(DomElement* img, void* user_data) {
     if (radiant_image_is_eager(img)) discover_img_callback(img, user_data);
+}
+
+static bool resource_element_can_form_box(DomNode* node) {
+    for (DomNode* ancestor = node; ancestor; ancestor = ancestor->parent) {
+        if (!ancestor->is_element()) continue;
+        DisplayValue display = resolve_display_value(ancestor);
+        if (display.outer == CSS_VALUE_NONE ||
+            (ancestor == node && display.outer == CSS_VALUE_CONTENTS)) return false;
+    }
+    return true;
+}
+
+static void prefetch_snapshot_img_callback(DomElement* img, void* user_data) {
+    // A lazy image without a possible box cannot contribute to the snapshot.
+    if (radiant_image_is_eager(img) || resource_element_can_form_box(img))
+        discover_img_callback(img, user_data);
 }
 
 void radiant_prefetch_document_eager_images(DomDocument* doc) {
@@ -592,12 +626,7 @@ static bool prefetch_selected_css_resources(DomNode* node, void* context) {
             return false;
         }
         // display:none subtrees and display:contents boxes do not request backgrounds.
-        for (DomNode* ancestor = node; ancestor; ancestor = ancestor->parent) {
-            if (!ancestor->is_element()) continue;
-            DisplayValue display = resolve_display_value(ancestor);
-            if (display.outer == CSS_VALUE_NONE ||
-                (ancestor == node && display.outer == CSS_VALUE_CONTENTS)) return true;
-        }
+        if (!resource_element_can_form_box(node)) return true;
     }
     prefetch->selected_style = prefetch->element->specified_style;
     style_tree_foreach(prefetch->selected_style, prefetch_selected_css_property, context);
@@ -671,14 +700,16 @@ static void discover_document_media_resources(DomDocument* doc) {
     find_elements_by_selector(doc->root, "audio", discover_media_callback, doc);
 }
 
-static void discover_document_image_resources(DomDocument* doc) {
+static void discover_document_image_resources(DomDocument* doc, bool snapshot) {
     radiant_prefetch_document_stylesheet_resources(doc);
     // uncommitted inline edits still need their bytes before the next layout.
     CssResourcePrefetchContext inline_resources = {doc};
     view_geometry_walk_dom_tree(doc->root, prefetch_inline_style_resource_urls, &inline_resources);
     if (inline_resources.queued > 0)
         log_info("[PREFETCH] queued %d inline CSS declaration resources", inline_resources.queued);
-    find_elements_by_selector(doc->root, "img", discover_img_callback, doc);
+    // Startup admits eager HTML images. Snapshot preparation can also need lazy bytes.
+    find_elements_by_selector(doc->root, "img",
+        snapshot ? prefetch_snapshot_img_callback : prefetch_eager_img_callback, doc);
     find_elements_by_selector(doc->root, "use", discover_use_callback, doc);
     discover_document_media_resources(doc);
 }
@@ -699,13 +730,13 @@ static int snapshot_resource_wait_timeout_ms() {
 void radiant_prepare_snapshot_resources(UiContext* ui, DomDocument* doc) {
     if (!ui || !doc) return;
     // ordinary images and posters also bootstrap a local document's network manager.
-    if (!doc->resource_manager) discover_document_image_resources(doc);
+    if (!doc->resource_manager) discover_document_image_resources(doc, true);
     if (!doc->resource_manager) return;
     resource_manager_set_ui_context(doc->resource_manager, ui);
     radiant_discover_document_font_resources(doc);
     // network-managed layout only reads ready bytes, so ordinary image requests
     // must enter the scheduler here even when no interactive window is created.
-    discover_document_image_resources(doc);
+    discover_document_image_resources(doc, true);
     uint64_t start_ms = time_now_ms();
     uint64_t timeout_ms = (uint64_t)snapshot_resource_wait_timeout_ms();
     auto settle_completions = [&]() -> bool {
@@ -740,7 +771,7 @@ void radiant_discover_document_resources(DomDocument* doc) {
 
     log_debug("network: discovering document resources");
 
-    discover_document_image_resources(doc);
+    discover_document_image_resources(doc, false);
 
     // Find all <script src="...">
     find_elements_by_selector(doc->root, "script", discover_script_callback, doc);

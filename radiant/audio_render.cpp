@@ -16,7 +16,7 @@ struct AudioRenderJob {
     float* output;
     size_t bytes;
     AudioRenderState state;
-    AudioCueSnapshot receipts;
+    AudioCueSummary receipts;
     char diagnostic[256];
 };
 struct AudioRenderPool : DomDocumentResourceData { AudioRenderJob* jobs[AUDIO_RENDER_JOBS]; };
@@ -28,7 +28,7 @@ static void render_retire(AudioRenderJob* job) {
     if (job->owner) {
         auto* queue = audio_cue_owner_queue(job->owner);
         if (audio_submix_lock(job->submix)) {
-            audio_cues_cancel_locked(queue, 0, job->rendered); audio_cues_snapshot_locked(queue, &job->receipts);
+            audio_cues_cancel_locked(queue, 0, job->rendered); audio_cues_summary_locked(queue, &job->receipts);
             audio_submix_unlock(job->submix);
         }
         audio_cue_owner_destroy(job->owner); job->owner = nullptr;
@@ -146,7 +146,8 @@ bool audio_render_open(DomDocument* document, uint64_t session, const AudioRende
         audio_submix_unlock(job->submix);
         if (!bound) { radiant_audio_close(document, candidates[i]); return fail("audio render: cue reader admission failed"); }
     }
-    if (!audio_submix_lock(job->submix)) return fail("audio render: retired private submix");
+    AudioCueSnapshot snapshot;
+    if (!snapshot.pending || !audio_submix_lock(job->submix)) return fail("audio render: unavailable cue snapshot or private submix");
     auto* queue = audio_cue_owner_queue(job->owner);
     bool attached = true;
     for (unsigned i = 0; i < plan.source_count; i++) attached &= audio_cues_attach_locked(queue, plan.sources[i].identity, targets[i]);
@@ -156,7 +157,7 @@ bool audio_render_open(DomDocument* document, uint64_t session, const AudioRende
         unsigned count = plan.event_count - begin; if (count > AUDIO_CUE_BATCH) count = AUDIO_CUE_BATCH;
         rejected = audio_cues_commit_locked(queue, 1, begin / AUDIO_CUE_BATCH + 1, plan.events + begin, readers + begin, count, 0);
     }
-    AudioCueSnapshot snapshot; audio_cues_snapshot_locked(queue, &snapshot);
+    audio_cues_snapshot_locked(queue, &snapshot);
     for (unsigned i = 0; i < snapshot.pending_count && !rejected; i++) if (snapshot.pending[i].held || snapshot.pending[i].requested > plan.frames)
         rejected = "audio render: cue exceeds the selected virtual interval";
     audio_submix_unlock(job->submix);
@@ -191,11 +192,12 @@ bool audio_render_step(DomDocument* document, uint64_t session, uint64_t id, uns
 bool audio_render_snapshot(DomDocument* document, uint64_t session, uint64_t id, AudioRenderSnapshot* snapshot) {
     auto* job = render_job(document, session, id); if (!job || !snapshot) return false;
     if (job->state == AUDIO_RENDER_ERROR) render_retire(job);
-    *snapshot = {}; snapshot->id = id; snapshot->frames = job->frames; snapshot->rendered = job->rendered;
+    if (!snapshot->cues.pending) return false;
+    snapshot->id = id; snapshot->frames = job->frames; snapshot->rendered = job->rendered;
     snapshot->bytes = job->bytes; snapshot->state = job->state; memcpy(snapshot->diagnostic, job->diagnostic, sizeof(snapshot->diagnostic));
     if (job->owner && audio_submix_lock(job->submix)) {
         audio_cues_snapshot_locked(audio_cue_owner_queue(job->owner), &snapshot->cues); audio_submix_unlock(job->submix);
-    } else snapshot->cues = job->receipts;
+    } else static_cast<AudioCueSummary&>(snapshot->cues) = job->receipts;
     return true;
 }
 bool audio_render_cancel(DomDocument* document, uint64_t session, uint64_t id) {

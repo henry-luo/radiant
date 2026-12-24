@@ -334,7 +334,7 @@ static bool audio_publish(Scene3dAudio* state, AudioSource* sources, unsigned co
     return true;
 }
 Scene3dAudio* scene3d_audio_create(DomElement* root, Scene3dRuntime* runtime) {
-    if (!root || !runtime) return nullptr;
+    if (!root || !runtime || !radiant_audio_enable_scene(root->doc)) return nullptr;
     auto* state = (Scene3dAudio*)mem_calloc(1, sizeof(Scene3dAudio), MEM_CAT_RENDER);
     if (state) { state->document = root->doc; state->root = dom_node_ref(root); state->runtime = runtime;
         state->generation = 1; state->epoch = DOM_MUTATION_EPOCH_UNSTAMPED; state->speed = 343; state->cue_epoch = 1; }
@@ -380,6 +380,18 @@ void scene3d_audio_reset(Scene3dAudio* state) {
     scene3d_audio_cues_collect(state);
     audio_submix_graph_reset(state->submix, state->graph);
 }
+// the control adapter may append one clip per request. Grow only during preparation,
+// never while a reader is mixing or while a failed scene is being released.
+bool scene3d_audio_reserve_clip(Scene3dAudio* state) {
+    if (!state) return false;
+    if (state->clip_count < state->clip_capacity || state->clip_capacity == AUDIO_SCENE_CLIPS) return true;
+    unsigned capacity = state->clip_capacity ? state->clip_capacity * 2 : 16;
+    if (capacity > AUDIO_SCENE_CLIPS) capacity = AUDIO_SCENE_CLIPS;
+    auto* next = (AudioClip*)mem_realloc(state->clips, capacity * sizeof(AudioClip), MEM_CAT_RENDER);
+    if (!next) return false;
+    state->clips = next; state->clip_capacity = capacity;
+    return true;
+}
 void scene3d_audio_destroy(Scene3dAudio* state) {
     if (!state) return;
     Scene3dRuntimeStats clock = {}; scene3d_runtime_stats(state->runtime, &clock);
@@ -388,7 +400,7 @@ void scene3d_audio_destroy(Scene3dAudio* state) {
     audio_cue_owner_destroy(state->cue_owner); state->cue_owner = nullptr; state->cues = nullptr;
     audio_submix_graph_close(state->submix, state->graph);
     for (unsigned i = 0; i < state->clip_count; i++) radiant_audio_close(state->document, state->clips[i].token);
-    mem_free(state);
+    mem_free(state->staging); mem_free(state->clips); mem_free(state);
 }
 const char* scene3d_audio_listener_description(Scene3dAudio* state, const AudioGather& gather, AudioListener* result) {
     auto& listener = *result;
@@ -418,7 +430,15 @@ bool scene3d_audio_prepare(Scene3dAudio* state, DomElement* root, Scene3dAnimati
     AudioGather gather{root, {}, nullptr, nullptr, nullptr, 0, scene3d_text(root, "audio_listener"), scene3d_text(root, "camera")};
     if ((scene3d_present(root, "audio_listener") && !gather.listener_id) ||
         !scene3d_visit(root, scene3d_audio_gather, &gather)) return fail("audio: invalid source/listener hierarchy or source limit");
-    AudioSource sources[AUDIO_SCENE_SOURCES] = {}; AudioListener listener = {};
+    // share native staging storage across pose updates instead of growing the render stack.
+    if (gather.count > state->staging_capacity) {
+        auto* next = (AudioSource*)mem_realloc(state->staging, gather.count * sizeof(AudioSource), MEM_CAT_RENDER);
+        if (!next) return fail("audio: source preparation allocation failed");
+        state->staging = next; state->staging_capacity = gather.count;
+    }
+    auto* sources = state->staging;
+    if (gather.count) memset(sources, 0, gather.count * sizeof(*sources));
+    AudioListener listener = {};
     if (const char* error = scene3d_audio_listener_description(state, gather, &listener)) return fail(error);
     uint64_t identity = state->identity;
     for (unsigned i = 0; i < gather.count; i++) {
@@ -464,7 +484,8 @@ bool scene3d_audio_prepare(Scene3dAudio* state, DomElement* root, Scene3dAnimati
     for (unsigned i = 0; i < gather.count; i++) changed |= i >= state->count ||
         !audio_description_equal(sources[i].description, state->sources[i].description) || sources[i].identity != state->sources[i].identity;
     changed |= state->listener.node.address != listener.node.address || state->listener.node.expected_id != listener.node.expected_id;
-    memcpy(state->sources, sources, gather.count * sizeof(*sources)); state->count = gather.count;
+    if (gather.count) memcpy(state->sources, sources, gather.count * sizeof(*sources));
+    state->count = gather.count;
     state->listener = listener; state->identity = identity; state->speed = speed;
     if (changed) state->generation++;
     state->epoch = root->doc->mutation_epoch; state->diagnostic[0] = 0; return true;
@@ -472,10 +493,12 @@ bool scene3d_audio_prepare(Scene3dAudio* state, DomElement* root, Scene3dAnimati
 const char* scene3d_audio_sample(Scene3dAudio* state, double time) {
     if (!state) return nullptr;
     if (const char* error = scene3d_audio_cues_sync(state)) { audio_fail(state, error); return state->diagnostic; }
-    AudioSource sources[AUDIO_SCENE_SOURCES]; memcpy(sources, state->sources, state->count * sizeof(*sources));
+    auto* sources = state->staging;
+    if (state->count) memcpy(sources, state->sources, state->count * sizeof(*sources));
     auto listener = state->listener;
     if (!audio_publish(state, sources, state->count, &listener, state->speed, time)) return state->diagnostic;
-    memcpy(state->sources, sources, state->count * sizeof(*sources)); state->listener = listener;
+    if (state->count) memcpy(state->sources, sources, state->count * sizeof(*sources));
+    state->listener = listener;
     state->diagnostic[0] = 0; return nullptr;
 }
 void scene3d_audio_follow_rebuild(Scene3dAudio* state, DomNode* before, DomNode* after) {

@@ -71,7 +71,9 @@ bool radiant_urls_match_without_fragment(const Url* first, const Url* second);
 void radiant_dispatch_window_event(UiContext* uicon, DomDocument* doc, const char* type);
 bool radiant_set_input_capabilities(UiContext* uicon, const CssInputCapabilities* input);
 void radiant_reconcile_dom_mutations(UiContext* uicon, DomDocument* doc);
-bool radiant_prepare_dom_mutation_layout(DomDocument* doc, const char** reason);
+struct LayoutContainerBaseline;
+bool radiant_prepare_dom_mutation_layout(DomDocument* doc, const char** reason,
+                                        LayoutContainerBaseline* containers);
 void radiant_notify_template_attribute(DomElement* element, const char* name, const char* old_value);
 bool radiant_reconcile_pending_templates(UiContext* uicon, DomDocument* doc);
 bool radiant_attribute_has_css_dependency(DomDocument* doc, DomElement* element, const char* name);
@@ -2586,9 +2588,8 @@ typedef struct ViewState {
             uint8_t disabled : 1;
             uint8_t readonly : 1;
             uint8_t required : 1;
-            uint8_t checked : 1;
             uint8_t dropdown_open : 1;
-            uint8_t reserved : 3;
+            uint8_t reserved : 4;
             int selected_index;
             int hover_index;
             float range_value;
@@ -2883,6 +2884,7 @@ typedef struct DocState {
     uint32_t active_cascade_depth;
     uint32_t state_batch_depth; // suppresses assertions during this document's batch mutation
     uint32_t pseudo_state_batch_depth; // coalesces full stylesheet recascades
+    uint32_t pointer_pseudo_states_seen; // retains witness history after a pointer target is removed
     bool pseudo_state_restyle_pending;
     bool hover_styles_active; // previous hover transition matched a :hover rule
     bool hover_styles_require_layout; // previous hover transition changed geometry
@@ -3003,6 +3005,7 @@ typedef struct DocState {
     // Document-level states
     float scroll_x, scroll_y;      // document scroll position
     float zoom_level;              // document zoom level (1.0 = 100%)
+    bool wraps_source_document;    // host viewer uses the source URL for a separate containing document
     // a scroll position moved since sticky boxes were last solved: a scroll
     // only repaints, so paint and hit-testing re-solve them first
     bool sticky_scroll_stale;
@@ -3947,33 +3950,11 @@ bool form_control_is_dropdown_open(DocState* state, View* view);
 // ============================================================================
 
 /**
- * Extract text content from a view (recursively)
- * @param view The view to extract text from
- * @param arena Arena allocator for output string
- * @return Extracted text, or NULL if no text
- */
-char* extract_text_from_view(View* view, Arena* arena);
-
-/**
- * Extract HTML fragment from a view (recursively)
- * @param view The view to extract HTML from
- * @param arena Arena allocator for output string
- * @return Extracted HTML, or NULL if no content
- */
-char* extract_html_from_view(View* view, Arena* arena);
-
-/**
  * Extract the canonical StateStore editing selection as plain text / HTML.
  * These do not fall back to caret/selection projection caches.
  */
 char* state_store_extract_selection_text(DocState* state, Arena* arena, size_t* length = nullptr);
 char* state_store_extract_selection_html(DocState* state, Arena* arena);
-
-/**
- * Compatibility aliases for the canonical StateStore extractors above.
- */
-char* extract_selected_text(DocState* state, Arena* arena);
-char* extract_selected_html(DocState* state, Arena* arena);
 
 /**
  * Copy text to system clipboard
@@ -3986,12 +3967,6 @@ void clipboard_copy_text(const char* text);
  * @return Clipboard text (pointer valid until next GLFW call), or NULL
  */
 const char* clipboard_get_text();
-
-/**
- * Copy HTML to system clipboard (sets both text/html and text/plain)
- * @param html The HTML fragment to copy
- */
-void clipboard_copy_html(const char* html);
 
 /**
  * Copy HTML plus its plain-text fallback to the clipboard.

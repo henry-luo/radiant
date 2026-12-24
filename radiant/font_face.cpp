@@ -98,33 +98,14 @@ void init_text_flow_logging(void) {
     }
 }
 
-static void register_css_font_face(UiContext* ui, const CssFontFaceDescriptor* css,
-                                   bool has_pending_sources = false) {
-    if (!ui || !ui->font_ctx || !css->family_name) return;
-
-    // FontContext copies the resource synchronously, so the CSS descriptor
-    // can supply borrowed font URLs and names without a second retained copy.
-    FontFaceSource* sources = LAMBDA_ALLOCA(css->src_count > 0 ? css->src_count : 1, FontFaceSource);
-    int source_count = 0;
-    for (int i = 0; css->src_urls && i < css->src_count; i++) {
-        const CssFontFaceSrc* src = &css->src_urls[i];
-        if (!src->url) continue;
-        FontFaceSource& source = sources[source_count++];
-        source = {};
-        if (src->is_local) source.local_name = src->url;
-        else source.path = src->url;
-        source.format = src->format;
-    }
-    if (source_count == 0 && css->src_url) {
-        sources[source_count++] = {};
-        sources[0].path = css->src_url;
-    }
-
+bool radiant_register_css_font_face_sources(FontContext* fonts, const CssFontFaceDescriptor* css,
+        FontFaceSource* sources, int source_count, bool has_pending_sources, bool explicitly_loaded) {
+    if (!fonts || !css || !css->family_name) return false;
     lam::Temp<FontFaceUnicodeRange> ranges;
     if (css->unicode_range_count > 0 && css->unicode_ranges) {
         ranges = lam::temp_array_zero<FontFaceUnicodeRange>(
             (size_t)css->unicode_range_count, MEM_CAT_FONT);
-        if (!ranges) return;
+        if (!ranges) return false;
         for (int i = 0; i < css->unicode_range_count; i++) {
             ranges[i].start_codepoint = css->unicode_ranges[i].start_codepoint;
             ranges[i].end_codepoint = css->unicode_ranges[i].end_codepoint;
@@ -141,7 +122,32 @@ static void register_css_font_face(UiContext* ui, const CssFontFaceDescriptor* c
     face.unicode_ranges = ranges.get();
     face.unicode_range_count = ranges ? css->unicode_range_count : 0;
     face.has_pending_sources = has_pending_sources;
-    font_face_register(ui->font_ctx, &face);
+    face.definition = css->definition;
+    face.explicitly_loaded = explicitly_loaded;
+    return font_face_register(fonts, &face);
+}
+
+static void register_css_font_face(UiContext* ui, const CssFontFaceDescriptor* css,
+                                  bool has_pending_sources = false) {
+    if (!ui || !ui->font_ctx || !css->family_name) return;
+    // FontContext copies the sources and retains the declaration's identity across downloads.
+    FontFaceSource* sources = LAMBDA_ALLOCA(css->src_count > 0 ? css->src_count : 1, FontFaceSource);
+    int source_count = 0;
+    for (int i = 0; css->src_urls && i < css->src_count; i++) {
+        const CssFontFaceSrc* src = &css->src_urls[i];
+        if (!src->url) continue;
+        FontFaceSource& source = sources[source_count++];
+        source = {};
+        if (src->is_local) source.local_name = src->url;
+        else source.path = src->url;
+        source.format = src->format;
+    }
+    if (source_count == 0 && css->src_url) {
+        sources[source_count++] = {};
+        sources[0].path = css->src_url;
+    }
+    radiant_register_css_font_face_sources(ui->font_ctx, css, sources, source_count,
+        has_pending_sources, false);
 }
 
 // CSS @font-face parsing integration - uses css_font_face.hpp module
@@ -169,7 +175,7 @@ void parse_font_face_rule(LayoutContext* lycon, void* rule) {
     const char* base_path = owned_base_path.get();
 
     // Parse using CSS module
-    CssFontFaceDescriptor* css_desc = css_parse_font_face_content(content, nullptr);
+    CssFontFaceDescriptor* css_desc = css_parse_font_face_rule(css_rule, nullptr);
     if (!css_desc) return;
 
     css_font_face_resolve_sources(css_desc, base_path, nullptr);
@@ -428,7 +434,7 @@ CssFontLoad* radiant_css_font_load_begin(DomDocument* doc, const char* font, siz
     lam::Temp<char> document_base(radiant_document_resource_base(doc, MEM_CAT_FONT));
     for (int i = 0; doc->stylesheets && i < doc->stylesheet_count; i++) {
         CssStylesheet* sheet = doc->stylesheets[i];
-        if (!sheet || sheet->disabled) continue;
+        if (!sheet || sheet->disabled || !css_stylesheet_has_connected_owner(sheet)) continue;
         int count = 0;
         CssFontFaceDescriptor** extracted = css_extract_font_faces(sheet,
             sheet->origin_url ? sheet->origin_url : document_base.get(), pool, &count);
@@ -486,7 +492,8 @@ static CssFontLoadStatus font_load_one_face(DomDocument* doc, UiContext* ui, Css
                     doc->resource_manager, css_source.url, &pending));
                 if (pending) return CSS_FONT_LOAD_PENDING;
                 // Publish the decoded source through the renderer's own reflow path.
-                if (!radiant_install_downloaded_font_face(ui, doc->resource_manager, path.get(), descriptor)) continue;
+                if (!radiant_install_downloaded_font_face(ui, doc->resource_manager, path.get(), descriptor,
+                        /*explicitly_loaded=*/true)) continue;
                 item->loaded = true;
                 return CSS_FONT_LOAD_LOADED;
             } else if (!radiant_url_is_http(doc->url ? url_get_href(doc->url) : nullptr)) {
@@ -498,6 +505,8 @@ static CssFontLoadStatus font_load_one_face(DomDocument* doc, UiContext* ui, Css
         FontHandle* decoded = font_face_load_source(ui->font_ctx, &source, &style);
         if (!decoded) continue;
         font_handle_release(decoded);
+        if (!radiant_register_css_font_face_sources(ui->font_ctx, descriptor, &source, 1,
+                /*has_pending_sources=*/false, /*explicitly_loaded=*/true)) return CSS_FONT_LOAD_FAILED;
         item->loaded = true;
         return CSS_FONT_LOAD_LOADED;
     }
@@ -510,11 +519,26 @@ CssFontLoadStatus radiant_css_font_load_poll(DomDocument* doc, UiContext* ui, Cs
     for (size_t i = 0; i < request->count; i++) {
         CssFontLoadFace* face = &request->faces[i];
         if (face->loaded) continue;
+        // The renderer or another load call may already have decoded this rule.
+        // Reinstalling its source would schedule another document reflow.
+        if (font_face_definition_is_loaded(ui->font_ctx, face->descriptor->definition)) {
+            face->loaded = true;
+            continue;
+        }
         CssFontLoadStatus status = font_load_one_face(doc, ui, request, face);
         if (status == CSS_FONT_LOAD_FAILED) return status;
         pending |= status == CSS_FONT_LOAD_PENDING;
     }
     return pending ? CSS_FONT_LOAD_PENDING : CSS_FONT_LOAD_LOADED;
+}
+
+bool radiant_css_font_load_check(const UiContext* ui, const CssFontLoad* request) {
+    if (!request) return false;
+    const FontContext* fonts = ui ? ui->font_ctx.get() : nullptr;
+    for (size_t i = 0; i < request->count; i++) {
+        if (!font_face_definition_is_loaded(fonts, request->faces[i].descriptor->definition)) return false;
+    }
+    return true;
 }
 
 bool radiant_css_font_load_face(const CssFontLoad* request, size_t index, CssFontLoadFaceInfo* result) {

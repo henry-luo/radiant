@@ -14,7 +14,8 @@
 typedef uint64_t AudioSubmixId;
 typedef uint64_t AudioVoiceId;
 typedef uint64_t AudioRouteRef;
-static constexpr unsigned AUDIO_ROUTE_REFERENCES = 128;
+static constexpr unsigned AUDIO_BUS_VOICES = 256, AUDIO_ROUTE_REFERENCES = AUDIO_BUS_VOICES;
+bool audio_submix_voice_limit(AudioSubmixId submix, unsigned limit);
 enum AudioVoiceLoss { AUDIO_VOICE_OK, AUDIO_VOICE_DEVICE_LOST, AUDIO_VOICE_ROUTE_LOST };
 // shared opaque native identities never wrap; provider rows may impose their signed-token bound.
 uint64_t audio_bus_identity(uint64_t maximum = UINT64_MAX - 1);

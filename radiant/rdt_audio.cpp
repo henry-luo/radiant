@@ -10,10 +10,13 @@
 
 struct AudioPcm {
     float* samples;
+    RdtAudioUsage* account;
+    size_t charged;
     size_t frames, capacity, references; // UI-owned references; callbacks only borrow immutable samples
 };
 struct RdtAudio {
     AudioPcm* pcm;
+    bool charged;
     double cursor, left, right, pitch, decay, filter, filter_target, filtered[2];
     double peak, rms;
     uint64_t rendered;
@@ -197,8 +200,27 @@ RdtAudio* rdt_audio_clone(const RdtAudio* source) {
     player->volume = 1; player->pitch = 1; player->parameters = rdt_audio_default_parameters();
     player->state = RDT_AUDIO_READY; return player;
 }
+// charge a sample owner once. Cue delivery exchanges PCM between two readers
+// in the same account, so it requires no bookkeeping on the audio thread.
+bool rdt_audio_charge(RdtAudio* reader, RdtAudioUsage* account) {
+    if (!reader || !account || reader->charged) return false;
+    auto* pcm = reader->pcm;
+    if (pcm->account && pcm->account != account) return false;
+    pcm->account = account;
+    if (!pcm->charged++) account->bytes += rdt_audio_storage(reader).shared_bytes;
+    reader->charged = true; account->count++; account->bytes += sizeof(RdtAudio);
+    return true;
+}
 void rdt_audio_destroy(RdtAudio* audio) {
     if (!audio) return;
+    if (audio->charged) {
+        auto* pcm = audio->pcm;
+        pcm->account->count--; pcm->account->bytes -= sizeof(RdtAudio);
+        if (!--pcm->charged) {
+            pcm->account->bytes -= rdt_audio_storage(audio).shared_bytes;
+            pcm->account = nullptr;
+        }
+    }
     if (!--audio->pcm->references) { mem_free(audio->pcm->samples); mem_free(audio->pcm); }
     mem_free(audio);
 }
@@ -234,7 +256,10 @@ void rdt_audio_replace(RdtAudio* audio, RdtAudio* prepared) {
     rdt_audio_stop(audio); rdt_audio_play(audio, audio->volume);
 }
 void rdt_audio_swap(RdtAudio* destination, RdtAudio* candidate) {
-    if (destination && candidate) { auto before = *destination; *destination = *candidate; *candidate = before; }
+    if (!destination || !candidate) return;
+    // the displaced cursor releases its charge when the caller retires it.
+    if (destination->charged && !candidate->charged && !rdt_audio_charge(candidate, destination->pcm->account)) return;
+    auto before = *destination; *destination = *candidate; *candidate = before;
 }
 bool rdt_audio_info(const RdtAudio* audio, RdtAudioInfo* info) {
     if (!audio || !info) return false;

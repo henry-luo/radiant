@@ -1,0 +1,13 @@
+{
+  "name": "Backspace target ranges use UTF-16 offsets",
+  "html": "test/fixtures/backspace_target_ranges.html",
+  "viewport": {"width": 520, "height": 260},
+  "events": [
+    {"type": "click", "target": {"selector": "#set-join"}},
+    {"type": "key_press", "key": "Backspace"},
+    {"type": "assert_text", "target": {"selector": "#status"}, "contains": "join deleteContentBackward 3:2"},
+    {"type": "click", "target": {"selector": "#set-pre"}},
+    {"type": "key_press", "key": "Backspace"},
+    {"type": "assert_text", "target": {"selector": "#status"}, "contains": "pre deleteContentBackward 5:0"}
+  ]
+}

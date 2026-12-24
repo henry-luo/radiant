@@ -4,6 +4,7 @@
 // Integrates with CSS parser, image loader, native font system, and SVG parser
 
 #include "resource_loaders.h"
+#include "document_font_load.hpp"
 #include "resource_observer.hpp"
 #include "stylesheet_sync.hpp"
 #include "network_integration.h"
@@ -279,7 +280,7 @@ static void request_network_layout_update(NetworkResourceManager* mgr,
 }
 
 bool radiant_install_downloaded_font_face(UiContext* ui, NetworkResourceManager* manager,
-    const char* local_path, const CssFontFaceDescriptor* font_face) {
+    const char* local_path, const CssFontFaceDescriptor* font_face, bool explicitly_loaded) {
     if (!ui || !ui->font_ctx || !local_path || !font_face || !font_face->family_name) return false;
 
     FontWeight weight = font_face->font_weight == CSS_VALUE_AUTO
@@ -298,31 +299,12 @@ bool radiant_install_downloaded_font_face(UiContext* ui, NetworkResourceManager*
     if (!decoded) return false;
     font_handle_release(decoded);
 
-    lam::Temp<FontFaceUnicodeRange> unicode_ranges;
-    if (font_face->unicode_range_count > 0 && font_face->unicode_ranges) {
-        unicode_ranges = lam::temp_array_zero<FontFaceUnicodeRange>(
-            (size_t)font_face->unicode_range_count, MEM_CAT_NETWORK);
-        if (!unicode_ranges) return false;
-        for (int i = 0; i < font_face->unicode_range_count; i++) {
-            unicode_ranges[i].start_codepoint = font_face->unicode_ranges[i].start_codepoint;
-            unicode_ranges[i].end_codepoint = font_face->unicode_ranges[i].end_codepoint;
-        }
-    }
-
-    FontFaceDesc face_desc = {};
-    face_desc.family = font_face->family_name;
-    face_desc.weight = weight;
-    face_desc.slant = slant;
-    face_desc.sources = &source;
-    face_desc.source_count = 1;
-    face_desc.unicode_ranges = unicode_ranges.get();
-    face_desc.unicode_range_count = unicode_ranges ? font_face->unicode_range_count : 0;
-
-    if (!font_face_register(ui->font_ctx, &face_desc)) return false;
+    if (!radiant_register_css_font_face_sources(ui->font_ctx, font_face, &source, 1,
+            /*has_pending_sources=*/false, explicitly_loaded)) return false;
 
     auto* doc = manager ? (DomDocument*)manager->document : nullptr;
     if (doc && doc->root) resource_manager_schedule_reflow(manager, doc->root);
-    log_debug("network: registered font local path for '%s': %s", face_desc.family, local_path);
+    log_debug("network: registered font local path for '%s': %s", font_face->family_name, local_path);
     return true;
 }
 
@@ -398,39 +380,6 @@ void process_html_resource(NetworkResource* res, struct DomDocument* doc) {
     log_info("network: HTML resource available at: %s", res->local_path);
 }
 
-// Script resource handler
-// Downloaded scripts are stored in cache — execution happens via script_runner
-// when the document reaches script execution phase (or on late arrival)
-void process_script_resource(NetworkResource* res, struct DomDocument* doc) {
-    if (!res || (res->state != STATE_COMPLETED && res->state != STATE_CACHED) || !doc) return;
-
-    log_info("network: script resource downloaded: %s -> %s", res->url, res->local_path);
-
-    // Read the downloaded script content
-    if (!res->local_path) {
-        log_warn("network: script resource has no local_path: %s", res->url);
-        return;
-    }
-    size_t content_size = 0;
-    lam::Temp<char> content(radiant_read_resource_file(res->local_path, &content_size));
-    if (!content || content_size == 0) {
-        log_warn("network: failed to read cached script: %s", res->local_path);
-        return;
-    }
-
-    // Late-arriving scripts are logged but not executed on the worker thread.
-    // Execution requires the main thread (JIT compiler, DOM access).
-    // The script content is available in the cache file for later execution
-    // via flush_layout_updates() or a future incremental script runner pass.
-    log_info("network: script cached for deferred execution: %s (%zu bytes)", res->url, content_size);
-    content.reset();
-
-    // Schedule reflow so the main thread can pick up and execute this script
-    if (res->manager && doc->root) {
-        resource_manager_schedule_reflow(res->manager, doc->root);
-    }
-}
-
 // Resource failure handler
 void handle_resource_failure(NetworkResource* res, struct DomDocument* doc) {
     if (!res || !doc) return;
@@ -447,7 +396,8 @@ void handle_resource_failure(NetworkResource* res, struct DomDocument* doc) {
 
         case RESOURCE_CSS:
             log_warn("network: CSS load failed: %s (continuing without stylesheet)", res->url);
-            radiant_resource_complete(network_resource_owner(res, doc), false);
+            if (DomElement* owner = network_resource_owner(res, doc))
+                radiant_deliver_link_stylesheet(res, doc, owner, false);
             // document continues rendering without this stylesheet
             // styles will use defaults or other available stylesheets
             break;
@@ -479,8 +429,10 @@ void handle_resource_failure(NetworkResource* res, struct DomDocument* doc) {
 void radiant_register_resource_processor() {
     static const NetworkResourceProcessor processor = {
         process_css_resource, process_image_resource, process_font_resource,
-        process_svg_resource, process_html_resource, process_script_resource,
-        handle_resource_failure, release_network_image, request_network_layout_update
+        // script tasks consume cached bytes and publish their own DOM changes.
+        process_svg_resource, process_html_resource, nullptr,
+        handle_resource_failure, release_network_image, request_network_layout_update,
+        radiant_deliver_link_stylesheet
     };
     network_resource_processor_register(&processor);
 }

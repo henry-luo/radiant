@@ -39,8 +39,14 @@ static int radiant_stack_view_z_index(View* view) {
         element->positionp()->custom_layout_z_index : element->positionp()->z_index;
 }
 
-static bool radiant_stack_is_flex_grid_item(View* view) {
+static ViewElement* radiant_stack_box(View* view) {
     ViewElement* element = lam::view_as_element(view);
+    // A boxless element remains in the traversal for inheritance and its children.
+    return element && element->display.outer != CSS_VALUE_CONTENTS ? element : nullptr;
+}
+
+static bool radiant_stack_is_flex_grid_item(View* view) {
+    ViewElement* element = radiant_stack_box(view);
     if (!element) return false;
     DomElement::ParentItemKind kind = element->parent_item_kind();
     if (kind != DomElement::PARENT_ITEM_FLEX && kind != DomElement::PARENT_ITEM_GRID) return false;
@@ -56,14 +62,14 @@ static bool radiant_stack_is_flex_grid_item(View* view) {
 
 
 static bool radiant_stack_z_index_applies(View* view) {
-    ViewElement* element = lam::view_as_element(view);
+    ViewElement* element = radiant_stack_box(view);
     // flex and grid items honor z-index without changing their authored positioning mode.
     return element && element->position && (element->positionp()->position != CSS_VALUE_STATIC ||
         radiant_stack_is_flex_grid_item(view));
 }
 
 bool radiant_stack_is_positive_z_positioned(View* view) {
-    ViewElement* element = lam::view_as_element(view);
+    ViewElement* element = radiant_stack_box(view);
     if (element && element->position && element->positionp()->has_custom_layout_z_index) {
         // custom layout places normal-flow children but may still request
         // paint/hit-test stacking without rewriting authored CSS position.
@@ -75,7 +81,8 @@ bool radiant_stack_is_positive_z_positioned(View* view) {
 }
 
 bool radiant_stack_is_out_of_flow_positioned(View* view) {
-    return layout_view_is_out_of_flow_positioned(view);
+    const ViewElement* element = radiant_stack_box(view);
+    return element && layout_position_is_abs_fixed(element->position);
 }
 
 bool radiant_stack_is_deferred_from_normal_flow(View* view) {
@@ -93,7 +100,7 @@ bool radiant_stack_is_negative_z_block(View* view) {
 
 bool radiant_stack_is_context(View* view) {
     if (!view || !view->parent) return true;
-    ViewElement* element = lam::view_as_element(view);
+    ViewElement* element = radiant_stack_box(view);
     if (!element) return false;
     if (layout_is_top_layer_box(element->as_element())) return true;
     // a selected view root can retain its DOM parent; it still owns the initial stacking context.
@@ -125,7 +132,7 @@ bool radiant_stack_is_context(View* view) {
 
 
 bool radiant_stack_is_float(View* view) {
-    ViewElement* element = lam::view_as_element(view);
+    ViewElement* element = radiant_stack_box(view);
     return element && !radiant_stack_is_flex_grid_item(view) &&
         !layout_position_is_abs_fixed(element->position) && layout_position_is_floated(element->position);
 }
@@ -269,7 +276,7 @@ void radiant_stack_visit_positive_z_descendants(View* owner, bool reverse, void*
 // so one pulled over a later sibling stays on top. Stacking is resolved among
 // siblings, as for positive z; negative blocks belong to their enclosing context.
 bool radiant_stack_is_in_flow_positioned_step8(View* view) {
-    ViewElement* element = lam::view_as_element(view);
+    ViewElement* element = radiant_stack_box(view);
     if (!element) return false;
     ViewBlock* block = lam::view_as_block(view);
     // layout/paint containment creates a stacking context even for static boxes.
@@ -288,7 +295,7 @@ bool radiant_stack_is_in_flow_positioned_step8(View* view) {
 
 bool radiant_stack_zero_layer_is_lifted(View* view) {
     for (View* ancestor = layout_render_parent(view); ancestor; ancestor = layout_render_parent(ancestor)) {
-        if (radiant_stack_is_context(ancestor)) return lam::view_as_block(ancestor) != nullptr;
+        if (radiant_stack_is_context(ancestor)) return true;
     }
     return false;
 }
@@ -310,15 +317,14 @@ static void radiant_stack_collect_zero_layers(View* first, ArrayList* out) {
     }
 }
 
-static ViewBlock* radiant_stack_positioned_paint_owner(ViewBlock* child,
-                                                       ViewBlock** containing_out = nullptr) {
+static View* radiant_stack_positioned_paint_owner(ViewBlock* child,
+                                                  ViewBlock** containing_out = nullptr) {
     ViewBlock* containing = find_containing_block(child, child->positionp()->position);
     if (containing_out) *containing_out = containing;
     // opacity and isolation own descendant paint without becoming their positioning containing block.
     for (View* ancestor = layout_render_parent(child); ancestor; ancestor = layout_render_parent(ancestor)) {
         if (ancestor == containing) return containing;
-        ViewBlock* block = lam::view_as_block(ancestor);
-        if (block && radiant_stack_is_context(ancestor)) return block;
+        if (radiant_stack_is_context(ancestor)) return ancestor;
     }
     return containing;
 }
@@ -359,7 +365,6 @@ ArrayList* radiant_stack_collect_positioned_children(ViewBlock* block, const cha
             if (!layers->length) { arraylist_free(layers); return nullptr; }
             return layers;
         }
-        // inline effect contexts retain their existing local traversal until they own block-layer collection.
         if (radiant_stack_zero_layer_is_lifted(block)) return nullptr;
     }
     bool has_in_flow = false;

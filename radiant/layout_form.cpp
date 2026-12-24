@@ -14,18 +14,6 @@ static constexpr float UA_TEXT_INPUT_FONT_SIZE = 13.3333f;
  * Form controls are replaced elements with intrinsic dimensions.
  */
 
-/**
- * Calculate intrinsic size for a text input based on size attribute and font.
- * Returns CONTENT-AREA dimensions (without border/padding).
- * The layout code adds actual CSS-resolved border/padding on top.
- */
-bool form_input_uses_fixed_intrinsic_size(const FormControlProp* form) {
-    return form && (form_input_kind_is(form->input_type,
-                 FORM_INPUT_KIND_DATETIME_LOCAL) ||
-        form_input_has_capability(form->input_type,
-            FORM_INPUT_CAP_FIXED_INTRINSIC_SIZE));
-}
-
 static bool apply_fixed_input_intrinsic_size(FormControlProp* form) {
     if (!form) return false;
     const FormInputDescriptor* descriptor =

@@ -1801,20 +1801,6 @@ float layout_view_children_bottom(ViewBlock* block, bool block_only) {
     return bottom;
 }
 
-static void layout_apply_flex_declared_keyword(LayoutFlexStyleInfo* info,
-                                               CssEnum keyword) {
-    if (!info) return;
-    if (keyword == CSS_VALUE_ROW || keyword == CSS_VALUE_ROW_REVERSE ||
-        keyword == CSS_VALUE_COLUMN || keyword == CSS_VALUE_COLUMN_REVERSE) {
-        info->row = keyword == CSS_VALUE_ROW || keyword == CSS_VALUE_ROW_REVERSE;
-    } else if (keyword == CSS_VALUE_NOWRAP ||
-               keyword == CSS_VALUE_WRAP ||
-               keyword == CSS_VALUE_WRAP_REVERSE) {
-        info->wrapping = keyword == CSS_VALUE_WRAP ||
-            keyword == CSS_VALUE_WRAP_REVERSE;
-    }
-}
-
 static bool layout_flex_declared_length(LayoutContext* lycon, DomElement* element,
                                         CssPropertyCode property, float* out) {
     if (!lycon || !element || !element->specified_style || !out) return false;
@@ -1831,30 +1817,10 @@ LayoutFlexStyleInfo layout_flex_declared_style_info(
         LayoutContext* lycon, DomElement* element) {
     LayoutFlexStyleInfo info = {true, false, 0.0f, 0.0f};
     if (!element || !element->specified_style) return info;
-    StyleTree* style = element->specified_style;
-
-    CssEnum keyword = layout_specified_keyword(
-        element, CSS_PROPERTY_FLEX_DIRECTION, CSS_VALUE__UNDEF);
-    layout_apply_flex_declared_keyword(&info, keyword);
-
-    CssDeclaration* flow = style_tree_get_declaration(style, CSS_PROPERTY_FLEX_FLOW);
-    if (flow && flow->value) {
-        if (flow->value->type == CSS_VALUE_TYPE_KEYWORD) {
-            layout_apply_flex_declared_keyword(
-                &info, flow->value->data.keyword);
-        } else if (flow->value->type == CSS_VALUE_TYPE_LIST) {
-            for (int i = 0; i < flow->value->data.list.count; i++) {
-                CssValue* value = flow->value->data.list.values[i];
-                if (value && value->type == CSS_VALUE_TYPE_KEYWORD) {
-                    layout_apply_flex_declared_keyword(&info, value->data.keyword);
-                }
-            }
-        }
-    }
-
-    keyword = layout_specified_keyword(
-        element, CSS_PROPERTY_FLEX_WRAP, CSS_VALUE__UNDEF);
-    layout_apply_flex_declared_keyword(&info, keyword);
+    CssEnum direction = layout_declared_flex_flow_keyword(lycon, element, CSS_PROPERTY_FLEX_DIRECTION);
+    CssEnum wrap = layout_declared_flex_flow_keyword(lycon, element, CSS_PROPERTY_FLEX_WRAP);
+    info.row = direction == CSS_VALUE_ROW || direction == CSS_VALUE_ROW_REVERSE;
+    info.wrapping = wrap == CSS_VALUE_WRAP || wrap == CSS_VALUE_WRAP_REVERSE;
 
     float gap = 0.0f;
     if (layout_flex_declared_length(lycon, element, CSS_PROPERTY_GAP, &gap)) {
@@ -3954,9 +3920,19 @@ static bool view_is_wrapped_continuation(View* view, int line_number) {
     return has_prior && has_current;
 }
 
-static bool inline_fragment_has_inline_parent(const View* fragment) {
-    return fragment && fragment->parent && fragment->parent->is_element() &&
-        fragment->parent->as_element()->view_type == RDT_VIEW_INLINE;
+static void align_line_by_offset(LayoutContext* lycon, View* fragment, float offset,
+                                 bool is_wrapped_continuation) {
+    if (!is_wrapped_continuation) {
+        // a nested start must move earlier fragments on the same line as well.
+        layout_shift_preceding_inline_line_views(lycon, fragment, offset);
+    }
+    const DomNode* parent = fragment ? fragment->parent.get() : nullptr;
+    if (is_wrapped_continuation || (parent && parent->is_element() &&
+        parent->as_element()->view_type == RDT_VIEW_INLINE)) {
+        align_inline_line_from_fragment(lycon, offset, fragment);
+    } else {
+        view_line_align(lycon, offset, fragment);
+    }
 }
 
 static void rtl_initial_letter_line_metrics(View* view, int line_number,
@@ -4421,19 +4397,7 @@ void line_align(LayoutContext* lycon) {
         if ((text_align == CSS_VALUE_CENTER || text_align == CSS_VALUE_RIGHT) &&
             (offset > 0 || (is_rtl && offset < 0 && !vertical_out_of_flow_line))) {
             lycon->line.static_inline_alignment_offset_x = offset;
-            if (is_wrapped_continuation) {
-                align_inline_line_from_fragment(lycon, offset, view);
-            } else {
-                // CSS 2.1 §16.2: A nested start fragment must carry alignment
-                // through its enclosing inlines to later sibling content.
-                layout_shift_preceding_inline_line_views(
-                    lycon, view, offset);
-                if (inline_fragment_has_inline_parent(view)) {
-                    align_inline_line_from_fragment(lycon, offset, view);
-                } else {
-                    view_line_align(lycon, offset, view);
-                }
-            }
+            align_line_by_offset(lycon, view, offset, is_wrapped_continuation);
             return;
         }
 
@@ -4445,20 +4409,7 @@ void line_align(LayoutContext* lycon) {
                     if (is_rtl) {
                         float offset = available_width - line_width;
                         if (offset > 0) {
-                            // CSS 2.1 §16.2: For wrapped text nodes, only shift rects
-                            if (is_wrapped_continuation) {
-                                align_inline_line_from_fragment(lycon, offset, view);
-                            } else {
-                                // CSS 2.1 §16.2: Align the full line after the
-                                // nested start fragment, not just that subtree.
-                                layout_shift_preceding_inline_line_views(
-                                    lycon, view, offset);
-                                if (inline_fragment_has_inline_parent(view)) {
-                                    align_inline_line_from_fragment(lycon, offset, view);
-                                } else {
-                                    view_line_align(lycon, offset, view);
-                                }
-                            }
+                            align_line_by_offset(lycon, view, offset, is_wrapped_continuation);
                         }
                     }
                     return;
@@ -4529,7 +4480,7 @@ static void layout_flow_shadow_slot(LayoutContext* lycon, DomElement* slot, DomN
     DomNode* previous = nullptr;
     while (child) {
         DomNode* next = dom_slot_assigned_adjacent(assignment, child);
-        if (layout_is_shadow_slot(child)) {
+        if (layout_is_shadow_slot(child) && !layout_slot_has_box(child)) {
             // A projected slot resolves its own assignment in its source root.
             layout_flow_shadow_slot(lycon, child->as_element(), insertion_parent);
         } else {
@@ -4833,9 +4784,9 @@ void layout_flow_node(LayoutContext* lycon, DomNode *node) {
             return;
         }
 
-        if (layout_is_shadow_slot(node)) {
-            // CSS Shadow DOM flattened-tree layout projects assigned nodes at
-            // the slot without changing their light-DOM parentage.
+        if (layout_is_shadow_slot(node) && !layout_slot_has_box(node)) {
+            // display:contents projects into the parent flow. An authored box
+            // instead lays out its assigned children in its own context.
             layout_shadow_slot_children(lycon, elem);
             lycon->depth--;
             return;
@@ -5419,6 +5370,9 @@ void layout_html_root(LayoutContext* lycon, DomNode* elmt) {
     bool root_is_abspos = layout_block_is_out_of_flow_positioned(html);
     bool root_is_relative = html->position && (html->positionp()->position == CSS_VALUE_RELATIVE ||
                                                     html->positionp()->position == CSS_VALUE_STICKY);
+    // the root bypasses the positioned-child solver and resolves insets against the initial containing block.
+    LayoutAxisRefs root_x(html->position.get(), LAYOUT_AXIS_X);
+    LayoutAxisRefs root_y(html->position.get(), LAYOUT_AXIS_Y);
 
     BoxEdges root_border = layout_boundary_border_edges(html->bound ? html->boundary() : nullptr);
     BoxEdges root_padding = layout_boundary_padding_edges(html->bound ? html->boundary() : nullptr);
@@ -5475,17 +5429,17 @@ void layout_html_root(LayoutContext* lycon, DomNode* elmt) {
     if (root_is_abspos) {
         // CSS 2.1 §10.3.7/§10.6.4: opposing insets determine an auto root
         // size from the initial containing block, including the root border box.
-        if (!root_has_explicit_width && html->positionp()->has_left &&
-            html->positionp()->has_right) {
+        if (!root_has_explicit_width && *root_x.insets.start.has && *root_x.insets.end.has) {
             root_css_width = max(
-                physical_width - html->positionp()->left - html->positionp()->right -
+                physical_width - root_x.insets.start.resolve(physical_width) -
+                root_x.insets.end.resolve(physical_width) -
                 root_bp_left - root_bp_right, 0.0f);
             root_has_explicit_width = true;
         }
-        if (!root_has_explicit_height && html->positionp()->has_top &&
-            html->positionp()->has_bottom) {
+        if (!root_has_explicit_height && *root_y.insets.start.has && *root_y.insets.end.has) {
             root_css_height = max(
-                physical_height - html->positionp()->top - html->positionp()->bottom -
+                physical_height - root_y.insets.start.resolve(physical_height) -
+                root_y.insets.end.resolve(physical_height) -
                 root_bp_top - root_bp_bottom, 0.0f);
             root_has_explicit_height = true;
         }
@@ -5517,11 +5471,11 @@ void layout_html_root(LayoutContext* lycon, DomNode* elmt) {
 
     if (root_is_abspos) {
         // CSS 2.1 §10.3.7: Absolutely/fixed positioned root element.
-        if (html->positionp()->has_left) {
-            html->x = html->positionp()->left;
+        if (*root_x.insets.start.has) {
+            html->x = root_x.insets.start.resolve(physical_width);
         }
-        if (html->positionp()->has_top) {
-            html->y = html->positionp()->top;
+        if (*root_y.insets.start.has) {
+            html->y = root_y.insets.start.resolve(physical_height);
         }
         if (!html->positionp()->has_left && html->bound && html->boundary_mut()->margin.left != 0) {
             html->x += html->boundary()->margin.left;
@@ -5853,15 +5807,9 @@ void layout_html_root(LayoutContext* lycon, DomNode* elmt) {
     re_resolve_abs_children_vertical(lycon, html);
 
     // CSS 2.1 §9.4.3: Apply position:relative offsets to root element after layout
-    if (root_is_relative && html->position) {
-        if (html->positionp()->position == CSS_VALUE_RELATIVE) {
-            if (html->positionp()->has_left) {
-                html->x += html->positionp()->left;
-            }
-            if (html->positionp()->has_top) {
-                html->y += html->positionp()->top;
-            }
-        }
+    if (root_is_relative && html->positionp()->position == CSS_VALUE_RELATIVE) {
+        html->x += layout_relative_axis_offset(html, true, physical_width);
+        html->y += layout_relative_axis_offset(html, false, physical_height);
     }
 
     // the viewport scroller is decided on every layout, so a document that
@@ -6191,6 +6139,12 @@ static LayoutContainerMeasurements layout_container_measurements(DomNode* root, 
     return result;
 }
 
+LayoutContainerBaseline layout_capture_container_baseline(DomDocument* doc) {
+    CssEngine* engine = doc ? (CssEngine*)doc->services.cached_css_engine : nullptr;
+    if (!engine || !engine->container_dependencies || !doc->view_tree || !doc->view_tree->root) return {};
+    return {layout_container_measurements(doc->root).key, true};
+}
+
 // Apply the queued viewport scroll (from scrollIntoView or a script) to the root pane.
 static void layout_apply_pending_viewport_scroll(DomDocument* doc, ViewBlock* root_block,
                                                  bool smooth_viewport_scroll,
@@ -6411,7 +6365,7 @@ struct LayoutScriptBudgetScope {
 enum class DocumentLayoutMode { Initial, Reflow, Rebuild };
 
 static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLayoutMode mode,
-                                 PagedFlowState* paged) {
+                                 PagedFlowState* paged, LayoutContainerBaseline containers = {}) {
     uint64_t t_start = time_now_ns();
 
     reset_layout_timing();
@@ -6493,10 +6447,14 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
         bool media_changed = radiant_update_stylesheet_viewport(doc, engine, viewport.width, viewport.height);
         if (environment_changed || media_changed) {
             radiant_recascade_document_styles(doc, doc->root);
+            // this cascade read the boxes available under the new environment.
+            containers.valid = false;
         }
     }
-    LayoutContainerMeasurements previous = engine && engine->container_dependencies
-        ? layout_container_measurements(root_node) : LayoutContainerMeasurements{};
+    uint64_t previous = 0;
+    if (engine && engine->container_dependencies) {
+        previous = containers.valid ? containers.key : layout_container_measurements(root_node).key;
+    }
     // a broad recascade read the old container boxes. Compare against those
     // measurements even though the rebuild releases their view properties.
     if (mode == DocumentLayoutMode::Rebuild) view_pool_reset_retained(doc->view_tree);
@@ -6551,12 +6509,12 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
         LayoutContainerMeasurements current = container_dependencies
             ? layout_container_measurements(root_node, lycon.profiler.enabled &&
                 radiant::layout_debug_enabled(&lycon, radiant::LAYOUT_DEBUG_CACHE)) : LayoutContainerMeasurements{};
-        bool stable = current.key == previous.key;
+        bool stable = current.key == previous;
         if (lycon.profiler.enabled) {
             log_notice("[LAYOUT_PROFILE] settle: pass=%zu flow=%.1fms containers=%d stable=%d probe=%d visibility=%d elements=%zu previous=%llu current=%llu",
                 flow_pass, time_elapsed_ms_f(flow_start, time_now_ns()), container_dependencies,
                 stable, lycon.css_query_probe, visibility_changed, current.elements,
-                (unsigned long long)previous.key, (unsigned long long)current.key);
+                (unsigned long long)previous, (unsigned long long)current.key);
         }
         if ((!container_dependencies || stable) && !lycon.css_query_probe && !visibility_changed) {
             layout_finish_scroll_positions(&lycon, doc);
@@ -6576,7 +6534,7 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
             log_error("container-layout: size dependencies failed to converge after %zu passes", container_pass);
             return;
         }
-        previous = current;
+        previous = current.key;
         if (!stable || visibility_changed) {
             uint64_t cascade_start = lycon.profiler.enabled ? time_now_ns() : 0;
             radiant_recascade_document_styles(doc, doc->root);
@@ -6654,8 +6612,10 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
     log_info("[TIMING] layout_html_doc total: %.1fms", time_elapsed_ms_f(t_start, t_end));
 }
 
-void layout_html_doc(UiContext* ui, DomDocument* doc, bool is_reflow, PagedFlowState* paged) {
-    layout_html_document(ui, doc, is_reflow ? DocumentLayoutMode::Reflow : DocumentLayoutMode::Initial, paged);
+void layout_html_doc(UiContext* ui, DomDocument* doc, bool is_reflow, PagedFlowState* paged,
+                     LayoutContainerBaseline containers) {
+    layout_html_document(ui, doc, is_reflow ? DocumentLayoutMode::Reflow : DocumentLayoutMode::Initial,
+        paged, containers);
 }
 
 void layout_rebuild_document(UiContext* ui, DomDocument* doc) {

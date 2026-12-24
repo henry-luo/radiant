@@ -21,14 +21,23 @@ static inline uint32_t dom_mutation_bit(DomJsMutationKind kind) {
     return 1u << slot;
 }
 
+static bool dom_mutation_is_script_loading_attribute(DomNode* target, const char* name) {
+    if (!target || !dom_element_is_html_tag(target->as_element(), MARKUP_NAME_SCRIPT)) return false;
+    const char* attributes[] = {"src", "type", "async", "defer", "nomodule", "charset",
+                                "crossorigin", "integrity", "referrerpolicy", "fetchpriority", "nonce"};
+    for (const char* attribute : attributes) if (str_ieq_cstr(name, attribute)) return true;
+    return false;
+}
 
 static DomJsMutationAttribute dom_mutation_attribute_from_name(DomDocument* doc,
     DomNode* target, const char* name, StrView old_value) {
     if (name && str_icmp_cstr(name, "class") == 0) {
         DomElement* element = target ? target->as_element() : nullptr;
-        // unchanged relational memberships cannot restyle an ancestor; shadow
-        // stylesheet graphs and unknown old values retain the conservative path.
-        if (!doc->js.has_shadow_roots && old_value.str && element &&
+        // only the element's own shadow tree or source scope can introduce
+        // shadow selector dependencies for this class write.
+        bool document_scope = element && (!doc->js.has_shadow_roots ||
+            (!element->shadow_root_element() && !dom_shadow_root(element)));
+        if (document_scope && old_value.length != SIZE_MAX &&
             !radiant_css_document_relational_attribute_match_changes(doc, name, old_value,
                 element->get_attribute_view(name))) return DOM_JS_MUTATION_ATTRIBUTE_LOCAL;
         return DOM_JS_MUTATION_ATTRIBUTE_CLASS;
@@ -38,17 +47,28 @@ static DomJsMutationAttribute dom_mutation_attribute_from_name(DomDocument* doc,
             dom_element_is_html_tag(target->as_element(), MARKUP_NAME_SLOT)))) {
         return DOM_JS_MUTATION_ATTRIBUTE_SLOT_DISTRIBUTION;
     }
-    if (doc->js.has_shadow_roots && name && str_ieq_cstr(name, "style")) {
-        DomElement* element = target ? target->as_element() : nullptr;
-        if (element && radiant_css_shadow_style_selector_changes(doc, old_value, element->get_attribute_view(name)))
-            return DOM_JS_MUTATION_ATTRIBUTE_SHADOW_SELECTOR;
-    }
-    // data/ARIA and inline-style writes cannot change native pseudo states; only an attribute
-    // reference inside :has() can make their cascade escape the local subtree.
+    const bool image_attribute = name && target &&
+        dom_element_is_html_tag(target->as_element(), MARKUP_NAME_IMG) &&
+        (str_ieq_cstr(name, "width") || str_ieq_cstr(name, "height") ||
+         str_ieq_cstr(name, "src") || str_ieq_cstr(name, "srcset") || str_ieq_cstr(name, "sizes"));
+    // image source and dimension edits still invalidate local layout.
+    // only selectors that read the attribute can change a relational match.
     if (name && (strncmp(name, "data-", 5) == 0 || strncmp(name, "aria-", 5) == 0 ||
-        (!doc->js.has_shadow_roots && str_ieq_cstr(name, "style"))) &&
-        !dom_engine_attribute_has_relational_css_dependency(doc, name))
-        return DOM_JS_MUTATION_ATTRIBUTE_LOCAL;
+        str_ieq_cstr(name, "style") || image_attribute ||
+        (dom_mutation_is_script_loading_attribute(target, name) && !dom_shadow_root(target)))) {
+        DomElement* element = target ? target->as_element() : nullptr;
+        StrView new_value = element ? element->get_attribute_view(name) : StrView{};
+        // an unrelated shadow sheet does not invalidate the document's value comparison.
+        if (doc->js.has_shadow_roots && element &&
+            radiant_css_shadow_attribute_selector_changes(doc, name, old_value, new_value))
+            return DOM_JS_MUTATION_ATTRIBUTE_SHADOW_SELECTOR;
+        // a value change needs a broad cascade only if a relational predicate can change truth value.
+        bool can_compare = element && old_value.length != SIZE_MAX && doc->stylesheet_count > 0;
+        bool changes_match = can_compare
+            ? radiant_css_document_relational_attribute_match_changes(doc, name, old_value, new_value)
+            : dom_engine_attribute_has_relational_css_dependency(doc, name);
+        if (!changes_match) return DOM_JS_MUTATION_ATTRIBUTE_LOCAL;
+    }
     return DOM_JS_MUTATION_ATTRIBUTE_UNKNOWN;
 }
 
@@ -150,7 +170,7 @@ void radiant_dom_record_mutation_detail(DomDocument* doc, DomJsMutationKind kind
         (kind == DOM_JS_MUTATION_CHILD_INSERT || kind == DOM_JS_MUTATION_CHILD_REMOVE))
         dom_layer_note_mutation(dom_source_inclusive_ancestor(parent));
     dom_record_mutation_detail(doc, kind, target, parent, sequence,
-        attribute_name, presentation_property, {});
+        attribute_name, presentation_property, {nullptr, SIZE_MAX});
 }
 
 void radiant_dom_note_inner_paint_write(DomElement* element, const char* attribute, bool changed) {
@@ -217,7 +237,7 @@ void radiant_dom_mutation_begin(DomDocument* doc, DomJsMutationKind kind,
             (legacy_flush || same_detail);
     }
     if (!has_pending_structural_record) {
-        StrView old = {old_value, !old_value ? 0 : old_value_length == SIZE_MAX
+        StrView old = {old_value, old_value && old_value_length == SIZE_MAX
             ? strlen(old_value) : old_value_length};
         dom_record_mutation_detail(doc, kind, target, parent, doc->js.mutation_sequence,
                                            attribute_name, presentation_property, old);

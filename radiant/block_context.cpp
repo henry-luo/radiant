@@ -597,37 +597,6 @@ float block_context_next_float_boundary(BlockContext* ctx, float y) {
     return next_y;
 }
 
-float block_context_find_y_for_width(BlockContext* ctx, float required_width, float min_y, float element_height) {
-    if (ctx->left_float_count == 0 && ctx->right_float_count == 0) {
-        return min_y;
-    }
-
-    float y = min_y;
-    int max_iterations = 100;
-
-    while (max_iterations-- > 0) {
-        FloatAvailableSpace space = block_context_space_at_y(ctx, y, element_height);
-        float available_width = space.right - space.left;
-        if (available_width >= required_width) {
-            return y;
-        }
-
-        // Find next float bottom to step to
-        float next_y = block_context_next_float_boundary(ctx, y);
-
-        if (next_y <= y || isinf(next_y) || next_y == FLT_MAX) {
-            break;
-        }
-        y = next_y;
-    }
-    if (max_iterations < 0) {
-        log_warn("[RAD_CAP_FLOAT_FIND_Y] exhausted float-step search at y=%.1f for required_width=%.1f",
-                 y, required_width);
-    }
-
-    return y;
-}
-
 float block_context_clear_y(BlockContext* ctx, CssEnum clear_type) {
     float clear_y = 0;
 

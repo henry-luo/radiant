@@ -3,11 +3,15 @@
 #include <stdint.h>
 
 // prepared native plans: no DOM, script values or callback-owned allocations (D5.5.2).
-static constexpr unsigned AUDIO_GRAPH_OWNERS = 8, AUDIO_GRAPH_BUSES = 16,
+static constexpr unsigned AUDIO_GRAPH_OWNERS = 8, AUDIO_GRAPH_BUSES = 64,
     AUDIO_GRAPH_SENDS = 4, AUDIO_GRAPH_INSERTS = 4, AUDIO_GRAPH_CHUNK = 256;
 static constexpr size_t AUDIO_GRAPH_STORAGE_LIMIT = 8u * 1024u * 1024u;
 typedef uint64_t AudioGraphId;
 typedef uint64_t AudioRouteId;
+// route zero is dry. The highest one-based slot across eight graphs is 512.
+static constexpr unsigned AUDIO_ROUTE_BITS = 10, AUDIO_ROUTE_MASK = (1u << AUDIO_ROUTE_BITS) - 1;
+static_assert(AUDIO_GRAPH_OWNERS * AUDIO_GRAPH_BUSES <= AUDIO_ROUTE_MASK, "audio route index exceeds identity field");
+inline unsigned audio_route_index(AudioRouteId route) { return (unsigned)(route & AUDIO_ROUTE_MASK); }
 enum AudioEffectKind { AUDIO_EFFECT_LOWPASS, AUDIO_EFFECT_HIGHPASS, AUDIO_EFFECT_EQ,
     AUDIO_EFFECT_DELAY, AUDIO_EFFECT_REVERB, AUDIO_EFFECT_COMPRESSOR, AUDIO_EFFECT_LIMITER, AUDIO_EFFECT_KINDS };
 struct AudioEffectConfig {

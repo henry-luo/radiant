@@ -540,7 +540,7 @@ static Item state_dump_form_item(DumpBuildContext* ctx, View* view,
     int selected_default = form_default_selected_index_from_tree(view);
     float range_default = form_default_range_value(view, form);
 
-    if ((s->data.form.checked != 0) != checked_default) *io_flags |= DUMP_FLAG_CHECKED;
+    if (form_control_get_checked(ctx->state, view) != checked_default) *io_flags |= DUMP_FLAG_CHECKED;
     if ((s->data.form.disabled != 0) != disabled_default) *io_flags |= DUMP_FLAG_DISABLED;
     if ((s->data.form.readonly != 0) != readonly_default) *io_flags |= DUMP_FLAG_READONLY;
     if ((s->data.form.required != 0) != required_default) *io_flags |= DUMP_FLAG_REQUIRED;
@@ -2359,7 +2359,7 @@ bool state_get_pseudo_state(DocState* state, View* view, uint32_t pseudo_state) 
         case PSEUDO_STATE_TARGET:
             return state_get_bool(state, view, STATE_TARGET);
         case PSEUDO_STATE_CHECKED:
-            return form_control_get_checked(state, view);
+            return dom_element_matches_checked(view->as_element());
         case PSEUDO_STATE_DISABLED:
             return form_control_supports_disabled_state(view) &&
                 form_control_is_disabled(state, view);
@@ -2410,8 +2410,6 @@ static bool dom_element_default_pseudo_state(DomElement* element, uint32_t pseud
     switch (pseudo_state) {
         case PSEUDO_STATE_LINK:
             return element->has_attribute("href");
-        case PSEUDO_STATE_CHECKED:
-            return element->has_attribute("checked");
         case PSEUDO_STATE_DISABLED:
             return element->has_attribute("disabled");
         case PSEUDO_STATE_ENABLED:
@@ -2441,7 +2439,8 @@ static bool dom_element_default_pseudo_state(DomElement* element, uint32_t pseud
 
 bool state_resolve_selector_pseudo_state(void* context, DomElement* element, uint32_t pseudo_state) {
     if (!element) return false;
-    if ((pseudo_state == PSEUDO_STATE_CHECKED || pseudo_state == PSEUDO_STATE_SELECTED) &&
+    if (pseudo_state == PSEUDO_STATE_CHECKED) return dom_element_matches_checked(element);
+    if (pseudo_state == PSEUDO_STATE_SELECTED &&
             element->tag_name() && str_icmp_cstr(element->tag_name(), "option") == 0) {
         // Option selectedness is stored on the element, including before layout.
         return dom_option_is_selected(element);
@@ -2774,6 +2773,12 @@ static void view_state_rekey_node(DocState* state, View* old_view, View* new_vie
 
     // A regenerated node has a fresh lifecycle id. Move each retained state
     // record to that id instead of reusing the old node id while it is live.
+    DomElement* old_element = old_view->as_element();
+    DomElement* new_element = new_view->as_element();
+    if (old_element && new_element && old_element->has_input_checkedness()) {
+        new_element->set_input_checkedness(old_element->input_checkedness());
+        new_element->set_checked_dirty(old_element->checked_dirty());
+    }
     old_view->view_state_ref = NULL;
     new_view->view_state_ref = NULL;
     for (int kind_int = VIEW_STATE_BASE; kind_int <= VIEW_STATE_CUSTOM; kind_int++) {
@@ -4055,7 +4060,6 @@ static ViewState* form_view_state_get_or_create(DocState* state, View* view, For
 
     if (should_seed_from_form) {
         form_view_state_seed_constraints(view_state, view);
-        view_state->data.form.checked = view_element_has_attr(view, "checked") ? 1 : 0;
         view_state->data.form.dropdown_open = 0;
         view_state->data.form.selected_index = form_default_selected_index_from_tree(view);
         view_state->data.form.hover_index = -1;
@@ -4110,6 +4114,10 @@ static void view_state_set_flag_internal(DocState* state, View* view, ViewStateF
     if (!view_state) view_state = view_state_get_or_create(state, view, VIEW_STATE_BASE);
     if (!view_state) return;
 
+    if (value && flag != VIEW_STATE_FLAG_FOCUSED) {
+        state->pointer_pseudo_states_seen |= flag == VIEW_STATE_FLAG_HOVERED
+            ? PSEUDO_STATE_HOVER : PSEUDO_STATE_ACTIVE;
+    }
     bool old_value = view_state_flag_value(view_state, flag);
     bool changed = false;
     uint32_t view_id = view_state_resolve_id(view);
@@ -4578,39 +4586,26 @@ void state_set_bool(DocState* state, void* node, const char* name, bool value) {
     state_set(state, node, name, item_value);
 }
 
-bool form_control_get_checked(DocState* state, View* view) {
-    if (!view || !view->is_element()) return false;
-    ViewState* view_state = form_view_state_get(state, view);
-    if (view_state) return view_state->data.form.checked != 0;
-    return view_element_has_attr(view, "checked");
+bool form_control_get_checked(DocState*, View* view) {
+    DomElement* element = view ? view->as_element() : nullptr;
+    return element && element->tag() == MARKUP_NAME_INPUT && element->input_checkedness();
 }
 
 static void form_control_set_checked_for_event(DocState* state, View* view, bool checked,
                                                SmEvent event, uint32_t extra_action) {
-    if (!view || !view->is_element()) return;
+    DomElement* element = view ? view->as_element() : nullptr;
+    if (!element || element->tag() != MARKUP_NAME_INPUT) return;
     SmTransitionGuard sm_guard(state, SM_FAMILY_FORM_CHECKABLE, event, view);
-    FormControlProp* form = form_prop_for_view(view);
-    if (!form) {
-        // Scripts may click parsed controls before the first layout pass. The
-        // shared lazy allocator preserves the same StateStore owner in that
-        // lifecycle instead of dropping the checked transition.
-        form = tc_get_or_create_form(lam::dom_require_element(view));
-    }
-    if (!form || (form->control_type != FORM_CONTROL_CHECKBOX &&
-                  form->control_type != FORM_CONTROL_RADIO)) {
-        return;
-    }
-    ViewState* view_state = form_view_state_get_or_create(state, view, form);
-    if (!view_state) return;
-
-    bool old_value = view_state->data.form.checked != 0;
-    if (old_value == checked) return;
-    view_state->data.form.checked = checked ? 1 : 0;
+    // Detached input state precedes a view id and survives state-map detachment.
+    bool old_value = element->input_checkedness();
+    element->set_input_checkedness(checked);
+    // without a document state there is no transition to record or validate.
+    if (!state || old_value == checked) return;
     sm_observe_action(state, SM_ACT_WRITE_CHECKED);
     if (extra_action != SM_ACT_NONE) sm_observe_action(state, extra_action);
-
-    if (form) form->state_ref = state;
-
+    if (FormControlProp* form = form_prop_for_view(view)) {
+        if (form_view_state_get_or_create(state, view, form)) form->state_ref = state;
+    }
     view_state_log_bool_transition(state, view, "form.checked", old_value, checked);
     sm_guard.commit();
     form_state_mark_dirty(state);
@@ -5536,6 +5531,8 @@ void doc_state_open_dropdown(DocState* state, View* view) {
 
     form_control_open_dropdown(state, view);
     state->open_dropdown = view;
+    // popup option hover comes from the selected row, outside the view flags.
+    state->pointer_pseudo_states_seen |= PSEUDO_STATE_HOVER;
     dropdown_reset_scroll(state);
     doc_state_log_dropdown_owner_transition(state, old_owner, view);
     state->full_repaint_requests++; state->is_dirty = true;
@@ -8644,53 +8641,6 @@ View* focus_get_visible(DocState* state) {
 
 #include "lib/strbuf.h"
 
-static void append_view_text_rects(StrBuf* sb, ViewText* text, bool escape_html) {
-    const char* text_data = (const char*)text->text_data();
-    if (!text_data) return;
-
-    for (TextRect* rect = text->rect; rect; rect = rect->next) {
-        if (rect->length <= 0) continue;
-        const char* content = text_data + rect->start_index;
-        if (escape_html) {
-            escape_append(sb, content, (size_t)rect->length,
-                ESCAPE_RULES_HTML_TEXT, ESCAPE_RULES_HTML_TEXT_COUNT, ESCAPE_CTRL_NONE);
-        } else {
-            strbuf_append_str_n(sb, content, rect->length);
-        }
-    }
-}
-
-typedef struct StateStoreTextExtraction {
-    View* root;
-    StrBuf* output;
-} StateStoreTextExtraction;
-
-static bool extract_text_visitor(View* view, bool entering, void* context) {
-    StateStoreTextExtraction* extraction = (StateStoreTextExtraction*)context;
-    if (entering && view->view_type == RDT_VIEW_TEXT) {
-        ViewText* text = lam::view_require_text(view);
-        append_view_text_rects(extraction->output, text, false);
-    }
-    if (!entering && view != extraction->root && view->is_block()) {
-        // Add space or newline between block-level elements.
-        strbuf_append_char(extraction->output, '\n');
-    }
-    return true;
-}
-
-char* extract_text_from_view(View* view, Arena* arena) {
-    if (!view || !arena) return NULL;
-
-    StrBuf* sb = strbuf_new();
-    if (!sb) return NULL;
-
-    StateStoreTextExtraction extraction = {view, sb};
-    view_geometry_walk_tree(view, extract_text_visitor, &extraction);
-    char* result = sb->length > 0 ? arena_strdup(arena, sb->str) : NULL;
-    strbuf_free(sb);
-    return result;
-}
-
 static bool clipboard_inline_tag(const char* tag) {
     if (!tag) return false;
     return strcmp(tag, "strong") == 0 || strcmp(tag, "b") == 0 ||
@@ -8816,48 +8766,6 @@ static char* extract_dom_range_to_arena(DomRange* range, Arena* arena,
     return result;
 }
 
-/**
- * Helper: recursively extract HTML from view tree
- */
-static bool extract_html_visitor(View* view, bool entering, void* context) {
-    StrBuf* sb = (StrBuf*)context;
-    if (entering && view->view_type == RDT_VIEW_TEXT) {
-        ViewText* text = lam::view_require_text(view);
-        append_view_text_rects(sb, text, true);
-    } else if (entering && view->is_element()) {
-        ViewElement* element = lam::view_require_element(view);
-
-        // Opening tag
-        const char* tag_name = element->tag_name();
-        if (tag_name) {
-            strbuf_append_all(sb, 2, "<", tag_name);
-            // TODO: add attributes if needed
-            strbuf_append_char(sb, '>');
-        }
-
-    } else if (!entering && view->is_element()) {
-        ViewElement* element = lam::view_require_element(view);
-        const char* tag_name = element->tag_name();
-        if (tag_name) {
-            strbuf_append_all(sb, 2, "</", tag_name);
-            strbuf_append_char(sb, '>');
-        }
-    }
-    return true;
-}
-
-char* extract_html_from_view(View* view, Arena* arena) {
-    if (!view || !arena) return NULL;
-
-    StrBuf* sb = strbuf_new_cap(4096);
-    if (!sb) return NULL;
-
-    view_geometry_walk_tree(view, extract_html_visitor, sb);
-    char* result = sb->length > 0 ? arena_strdup(arena, sb->str) : NULL;
-    strbuf_free(sb);
-    return result;
-}
-
 static char* extract_dom_range_html_to_arena(DomRange* range, Arena* arena) {
     return extract_dom_range_to_arena(range, arena, append_selected_text_html);
 }
@@ -8927,14 +8835,6 @@ char* state_store_extract_selection_html(DocState* state, Arena* arena) {
     return NULL;
 }
 
-char* extract_selected_text(DocState* state, Arena* arena) {
-    return state_store_extract_selection_text(state, arena);
-}
-
-char* extract_selected_html(DocState* state, Arena* arena) {
-    return state_store_extract_selection_html(state, arena);
-}
-
 // Clipboard helpers — delegate to the canonical Radiant ClipboardStore
 // (see radiant/clipboard.hpp). The store mirrors writes to the OS
 // pasteboard via its installed backend; for headless / test builds the
@@ -8975,15 +8875,6 @@ void clipboard_copy_text(const char* text) {
 const char* clipboard_get_text() {
     const char* s = clipboard_platform_read();
     return s ? s : clipboard_store_read_text();
-}
-
-void clipboard_copy_html(const char* html) {
-    if (!html) return;
-    // Write both representations so paste handlers that ask for text/html
-    // get rich content and plain-text consumers still see something useful.
-    clipboard_store_write_html(html, html);
-    clipboard_platform_mirror(html);
-    log_debug("clipboard_copy_html: wrote text/html (%zu bytes) + text/plain mirror", strlen(html));
 }
 
 void clipboard_copy_rich(const char* html, const char* plain_text) {

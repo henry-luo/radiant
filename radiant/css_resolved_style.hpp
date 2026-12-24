@@ -51,7 +51,7 @@ struct CssUsedGeometry {
     CssAxisValues axes[2];
     Margin margin;
     Spacing padding, border_width;
-    float insets[4], inset_percents[4];
+    float insets[4], inset_percents[4], inset_pixel_offsets[4];
     bool inset_present[4];
     float flex_basis, flex_basis_offset, flex_grow, flex_shrink, aspect_ratio;
     CssEnum align_self;

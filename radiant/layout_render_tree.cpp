@@ -68,6 +68,29 @@ bool layout_slot_is_hidden(DomNode* slot) {
     return layout_resolved_display(slot).outer == CSS_VALUE_NONE;
 }
 
+bool layout_slot_has_box(DomNode* slot) {
+    DisplayValue display = layout_resolved_display(slot);
+    return display.outer != CSS_VALUE_CONTENTS && !layout_display_is_none(display);
+}
+
+DomNode* layout_formatting_first_child(DomElement* element, bool forward) {
+    if (!element) return nullptr;
+    if (layout_is_shadow_slot(element)) {
+        if (DomNode* assigned = dom_slot_assigned_adjacent(dom_slot_assignment(element), nullptr, forward))
+            return assigned;
+    }
+    DomElement* root = element->shadow_root_element();
+    DomElement* parent = root ? root : element;
+    return forward ? parent->first_child.get() : parent->last_child.get();
+}
+
+DomNode* layout_formatting_next_child(DomElement* parent, DomNode* child) {
+    if (layout_is_shadow_slot(parent) && dom_find_assigned_slot(child) == parent) {
+        return dom_slot_assigned_adjacent(dom_slot_assignment(parent), child);
+    }
+    return child ? child->next_sibling.get() : nullptr;
+}
+
 static DomNode* layout_source_sibling(DomNode* node, bool forward) {
     return forward ? node->next_sibling.get() : node->prev_sibling.get();
 }
@@ -83,13 +106,13 @@ DomElement* layout_render_parent_element(DomNode* node) {
     if (layout_is_top_layer_box(node->as_element())) return nullptr;
     DomNode* parent = layout_projection_slot(node);
     if (!parent) parent = node->parent;
-    while (layout_is_shadow_slot(parent)) {
+    while (layout_is_shadow_slot(parent) && !layout_slot_has_box(parent)) {
         DomNode* slot = parent;
         parent = layout_projection_slot(slot);
         if (!parent) parent = slot->parent;
     }
     DomElement* element = parent ? parent->as_element() : nullptr;
-    // Slot and shadow fragment nodes have no formatting box.
+    // the shadow fragment itself has no formatting box.
     return element && element->shadow_host_element() ? element->shadow_host_element() : element;
 }
 
@@ -102,12 +125,13 @@ static DomNode* layout_paint_source_sibling(DomNode* node, bool forward) {
         if (DomElement* slot = layout_projection_slot(node)) {
             if (DomNode* assigned = dom_slot_assigned_adjacent(dom_slot_assignment(slot), node, forward))
                 return assigned;
+            if (layout_slot_has_box(slot)) return nullptr;
             node = slot;
         } else {
             DomNode* sibling = layout_source_sibling(node, forward);
             if (sibling) return sibling;
             node = node->parent;
-            if (!layout_is_shadow_slot(node)) return nullptr;
+            if (!layout_is_shadow_slot(node) || layout_slot_has_box(node)) return nullptr;
         }
     }
     return nullptr;
@@ -119,13 +143,12 @@ static DomNode* layout_paint_expand_slot(DomNode* node, bool forward) {
             node = layout_paint_source_sibling(node, forward);
             continue;
         }
-        if (!layout_is_shadow_slot(node)) break;
+        if (!layout_is_shadow_slot(node) || layout_slot_has_box(node)) break;
         DomElement* slot = node->as_element();
         DomNode* first = nullptr;
         // display:none suppresses both assigned and fallback descendants.
         if (!layout_slot_is_hidden(slot)) {
-            first = dom_slot_assigned_adjacent(dom_slot_assignment(slot), nullptr, forward);
-            if (!first) first = forward ? slot->first_child.get() : slot->last_child.get();
+            first = layout_formatting_first_child(slot, forward);
         }
         node = first ? first : layout_paint_source_sibling(node, forward);
     }
@@ -133,13 +156,11 @@ static DomNode* layout_paint_expand_slot(DomNode* node, bool forward) {
 }
 
 DomNode* layout_paint_first_child(DomElement* element) {
-    return layout_paint_expand_slot(layout_render_child_list(element), true);
+    return layout_paint_expand_slot(layout_formatting_first_child(element), true);
 }
 
 DomNode* layout_paint_last_child(DomElement* element) {
-    if (!element) return nullptr;
-    DomElement* root = element->shadow_root_element();
-    return layout_paint_expand_slot(root ? root->last_child.get() : element->last_child.get(), false);
+    return layout_paint_expand_slot(layout_formatting_first_child(element, false), false);
 }
 
 DomNode* layout_paint_next(DomNode* node) {
@@ -152,7 +173,7 @@ DomNode* layout_paint_previous(DomNode* node) {
 
 bool layout_shadow_suppresses_box(DomElement* element) {
     if (!element || !element->doc || !element->doc->js.has_shadow_roots) return false;
-    if (layout_is_shadow_slot(element)) return true;
+    if (layout_is_shadow_slot(element) && !layout_slot_has_box(element)) return true;
     // A source ancestor may be unassigned or suppressed fallback. Retained
     // geometry on that subtree must not appear in client rectangles.
     for (DomElement* node = element; node;) {

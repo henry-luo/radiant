@@ -364,12 +364,17 @@ static const CssValue* computed_box_side_value(DomElement* element,
 static bool serialize_computed(DomElement* element, CssPropertyCode id,
                                int pseudo_type, StringBuf* out);
 
-static bool format_decl_color(const CssValue* value, StringBuf* out) {
+static bool format_decl_color(DomElement* element, const CssValue* value, int pseudo_type, StringBuf* out) {
     CssComputedColor color;
     if (!css_color_compute(value, &color)) return false;
     if (color.type == CSS_COLOR_COLOR || color.type == CSS_COLOR_OKLAB || color.type == CSS_COLOR_OKLCH ||
         color.type == CSS_COLOR_CURRENTCOLOR || color.missing) return false;
     Color rgba;
+    if (color.type == CSS_COLOR_SYSTEM) {
+        LayoutContext context = cssom_value_context(element, out->pool);
+        return resolve_system_color(color.keyword, resolve_color_scheme_is_dark(&context, pseudo_type), &rgba) &&
+            format_color(out, rgba);
+    }
     return css_color_to_rgba(&color, &rgba.r, &rgba.g, &rgba.b, &rgba.a)
         ? format_color(out, rgba) : false;
 }
@@ -488,7 +493,7 @@ static bool format_css_value(DomElement* element, CssPropertyCode id,
         id == CSS_PROPERTY_BORDER_TOP_COLOR || id == CSS_PROPERTY_BORDER_RIGHT_COLOR ||
         id == CSS_PROPERTY_BORDER_BOTTOM_COLOR || id == CSS_PROPERTY_BORDER_LEFT_COLOR) {
         // declaration colors use live CSSOM color resolution without committing geometry.
-        if (format_decl_color(value, out)) return true;
+        if (format_decl_color(element, value, pseudo_type, out)) return true;
     }
     Pool* pool = scratch ? scratch : element && element->doc ? element->doc->document_pool : nullptr;
     if (!pool) return false;
@@ -609,7 +614,8 @@ static bool consume_inherited_decl(DomElement* element, CssPropertyCode id,
         if (shorthand_value) value = shorthand_value;
         bool component_shorthand = grid_shorthand || (declaration && declaration->property_code != id &&
             (declaration->property_code == CSS_PROPERTY_CONTAINER || declaration->property_code == CSS_PROPERTY_FLEX ||
-             declaration->property_code == CSS_PROPERTY_GAP || declaration->property_code == CSS_PROPERTY_FONT));
+             declaration->property_code == CSS_PROPERTY_FLEX_FLOW || declaration->property_code == CSS_PROPERTY_GAP ||
+             declaration->property_code == CSS_PROPERTY_FONT));
         bool background_shorthand = false;
         if (id == CSS_PROPERTY_BACKGROUND_COLOR) {
             CssDeclaration* background = computed_decl(element, CSS_PROPERTY_BACKGROUND, pseudo_type);
@@ -1688,6 +1694,17 @@ static bool serialize_place_content(const CssPropAccessor*, DomElement* element,
         css_parse_place_content_alignment, css_parse_content_alignment_value);
 }
 
+static bool serialize_flex_flow(const CssPropAccessor*, DomElement* element,
+                                int pseudo_type, StringBuf* out) {
+    // computed flex-flow includes both components even when an authored component was omitted.
+    CssEnum direction = CSS_VALUE_ROW, wrap = CSS_VALUE_NOWRAP;
+    CssomValueTarget direction_target = {cssom_consume_keyword, &direction};
+    CssomValueTarget wrap_target = {cssom_consume_keyword, &wrap};
+    consume_cascaded_value(element, CSS_PROPERTY_FLEX_DIRECTION, pseudo_type, nullptr, false, &direction_target);
+    consume_cascaded_value(element, CSS_PROPERTY_FLEX_WRAP, pseudo_type, nullptr, false, &wrap_target);
+    return format_text(out, "%s %s", css_enum_info(direction)->name, css_enum_info(wrap)->name);
+}
+
 static bool serialize_cursor(const CssPropAccessor*, DomElement* element, int pseudo_type,
                              StringBuf* out) {
     if (!element || pseudo_type != 0 || !out) return false;
@@ -2439,6 +2456,8 @@ static const CssPropAccessor CSS_PROP_ROWS[] = {
         CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
     DECL_ROW(CSS_PROPERTY_FLEX_DIRECTION),
     DECL_ROW(CSS_PROPERTY_FLEX_WRAP),
+    DERIVED_ROW(CSS_PROPERTY_FLEX_FLOW, serialize_flex_flow,
+        CSS_PROP_ACCESSOR_CASCADE_RESOLVED | CSS_PROP_ACCESSOR_PSEUDO_RESOLVED),
     DECL_ROW(CSS_PROPERTY_JUSTIFY_CONTENT),
     DECL_ROW(CSS_PROPERTY_JUSTIFY_ITEMS),
     DECL_ROW(CSS_PROPERTY_ALIGN_ITEMS),
@@ -2583,16 +2602,13 @@ static void cssom_refresh_cascade_chain(DomElement* element) {
     // A declaration read inside a committed display:none subtree has no boxes to update.
     bool retain_geometry = !doc->js.mutation_count && !layout_is_active(doc) &&
         cssom_under_committed_display_none(element) && layout_document_geometry_current(ui, doc);
-    bool refreshed_style = false;
-    // inheritance and declaration-site variables need live ancestors before pointers are borrowed.
-    SelectorMatcher matcher;
-    selector_matcher_init(&matcher, element->doc->document_pool);
     // Clean computed reads never allocate a query cache.
     if (s_cssom_cascade_scope && !s_cssom_cascade_scope->refreshed)
         s_cssom_cascade_scope->refreshed = CssomRefreshedMap::create(32);
     HashMap* refreshed = s_cssom_cascade_scope ? s_cssom_cascade_scope->refreshed : nullptr;
-    for (int index = ancestors->length; index > 0; index--) {
-        DomElement* current = (DomElement*)ancestors->data[index - 1];
+    int stale = 0;
+    for (int index = 0; index < ancestors->length; index++) {
+        DomElement* current = (DomElement*)ancestors->data[index];
         CssomRefreshedElement query = {current, current->style_version, current->doc->mutation_epoch};
         const CssomRefreshedElement* cached = refreshed ? CssomRefreshedMap::get(refreshed, query) : nullptr;
         // D5.5.1: this synchronous borrow ends with the candidate walk. A
@@ -2604,12 +2620,19 @@ static void cssom_refresh_cascade_chain(DomElement* element) {
         if (!doc->js.mutation_count && current->styles_resolved() &&
             !current->needs_style_recompute()) continue;
         if (retain_geometry && !cssom_under_committed_display_none(current)) retain_geometry = false;
-        radiant_cascade_styles_for_element_with_matcher(current, &matcher);
-        refreshed_style = true;
-        query.version = current->style_version;
-        if (refreshed) CssomRefreshedMap::set(refreshed, query);
+        ancestors->data[stale++] = current;
     }
-    if (retain_geometry && refreshed_style) layout_publish_document_geometry(ui, doc, false);
+    ancestors->length = stale;
+    if (stale) {
+        SelectorMatcher matcher;
+        selector_matcher_init(&matcher, doc->document_pool);
+        radiant_cascade_styles_for_chain(ancestors, &matcher);
+        for (int index = 0; refreshed && index < stale; index++) {
+            auto* current = (DomElement*)ancestors->data[index];
+            CssomRefreshedMap::set(refreshed, {current, current->style_version, doc->mutation_epoch});
+        }
+        if (retain_geometry) layout_publish_document_geometry(ui, doc, false);
+    }
     arraylist_free(ancestors);
 }
 
@@ -2678,6 +2701,27 @@ static bool cssom_sample_skipped_motion(DomElement* element, Pool* scratch) {
     return sampled;
 }
 
+static bool cssom_unchanged_transform_none(DomElement* element, CssPropertyCode property) {
+    int component = css_individual_transform_index(property);
+    if ((property != CSS_PROPERTY_TRANSFORM && component < 0) || !element->doc ||
+        dom_element_is_svg(element) || dom_has_current_computed_style(element)) return false;
+    const TransformProp* previous = element->transformp();
+    if (component >= 0 ? previous->individual &&
+            previous->individual->values[component].type != TRANSFORM_NONE :
+            previous->functions.get() != nullptr) return false;
+
+    // an unchanged none needs neither a reference box nor a new transition baseline.
+    // refresh the cascade first so a declared transform or motion still synchronizes.
+    dom_ensure_computed(element, false);
+    CssEngine* engine = (CssEngine*)element->doc->services.cached_css_engine;
+    if (engine && engine->container_dependencies) return false;
+    CssDeclaration* declaration = layout_cascaded_physical_declaration(element, property);
+    const CssValue* value = declaration ? declaration->value : nullptr;
+    return (!declaration || (value && value->type == CSS_VALUE_TYPE_KEYWORD &&
+            value->data.keyword == CSS_VALUE_NONE)) &&
+        !css_animation_needs_computed_sample(element, property);
+}
+
 static bool serialize_computed(DomElement* element, CssPropertyCode id,
                                  int pseudo_type, StringBuf* out) {
     if (!element || !out) return false;
@@ -2712,6 +2756,8 @@ static bool serialize_computed(DomElement* element, CssPropertyCode id,
     // only actual effects add a sampling dependency to ordinary declaration reads.
     const CssPropertyRuntimeMetadata* metadata = css_property_runtime_metadata(id);
     bool needs_used = (accessor->flags & CSS_PROP_ACCESSOR_USED_VALUE) != 0;
+    if (needs_used && pseudo_type == 0 && cssom_unchanged_transform_none(element, id))
+        return accessor->serialize(accessor, element, 0, out);
     bool computed = dom_ensure_computed(element, needs_used);
     if (!computed && !needs_used && metadata && metadata->animation_type != ANIM_VAL_NONE &&
         css_animation_needs_computed_sample(element, id)) {
