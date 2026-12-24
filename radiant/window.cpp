@@ -1448,7 +1448,8 @@ static bool window_host_retry(ViewPhaseTiming* timing) {
     if (closed) window_host_reset(&window_host);
     else window_host.closing = false;
     pthread_mutex_unlock(&window_host_lock);
-    if (!closed) log_error("window-host: cleanup retained for an owner-thread retry");
+    // A close that waits for owners retries; window_host_finish reports a stall.
+    if (!closed) log_debug("window-host: cleanup retained for an owner-thread retry");
     return closed;
 }
 
@@ -1477,6 +1478,11 @@ bool radiant_window_host_process_shutdown_ready() {
     if (active && (!pending || !radiant_window_host_retry())) return false;
     if (render_export_pending_count() && !render_export_retire_pending()) return false;
     return !lambda_uv_has_host_leases();
+}
+
+static bool window_host_stalled() {
+    log_error("window-host: cleanup retained for an owner-thread retry");
+    return false;
 }
 
 static bool window_host_finish(NetworkThreadPool* thread_pool, EnhancedFileCache* file_cache,
@@ -1517,11 +1523,11 @@ static bool window_host_finish(NetworkThreadPool* thread_pool, EnhancedFileCache
         if (generation == radiant_script_window_progress_generation()) {
             uv_loop_t* loop = lambda_uv_loop();
             if (!loop || lambda_uv_is_running() || !radiant_script_window_quiescent() ||
-                    ui_context.input_dispatch_depth) return false;
+                    ui_context.input_dispatch_depth) return window_host_stalled();
             lambda_uv_run_loop(loop, UV_RUN_NOWAIT);
             if (window_host_retry(timing)) return true;
             if (generation == radiant_script_window_progress_generation()) {
-                if (!ui_context_document_has_pending_native_work(&ui_context)) return false;
+                if (!ui_context_document_has_pending_native_work(&ui_context)) return window_host_stalled();
                 // Native requests borrow the document until their completion callback runs.
                 pthread_mutex_lock(&window_host_lock);
                 window_host.closing = true;
