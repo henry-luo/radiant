@@ -691,7 +691,7 @@ static void render_text_decorations(RasterRenderContext* rdcon, unsigned char* s
 
 CssEnum render_text_inherited_transform(ViewText* text_view) {
     if (!text_view) return CSS_VALUE_NONE;
-    return get_text_transform_from_node(text_view->parent);
+    return layout_text_transform(text_view->parent);
 }
 
 static inline uint32_t render_text_resolve_mathlive_fallback_glyph(uint32_t codepoint) {
@@ -1035,7 +1035,7 @@ void render_text_view(RasterRenderContext* rdcon, ViewText* text_view) {
     CssEnum text_justify = text_justify_computed_value(text_view->parent);
 
     // Get text-transform from parent elements
-    CssEnum text_transform = get_text_transform_from_node(text_view->parent);
+    CssEnum text_transform = layout_text_transform(text_view->parent);
     DomElement* parent_elem = text_view->parent ? text_view->parent->as_element() : nullptr;
     bool has_selection_foreground = parent_elem && parent_elem->in_line &&
         parent_elem->inl()->has_selection_color;

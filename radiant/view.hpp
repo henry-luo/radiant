@@ -3229,10 +3229,11 @@ struct TableCellProp {
     // Cell spanning metadata
     int col_span;  // Number of columns this cell spans (default: 1)
     int row_span;  // Number of rows this cell spans (default: 1)
-    // tier-3 scratch, valid within layout pass: TableMetadata is column/row keyed
-    // and has no cell-key lookup, while later border-collapse phases revisit cells.
-    int col_index; // Starting column index (computed during layout)
-    int row_index; // Starting row index (computed during layout)
+    // paint borrows the starting column's document views, never the scratch index.
+    int col_index;
+    int row_index;
+    lam::Up<ViewBlock> column;
+    lam::Up<ViewBlock> column_group;
 
     // tier-3 scratch, valid within layout pass for the same multiphase table lifetime.
     // Intrinsic width (content + padding) measured during column sizing

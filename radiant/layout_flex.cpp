@@ -15,13 +15,11 @@ CssEnum layout_flex_direction(ViewElement* container) {
         ? (CssEnum)container->embedp()->flex->direction : CSS_VALUE_ROW;
 }
 
-float get_cross_axis_size(ViewElement* item, FlexContainerLayout* flex_layout);
 static bool should_skip_flex_item(ViewElement* item);
-float calculate_item_baseline(ViewElement* item);
+static float calculate_item_baseline(ViewElement* item);
 static float flex_item_alignment_baseline(ViewElement* item, bool prefer_last);
 static CssSelfAlignment flex_cross_axis_self_alignment(
     ViewElement* item, ViewBlock* container, int align_items, LayoutAxis cross_axis);
-static void sort_flex_items_by_order(View** items, int count);
 static int create_flex_lines(FlexContainerLayout* flex_layout, View** items, int item_count);
 static void resolve_flexible_lengths(FlexContainerLayout* flex_layout, FlexLineInfo* line);
 static void calculate_line_cross_sizes(FlexContainerLayout* flex_layout,
@@ -203,7 +201,7 @@ static bool measure_anonymous_flex_text_run(LayoutContext* lycon,
     // raw indentation whitespace must not freeze the item wider than its content.
     LayoutTextRun run = flex_measure_prepare_text_run(
         static_cast<DomNode*>(text), text_data, text->length);
-    CssEnum text_transform = get_text_transform_from_node(text->parent);
+    CssEnum text_transform = layout_text_transform(text->parent);
     TextIntrinsicWidths widths = is_whitespace
         ? TextIntrinsicWidths{0.0f, layout_measure_space_advance(
               lycon, font_box_handle(&lycon->font), lycon->font.style)}
@@ -678,7 +676,7 @@ float flex_column_content_contribution(LayoutContext* lycon, ViewElement* contai
     // item initialization zeroes live boxes; a contribution query must not
     // replace geometry whose fragments still belong to the committed flow.
     LayoutViewScope view_scope(lycon);
-    radiant::LayoutMeasureScope measure_scope(lycon, container, true);
+    radiant::LayoutMeasureScope measure_scope(lycon, container, radiant::MeasureViews::PreserveFragments);
     float total = 0.0f;
     for (DomNode* child = container->as_element()->first_child;
          child; child = child->next_sibling) {
@@ -700,6 +698,7 @@ void init_flex_container(LayoutContext* lycon, ViewBlock* container) {
     if (!flex) {
         log_error("layout_flex: unable to allocate flex container scratch state for %s",
                   container->source_loc());
+        lycon->flex_container = nullptr;
         return;
     }
     FlexContainerLayout* parent_layout = lycon->flex_container;
@@ -952,22 +951,6 @@ void init_flex_container(LayoutContext* lycon, ViewBlock* container) {
         has_definite_cross = true;
     }
     flex->has_definite_cross_size = has_definite_cross;
-    // scratch allocations would break the mark/restore lifetime invariant.
-    int item_capacity = layout_count_flattened_item_nodes(container, true);
-    flex->allocated_items = item_capacity;
-    flex->allocated_lines = item_capacity;
-    if (item_capacity > 0) {
-        flex->flex_items = lam::own_arr((View**)scratch_calloc(&lycon->scratch,
-            (size_t)item_capacity * sizeof(View*)));
-        flex->lines = lam::own_arr((FlexLineInfo*)scratch_calloc(&lycon->scratch,
-            (size_t)item_capacity * sizeof(FlexLineInfo)));
-        if (!flex->flex_items || !flex->lines) {
-            log_error("layout_flex: unable to allocate %d flex scratch slots for %s",
-                      item_capacity, container->source_loc());
-            cleanup_flex_container(lycon);
-            return;
-        }
-    }
 }
 
 void cleanup_flex_container(LayoutContext* lycon) {
@@ -1053,14 +1036,7 @@ void layout_flex_container(LayoutContext* lycon, ViewBlock* container, bool reso
         return;
     }
 
-    flex_layout->source_items = lam::own_arr((View**)scratch_alloc(&flex_layout->lycon->scratch,
-        sizeof(View*) * (size_t)item_count));
-    if (!flex_layout->source_items) {
-        log_error("counter order: cannot retain flattened flex item order");
-        return;
-    }
-    memcpy(flex_layout->source_items.get(), items, sizeof(View*) * (size_t)item_count);
-    sort_flex_items_by_order(items, item_count);
+    if (!flex_layout->order.sort(lycon, items, item_count)) return;
     // This must happen before flex basis calculation in create_flex_lines
     apply_constraints_to_flex_items(flex_layout);
 
@@ -1469,28 +1445,6 @@ void layout_flex_container(LayoutContext* lycon, ViewBlock* container, bool reso
     }
 
 }
-// Sort flex items by CSS order property
-static void sort_flex_items_by_order(View** items, int count) {
-    if (!items || count <= 1) return;
-
-    for (int i = 1; i < count; ++i) {
-        ViewElement* key = lam::view_as_element(items[i]);
-        int key_order = layout_item_order(key);
-        int j = i - 1;
-        ViewElement* item_j = lam::view_as_element(items[j]);
-        int item_j_order = layout_item_order(item_j);
-        while (j >= 0 && item_j_order > key_order) {
-            items[j + 1] = items[j];
-            j--;
-            if (j >= 0) {
-                item_j = lam::view_as_element(items[j]);
-                item_j_order = layout_item_order(item_j);
-            }
-        }
-        items[j + 1] = key;
-    }
-
-}
 // Helper: Check if a child should be skipped as a flex item
 static bool should_skip_flex_item(ViewElement* item) {
     if (!item) return true;
@@ -1500,11 +1454,6 @@ static bool should_skip_flex_item(ViewElement* item) {
         ? layout_block_is_skipped_container_item(block)
         : layout_display_is_none(item->display) ||
           (item->in_line && item->inl()->visibility == VIS_HIDDEN);
-}
-
-// Helper: Ensure the exact scratch-sized flex item array is not overrun.
-static bool ensure_flex_items_capacity(FlexContainerLayout* flex, int required) {
-    return flex && required >= 0 && required <= flex->allocated_items;
 }
 
 static void flex_reresolve_minmax_percentage(ViewElement* item, bool horizontal,
@@ -1553,17 +1502,13 @@ static void flex_apply_explicit_axis_size(ViewElement* item, bool horizontal) {
     layout_axis_set_size(item, horizontal ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y, target);
 }
 
-int collect_flex_item_nodes(LayoutContext* lycon, ViewBlock* container,
-                            DomNode** nodes, int capacity, DomElement* rendered_legend) {
+bool collect_flex_item_nodes(LayoutContext* lycon, ViewBlock* container,
+                            LayoutFlattenedItems* result, ScratchScope* scope, DomElement* rendered_legend) {
     LayoutFlattenedItemPolicy policy = {};
-    policy.include_text = layout_collect_flattened_text_item;
+    policy.text = LayoutFlattenedText::Participating;
     policy.skipped_element = lam::up(rendered_legend);
     policy.initialize_contents = true;
-    // Flattening does not change a DOM child's cascade parent. Preserve its
-    // current style so equivalent flex measurements can reuse its contribution.
-    policy.reset_styles_resolved = false;
-    return layout_collect_flattened_item_nodes(
-        lycon, container, nodes, capacity, &policy);
+    return layout_collect_flattened_items(lycon, container, policy, result, scope);
 }
 
 IntrinsicSizes flex_measure_intrinsic_item_widths(
@@ -1578,14 +1523,11 @@ IntrinsicSizes flex_measure_intrinsic_item_widths(
     LayoutViewScope view_scope(lycon);
     radiant::LayoutRunModeScope run_mode_scope(lycon, radiant::RunMode::ComputeSize);
     FontBox container_font = lycon->font;
-    int capacity = layout_count_flattened_item_nodes(container, true);
-    if (capacity <= 0) return sizes;
     ScratchScope scope(&lycon->scratch);
-    DomNode** nodes = scope.array_zero<DomNode*>((size_t)capacity);
-    if (!nodes) return sizes;
-
-    int node_count = collect_flex_item_nodes(
-        lycon, container, nodes, capacity, nullptr);
+    LayoutFlattenedItems projected = {};
+    if (!collect_flex_item_nodes(lycon, container, &projected, &scope)) return sizes;
+    DomNode** nodes = projected.nodes.get();
+    int node_count = projected.count;
     lycon->font = container_font;
     lycon->view = lam::up(static_cast<View*>(container));
     auto accumulate_item = [&](const IntrinsicSizes& contribution) {
@@ -1653,7 +1595,7 @@ IntrinsicSizes flex_measure_intrinsic_item_widths(
 int collect_and_prepare_flex_items(LayoutContext* lycon,
                                     FlexContainerLayout* flex_layout,
                                     ViewBlock* container) {
-    if (!lycon || !flex_layout || !container) return 0;
+    if (!lycon || !flex_layout || !container) return -1;
 
     radiant::LayoutProfileScope profile(lycon, radiant::LAYOUT_PROFILE_FLEX_PREPARE, container);
     log_enter();
@@ -1673,12 +1615,28 @@ int collect_and_prepare_flex_items(LayoutContext* lycon,
     LayoutContainingBlockScope flex_parent_height_scope(
         lycon, LAYOUT_AXIS_Y, container_content_height);
 
-    DomNode** flex_nodes = flex_layout->allocated_items > 0
-        ? (DomNode**)scratch_calloc(&lycon->scratch,
-            (size_t)flex_layout->allocated_items * sizeof(DomNode*)) : nullptr;
-    int flex_node_count = flex_nodes
-        ? collect_flex_item_nodes(lycon, container, flex_nodes,
-                                  flex_layout->allocated_items, rendered_legend) : 0;
+    LayoutFlattenedItems projected = {};
+    if (!collect_flex_item_nodes(lycon, container, &projected, nullptr, rendered_legend)) {
+        log_error("layout_flex: unable to collect child boxes for %s", container->source_loc());
+        log_leave();
+        return -1;
+    }
+    DomNode** flex_nodes = projected.nodes.get();
+    int flex_node_count = projected.count;
+    // each projected node contributes at most one item, and each line needs an item.
+    if (flex_node_count > 0) {
+        size_t capacity = (size_t)flex_node_count;
+        flex_layout->flex_items = lam::own_arr(static_cast<View**>(scratch_calloc(&lycon->scratch,
+            capacity * sizeof(View*))));
+        flex_layout->lines = lam::own_arr(static_cast<FlexLineInfo*>(scratch_calloc(&lycon->scratch,
+            capacity * sizeof(FlexLineInfo))));
+        if (!flex_layout->flex_items || !flex_layout->lines) {
+            log_error("layout_flex: unable to allocate item and line slots for %s", container->source_loc());
+            log_leave();
+            return -1;
+        }
+        flex_layout->allocated_lines = flex_node_count;
+    }
     for (int node_index = 0; node_index < flex_node_count; node_index++) {
         DomNode* child = flex_nodes[node_index];
         // CSS Flexbox §4 creates anonymous items for participating text; flattened
@@ -1710,8 +1668,7 @@ int collect_and_prepare_flex_items(LayoutContext* lycon,
                 ViewElement* anonymous_item = create_anonymous_flex_text_item(
                     lycon, nullptr, container, child->as_text(), preserve_leading_space,
                     preserve_trailing_space, text_is_whitespace);
-                if (anonymous_item && ensure_flex_items_capacity(
-                        flex_layout, item_count + 1)) {
+                if (anonymous_item) {
                     flex_layout->flex_items[item_count++] = anonymous_item;
                 }
             } else {
@@ -1833,9 +1790,6 @@ int collect_and_prepare_flex_items(LayoutContext* lycon,
             }
         }
 
-        if (!ensure_flex_items_capacity(flex_layout, item_count + 1)) {
-            break;
-        }
         flex_layout->flex_items[item_count] = child;
 
         item_count++;
@@ -2717,7 +2671,7 @@ static bool flex_line_has_empty_multicol_baseline(ViewElement* item) {
     return false;
 }
 
-float calculate_item_baseline(ViewElement* item) {
+static float calculate_item_baseline(ViewElement* item) {
     if (!item) return 0;
 
     float margin_top = layout_axis_margin_start(item ? item->bound : nullptr, LAYOUT_AXIS_Y);
@@ -4087,7 +4041,7 @@ static void determine_hypothetical_cross_sizes(LayoutContext* lycon, FlexContain
                         static_cast<DomNode*>(text_node), text, text_node->length);
                     TextIntrinsicWidths text_widths = layout_measure_text_intrinsic_widths(
                         lycon, run.text, run.length,
-                        get_text_transform_from_node(text_node->parent), CSS_VALUE_NONE,
+                        layout_text_transform(text_node->parent), CSS_VALUE_NONE,
                         item->blk->white_space, item->blk->rare().overflow_wrap,
                         item->blk->rare().word_break);
                     if (text_widths.max_content > item_content_width &&
@@ -4095,7 +4049,7 @@ static void determine_hypothetical_cross_sizes(LayoutContext* lycon, FlexContain
                         float line_height = item->fi->intrinsic_height.max_content;
                         float wrapped_height = compute_text_height_at_width(
                             lycon, run.text, run.length, item_content_width,
-                            line_height, get_text_transform_from_node(text_node->parent));
+                            line_height, layout_text_transform(text_node->parent));
                         if (wrapped_height > measured_height) measured_height = wrapped_height;
                     }
                 }

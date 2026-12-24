@@ -24,11 +24,10 @@ LayoutTextRun flex_measure_prepare_text_run(DomNode* text_node, const char* text
 static TextIntrinsicWidths flex_measure_text_widths(LayoutContext* lycon,
                                                      DomNode* node,
                                                      const LayoutTextRun& run) {
-    CssEnum overflow_wrap, word_break;
-    layout_resolve_inherited_text_wrap(lycon, node, &overflow_wrap, &word_break);
+    LayoutTextBreakStyle style = layout_text_break_style(lycon, node);
     return measure_text_intrinsic_widths(lycon, run.text, run.length,
-        layout_inherited_text_transform(node), CSS_VALUE_NONE,
-        get_white_space_value(node), overflow_wrap, word_break);
+        layout_text_transform(node), CSS_VALUE_NONE,
+        get_white_space_value(node), style.overflow_wrap, style.word_break, style.line_break);
 }
 
 static void flex_store_intrinsic_sizes(ViewElement* item, FlexContainerLayout* flex_layout,
@@ -234,11 +233,8 @@ static bool flex_break_has_block_siblings(ViewElement* item) {
 float flex_measure_intrinsic_max_height(LayoutContext* lycon, DomNode* node, float width,
                                         float percentage_containing_width, bool width_is_used_size) {
     if (!lycon || !node) return 0.0f;
-    ViewBlock* block = node->is_element() ? lam::view_as_block(node->as_element()) : NULL;
-    if (!block) return calculate_max_content_height(lycon, node, width, false, width_is_used_size);
-
-    // The intrinsic query re-resolves style, so percentages must retain the
-    // flex container's definite cross-size instead of the outer block width.
+    // projected items can be measured before they have a block view. Resolve
+    // their percentages against the flex parent even on that first query.
     LayoutContainingBlockScope percentage_parent_scope(
         lycon, LAYOUT_AXIS_X, percentage_containing_width,
         percentage_containing_width > 0.0f);
@@ -1051,7 +1047,7 @@ void calculate_item_intrinsic_sizes(ViewElement* item, FlexContainerLayout* flex
                 // before measuring so collapsed trailing spaces do not inflate intrinsic width.
                 LayoutTextRun run = flex_measure_prepare_text_run(child, text, len);
                 // Look up the inherited text-transform before measuring text widths.
-                CssEnum text_transform = layout_inherited_text_transform(item);
+                CssEnum text_transform = layout_text_transform(item);
                 // Use accurate backend font measurement
                 TextIntrinsicWidths widths = flex_measure_text_widths(lycon, child, run);
                 min_width = widths.min_content;
@@ -1181,19 +1177,9 @@ void calculate_item_intrinsic_sizes(ViewElement* item, FlexContainerLayout* flex
                 layout_block_has_automatic_size(item_block, true) ||
                 layout_axis_size_is_percentage(item_block, true));
             ScratchScope child_scope(lycon ? &lycon->scratch : nullptr);
-            int node_count = 0;
-            DomNode** nodes = nullptr;
-            if (lycon) {
-                int capacity = layout_count_flattened_item_nodes(item, true);
-                if (capacity > 0) {
-                    nodes = child_scope.array_zero<DomNode*>((size_t)capacity);
-                    if (!nodes) return;
-                    // intrinsic contributions use the same flattened boxes as final flex collection.
-                    node_count = collect_flex_item_nodes(
-                        lycon, item_block, nodes, capacity, nullptr);
-                }
-            }
-            DomNode* c = nodes ? (node_count > 0 ? nodes[0] : nullptr) : child;
+            LayoutFlattenedItems projected = {};
+            if (lycon && !collect_flex_item_nodes(lycon, item_block, &projected, &child_scope)) return;
+            DomNode* c = lycon ? (projected.count > 0 ? projected.nodes[0] : nullptr) : child;
             // Set up parent context with item's height so children with percentage heights
             // and aspect-ratio can compute their intrinsic width
             float item_height = -1.0f;
@@ -1206,8 +1192,8 @@ void calculate_item_intrinsic_sizes(ViewElement* item, FlexContainerLayout* flex
             LayoutContainingBlockScope item_height_scope(
                 lycon, LAYOUT_AXIS_Y, item_height);
 
-            for (int index = 0; c; c = nodes
-                    ? (++index < node_count ? nodes[index] : nullptr) : c->next_sibling) {
+            for (int index = 0; c; c = lycon
+                    ? (++index < projected.count ? projected.nodes[index] : nullptr) : c->next_sibling) {
                 if (layout_text_node_has_content(c)) {
                     size_t text_len;
                     const char* text = (const char*)c->text_data(&text_len);

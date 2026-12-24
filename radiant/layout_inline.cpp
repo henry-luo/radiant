@@ -687,8 +687,7 @@ static bool ruby_annotation_is_outside_base_bounds(ViewSpan* span, View* child) 
 bool layout_ruby_annotation_node(DomNode* node) {
     if (!node || !node->is_element()) return false;
     // CSS Ruby 1 §2.1 assigns roles through computed display, including author overrides of rt.
-    CssEnum role = layout_resolved_display(node).inner;
-    return role == CSS_VALUE_RUBY_TEXT || role == CSS_VALUE_RUBY_TEXT_CONTAINER;
+    return layout_ruby_annotation_role(layout_resolved_display(node).inner);
 }
 
 bool layout_ruby_annotation_outside_scope(DomNode* node, DomElement* scope) {
@@ -709,17 +708,14 @@ bool layout_text_collapses_segment_breaks(DomNode* node) {
         layout_ruby_annotation_content(node);
 }
 
-static bool ruby_annotation_display_is_misparented(DomNode* node,
-                                                   DisplayValue display) {
-    if (!node || !node->is_element() ||
-        (display.inner != CSS_VALUE_RUBY_TEXT &&
-         display.inner != CSS_VALUE_RUBY_TEXT_CONTAINER)) {
-        return false;
-    }
-    if (!node->parent || !node->parent->is_element()) return true;
-    DisplayValue parent_display = layout_resolved_display(node->parent);
-    return parent_display.inner != CSS_VALUE_RUBY &&
-        parent_display.inner != CSS_VALUE_RUBY_TEXT_CONTAINER;
+bool layout_ruby_has_annotation_parent(DomNode* node) {
+    if (!node || !node->parent || !node->parent->is_element()) return false;
+    CssEnum parent_role = layout_resolved_display(node->parent).inner;
+    return parent_role == CSS_VALUE_RUBY || parent_role == CSS_VALUE_RUBY_TEXT_CONTAINER;
+}
+
+static bool ruby_annotation_display_is_misparented(DomNode* node, DisplayValue display) {
+    return layout_ruby_annotation_role(display.inner) && !layout_ruby_has_annotation_parent(node);
 }
 
 static void contribute_misparented_ruby_annotation_line_height(

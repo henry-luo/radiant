@@ -1935,18 +1935,6 @@ float layout_document_missing_glyph_advance(FontHandle* handle, uint32_t codepoi
         (raster_scale > 0.0f ? raster_scale : 1.0f);
 }
 
-void layout_resolve_inherited_text_wrap(LayoutContext* context, DomNode* node,
-                                        CssEnum* overflow_wrap, CssEnum* word_break) {
-    // inherited properties resolve independently; an unrelated default field cannot stop the other lookup.
-    CssEnum word = get_inherited_text_enum(context, CSS_PROPERTY_WORD_BREAK,
-        &BlockPropExt::word_break, CSS_VALUE_NORMAL, node);
-    CssEnum overflow = get_inherited_text_enum(context, CSS_PROPERTY_OVERFLOW_WRAP,
-        &BlockPropExt::overflow_wrap, CSS_VALUE_NORMAL, node);
-    if (word == CSS_VALUE_BREAK_WORD) overflow = CSS_VALUE_ANYWHERE;
-    if (word_break) *word_break = word;
-    if (overflow_wrap) *overflow_wrap = overflow;
-}
-
 float layout_measure_utf8_text_width(FontHandle* handle, FontProp* style,
                                      const char* text, size_t byte_length,
                                      float raster_scale) {
@@ -2044,26 +2032,6 @@ LayoutTextRun layout_prepare_text_run(const char* text, size_t length,
     run.text = lam::up(buffer);
     run.length = trimmed_length;
     return run;
-}
-
-CssEnum layout_inherited_text_transform(DomNode* start) {
-    for (DomNode* node = start; node; node = node->parent) {
-        if (!node->is_element()) continue;
-        DomElement* elem = node->as_element();
-        ViewBlock* view = lam::view_as_block(elem);
-        if (view && view->blk && view->block_mut()->text_transform != 0 &&
-            view->block()->text_transform != CSS_VALUE_INHERIT) {
-            return view->block()->text_transform;
-        }
-        if (!elem->specified_style) continue;
-        CssDeclaration* decl = style_tree_get_declaration(
-            elem->specified_style, CSS_PROPERTY_TEXT_TRANSFORM);
-        if (decl && decl->value && decl->value->type == CSS_VALUE_TYPE_KEYWORD) {
-            CssEnum value = decl->value->data.keyword;
-            if (value != CSS_VALUE_INHERIT && value != CSS_VALUE_NONE) return value;
-        }
-    }
-    return CSS_VALUE_NONE;
 }
 
 bool layout_text_combine_upright_applies(DomNode* text_node) {
@@ -3239,13 +3207,14 @@ bool layout_inline_span_has_content_on_line(View* view, int line_number) {
     }
     if (view->view_type == RDT_VIEW_INLINE) {
         ViewSpan* span = lam::view_require<RDT_VIEW_INLINE>(view);
-        if (!span->first_child) return true;
+        bool has_flow_child = false;
         for (View* child = span->first_child; child; child = child->next()) {
-            if (layout_inline_span_has_content_on_line(child, line_number)) {
-                return true;
-            }
+            if (layout_view_is_out_of_flow(child)) continue;
+            has_flow_child = true;
+            if (layout_inline_span_has_content_on_line(child, line_number)) return true;
         }
-        return false;
+        // an empty inline still owns its font strut when all descendants are positioned.
+        return !has_flow_child && span->inline_line_number == line_number;
     }
     if (view->view_type == RDT_VIEW_BR || view->view_type == RDT_VIEW_MARKER) {
         return true;
@@ -3573,12 +3542,7 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
             // not be realigned against a later line box.
             return;
         }
-        if (layout_ruby_annotation_node(span) && span->parent && span->parent->is_element()) {
-            CssEnum parent_role = layout_resolved_display(span->parent).inner;
-            // a shared annotation level must not realign a column already placed in its independent line.
-            if ((parent_role == CSS_VALUE_RUBY || parent_role == CSS_VALUE_RUBY_TEXT_CONTAINER) &&
-                    !layout_ruby_active_annotation(lycon, span)) return;
-        }
+        if (layout_ruby_annotation_outside_line(lycon, span)) return;
         span_vertical_align(lycon, span);
         // CSS 2.1 §10.8.1: After vertical alignment adjusts children's positions,
         struct FontHandle* span_fh = span->font ? span->fontp()->font_handle : font_box_handle(&lycon->font);
@@ -3745,6 +3709,13 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
         }
         if (span->display.inner == CSS_VALUE_RUBY) {
             layout_ruby_align_annotations_after_line(lycon, span);
+        }
+        // CSS Position 3 §4.1 uses the first fragment's aligned origin, after leading.
+        if (span->position && span->inline_line_number == lycon->block.line_number &&
+            !span_is_multi_line && !span->has_split_inline_fragment_union() &&
+            span->has_fragment_union(FRAGMENT_UNION_INLINE_CB)) {
+            FragmentUnion* origin = span->ensure_fragment_union(FRAGMENT_UNION_INLINE_CB);
+            origin->min_y = origin->max_y = span->y;
         }
     }
 }

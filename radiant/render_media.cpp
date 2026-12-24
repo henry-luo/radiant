@@ -200,7 +200,7 @@ char* render_media_alternative_glyph_run(ViewBlock* view, const Rect& content_re
     TextRect source = {};
     source.length = (int)length; // INT_CAST_OK: bounded alternative-text UTF-8 byte length.
     lam::Temp<char> content(render_text_create_export_segment((const unsigned char*)alternative,
-        &source, get_element_text_transform(view->as_element()), false, get_white_space_value(view)));
+        &source, layout_text_transform(view->as_element(), TextTransformSource::Declarations), false, get_white_space_value(view)));
     if (!render_text_init_glyph_run(run, font, color, content.get())) return nullptr;
     run->orientation = layout_text_orientation_policy(view);
     bool vertical = text_orientation_is_vertical(run->orientation);

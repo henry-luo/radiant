@@ -441,12 +441,6 @@ static float multicol_text_box_trim_fragmented_flow_height(
     float initial_fragment_offset
 );
 
-// Forward declarations for layout functions
-void layout_flow_node(LayoutContext* lycon, DomNode* node);
-void line_break(LayoutContext* lycon);
-void finalize_block_flow(LayoutContext* lycon, ViewBlock* block, CssEnum outer_display);
-void prescan_and_layout_floats(LayoutContext* lycon, DomNode* first_child, ViewBlock* block);
-
 static float multicol_content_box_limit(ViewBlock* block, LayoutAxis axis,
                                         bool allow_column_height) {
     if (!block) return -1.0f;
@@ -7631,8 +7625,7 @@ static void multicol_distribute_flow_group(
             cursor->block_offset + flow_height > target_height + 0.5f &&
             can_advance_fragment;
         if (can_fragment && cursor->block_offset > 0.0f && can_advance_fragment) {
-            int orphans = container->blk && container->block()->rare().orphans > 0
-                ? container->block()->rare().orphans : 2;
+            int orphans = LayoutFragmentLineLimits(container).orphans;
             int line_count = 0;
             float line_advance = 0.0f;
             if (multicol_inline_line_metrics(
@@ -9619,8 +9612,7 @@ static float multicol_project_mixed_direct_inline_content(
     float start_offset = first_line_box_y - start_fragment * target_height;
     if (start_offset < 0.0f) start_offset = 0.0f;
 
-    int orphans = block->blk && block->block()->rare().orphans > 0 ? block->block()->rare().orphans : 2;
-    int widows = block->blk && block->block()->rare().widows > 0 ? block->block()->rare().widows : 2;
+    const auto [orphans, widows] = LayoutFragmentLineLimits(block);
     int first_fragment_fit = multicol_lines_that_fit_fragment(
         target_height - start_offset, line_advance, visual_height, normal_line_offset);
     bool broke_before_run = false;
@@ -10265,6 +10257,7 @@ static float multicol_balanced_target_search(
     }
     if (upper < lower) upper = lower;
 
+    const LayoutFragmentLineLimits limits(block);
     float best = upper;
     for (int step = 0; step < 12; step++) {
         // rounding below a fractional minimum creates a spurious continuation.
@@ -10276,9 +10269,7 @@ static float multicol_balanced_target_search(
             item_heights, item_can_fragment, break_before, break_after, item_count,
             column_count, mid,
             item_content_heights, item_margin_before, item_margin_after,
-            item_line_advances,
-            block->blk && block->block()->rare().orphans > 0
-                ? block->block()->rare().orphans : 2);
+            item_line_advances, limits.orphans);
         if (fragments <= column_count) {
             best = mid;
             upper = mid;
@@ -11603,8 +11594,8 @@ void layout_multicol_content(LayoutContext* lycon, ViewBlock* block) {
         bool overflow_columns = completed_lines && multicol_allows_overflow_columns(block);
         float row_gap = multicol_row_gap(block);
         if (row_gap < 0.0f) row_gap = 0.0f;
-        int orphans = block->blk && block->block()->rare().orphans > 0 ? block->block()->rare().orphans : 2;
-        int widows = block->blk && block->block()->rare().widows > 0 ? block->block()->rare().widows : 2;
+        const LayoutFragmentLineLimits limits(block);
+        int orphans = limits.orphans, widows = limits.widows;
         auto can_fit_orphans = [&](int first, float available) {
             if (!completed_lines) return true;
             int last = min(first + orphans, line_count) - 1;

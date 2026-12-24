@@ -407,6 +407,212 @@ protected:
     }
 };
 
+TEST_F(DynamicLayoutTest, RubyAnnotationDefaultsFollowTheHtmlParent) {
+    load("<!doctype html><body style='font-size:24px'>"
+         "<ruby id='container'>B<rt id='reading'>A</rt></ruby>"
+         "<div id='other'><rt id='standalone'>A</rt></div>"
+         "<ruby>B<rt id='override' style='font-size:15px'>A</rt></ruby>"
+         "<div><span id='custom' style='display:ruby-text'>A</span></div>"
+         "<div id='block' style='display:block ruby'>B</div>");
+    for (const char* id : {"reading", "standalone", "override", "custom"}) {
+        DomElement* node = element(id);
+        ASSERT_NE(node, nullptr) << id;
+        ASSERT_NE(node->fontp(), nullptr) << id;
+        EXPECT_EQ(layout_resolved_display(node).inner,
+            node == element("standalone") ? CSS_VALUE_FLOW : CSS_VALUE_RUBY_TEXT) << id;
+    }
+    struct DisplayCase { const char* id; const char* display; } displays[] = {
+        {"container", "ruby"}, {"block", "block ruby"}, {"standalone", "inline"},
+        {"reading", "ruby-text"}, {"custom", "ruby-text"}
+    };
+    for (const DisplayCase& entry : displays) {
+        char value[32];
+        ASSERT_TRUE(css_prop_serialize_computed(element(entry.id), CSS_PROPERTY_DISPLAY, 0, value, sizeof(value)));
+        EXPECT_STREQ(value, entry.display) << entry.id;
+    }
+    EXPECT_FLOAT_EQ(element("reading")->fontp()->font_size, 12.0f);
+    EXPECT_FLOAT_EQ(element("standalone")->fontp()->font_size, 24.0f);
+    EXPECT_FLOAT_EQ(element("override")->fontp()->font_size, 15.0f);
+    EXPECT_FLOAT_EQ(element("custom")->fontp()->font_size, 24.0f);
+
+    DomElement* reading = element("reading");
+    for (const char* parent : {"other", "container"}) {
+        ASSERT_TRUE(reading->parent->as_element()->remove_child(reading));
+        ASSERT_TRUE(element(parent)->append_child(reading));
+        radiant_recascade_document(document);
+        layout_html_doc(&ui, document, false);
+        bool paired = reading->parent == element("container");
+        EXPECT_EQ(layout_resolved_display(reading).inner, paired ? CSS_VALUE_RUBY_TEXT : CSS_VALUE_FLOW);
+        EXPECT_FLOAT_EQ(reading->fontp()->font_size, paired ? 12.0f : 24.0f);
+    }
+}
+
+TEST_F(DynamicLayoutTest, PositionedEmptyInlineUsesAlignedFirstFragment) {
+    load("<!doctype html><style>@font-face{font-family:Ahem;src:url('../test/layout/data/font/Ahem.ttf')}"
+         "body{margin:0;font:20px/3 Ahem}.anchor{position:relative}"
+         "i{position:absolute;left:0;top:-1em}</style><body id='body'>"
+         "<div>X<span class='anchor' id='plain'><i id='child'>X</i></span></div>"
+         "<div>X<ruby class='anchor' id='ruby'><span><i id='nested'>X</i></span></ruby></div>");
+    DomElement* body = element("body");
+    ASSERT_NE(body, nullptr);
+    struct Line { const char* style; float y; } lines[] = {
+        {"line-height:3", 20.0f}, {"line-height:1", 0.0f}, {"line-height:3", 20.0f}
+    };
+    struct Pair { const char* child; const char* anchor; } pairs[] = {
+        {"child", "plain"}, {"nested", "ruby"}
+    };
+    for (const Line& line : lines) {
+        ASSERT_TRUE(body->set_attribute("style", line.style));
+        radiant_recascade_document(document);
+        layout_html_doc(&ui, document, false);
+        for (const Pair& pair : pairs) {
+            DomElement* child = element(pair.child);
+            DomElement* anchor = element(pair.anchor);
+            ASSERT_NE(child, nullptr);
+            ASSERT_NE(anchor, nullptr);
+            float x = 0.0f, y = 0.0f;
+            view_get_layout_position(child, nullptr, &x, &y);
+            EXPECT_FLOAT_EQ(anchor->y, line.y) << pair.anchor;
+            EXPECT_FLOAT_EQ(x, 20.0f);
+            EXPECT_FLOAT_EQ(y, anchor->parent->y + anchor->y - 20.0f) << pair.child;
+        }
+    }
+}
+
+TEST_F(DynamicLayoutTest, EmptyNestedIsolateKeepsItsParagraphOrigin) {
+    load("<!doctype html><style>body{margin:0;font:20px/2 sans-serif}"
+         "span{unicode-bidi:isolate}rbc{display:ruby-base-container}</style>"
+         "<div>prefix<ruby id='outer'><rbc id='inner'></rbc></ruby>X</div>"
+         "<div>prefix<span id='plain'><span id='empty'></span></span>X</div>");
+    for (bool retained : {false, true}) {
+        layout_html_doc(&ui, document, retained);
+        EXPECT_GT(element("outer")->x, 0.0f);
+        EXPECT_FLOAT_EQ(element("inner")->x, element("outer")->x);
+        EXPECT_FLOAT_EQ(element("inner")->width, 0.0f);
+        EXPECT_GT(element("plain")->x, 0.0f);
+        EXPECT_FLOAT_EQ(element("empty")->x, element("plain")->x);
+        EXPECT_FLOAT_EQ(element("empty")->width, 0.0f);
+    }
+}
+
+TEST_F(DynamicLayoutTest, RubyCollapsedReadingKeepsItsColumnOriginAcrossRelayout) {
+    load("<!doctype html><style>body{margin:0;font:24px/3 sans-serif}b{display:ruby-base}</style>"
+         "<div>prefix<ruby><b>AB</b><b id='base'>C</b><rt>x</rt>"
+         "<rt id='reading' style='visibility:collapse'>long reading</rt></ruby></div>"
+         "<div><ruby><b>AB</b><rt id='same'>AB</rt></ruby></div>");
+    DomElement* base = element("base");
+    DomElement* reading = element("reading");
+    DomElement* same = element("same");
+    ASSERT_NE(base, nullptr);
+    ASSERT_NE(reading, nullptr);
+    ASSERT_NE(same, nullptr);
+    for (bool collapsed : {true, false, true}) {
+        ASSERT_TRUE(reading->set_attribute("style", collapsed ? "visibility:collapse" : "visibility:visible"));
+        radiant_recascade_document(document);
+        layout_html_doc(&ui, document, false);
+        EXPECT_TRUE(same->ruby_annotation_hidden);
+        EXPECT_FLOAT_EQ(same->width, 0.0f);
+        EXPECT_FLOAT_EQ(same->height, 0.0f);
+        EXPECT_EQ(view_visibility_is_hidden(reading->first_child), collapsed);
+        EXPECT_TRUE(reading->is_inline());
+        EXPECT_GT(base->x, 0.0f);
+        EXPECT_FLOAT_EQ(reading->x, base->x);
+        if (collapsed) {
+            EXPECT_FLOAT_EQ(reading->width, 0.0f);
+            EXPECT_FLOAT_EQ(reading->height, 0.0f);
+            EXPECT_GE(reading->y, base->y);
+        } else {
+            EXPECT_GT(reading->width, 0.0f);
+            EXPECT_GT(reading->height, 0.0f);
+            EXPECT_LT(reading->y, base->y);
+        }
+    }
+}
+
+TEST_F(DynamicLayoutTest, RubyInterAnnotationSpaceBelongsToTheReadingLine) {
+    load("<!doctype html><style>@font-face{font-family:Ahem;src:url('../test/layout/data/font/Ahem.ttf')}"
+         "body{margin:0;font:20px/3 Ahem}</style>"
+         "<div><ruby id='spaced'>AB<rt id='first'>x</rt>  <rt id='last'>y</rt></ruby></div>"
+         "<div><ruby id='joined'>AB<rt>x</rt><rt>y</rt></ruby></div>");
+    for (bool retained : {false, true}) {
+        layout_html_doc(&ui, document, retained);
+        DomElement* first = element("first");
+        DomElement* last = element("last");
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(last, nullptr);
+        // the inter-annotation whitespace inherits the ruby font, and collapses once.
+        EXPECT_FLOAT_EQ(last->x - (first->x + first->width), 20.0f);
+        EXPECT_FLOAT_EQ(element("spaced")->width - element("joined")->width, 20.0f);
+        EXPECT_FLOAT_EQ(last->y, first->y);
+    }
+}
+
+TEST_F(DynamicLayoutTest, RubyTrimmedReadingDoesNotAcquireTheBaseLineStrut) {
+    load("<!doctype html><style>body{margin:0;font:24px/3 sans-serif}</style>"
+         "<div><ruby><span id='base'>AB</span><rt id='blank'></rt></ruby></div>"
+         "<div><ruby>AB<rt id='first'>x</rt><rt id='middle'><span id='space'> </span></rt>"
+         "<rt id='last'>y</rt></ruby></div>"
+         "<div><ruby>AB<rt id='decorated' style='padding:0 2px'></rt></ruby></div>");
+    for (bool retained : {false, true}) {
+        layout_html_doc(&ui, document, retained);
+        DomElement* blank = element("blank");
+        ASSERT_NE(blank, nullptr);
+        EXPECT_FLOAT_EQ(blank->width, element("base")->width);
+        EXPECT_FLOAT_EQ(blank->height, 0.0f);
+        EXPECT_GT(element("decorated")->height, 0.0f);
+        DomElement* middle = element("middle");
+        ASSERT_NE(middle, nullptr);
+        EXPECT_FALSE(middle->ruby_annotation_hidden);
+        EXPECT_FLOAT_EQ(middle->height, 0.0f);
+        EXPECT_FLOAT_EQ(element("space")->height, 0.0f);
+        EXPECT_FLOAT_EQ(middle->y, element("space")->y);
+        EXPECT_GT(middle->y, element("first")->y);
+        EXPECT_FLOAT_EQ(element("first")->y, element("last")->y);
+    }
+}
+
+TEST_F(DynamicLayoutTest, RubyInlineLeadingAndBlockEnvelopesUseTheSameSourceFontBoxes) {
+    load("<!doctype html><style>body{margin:0;font:64px/3 'Times New Roman'}</style>"
+         "<div><ruby><span id='base'>XX</span><rt id='reading'>abc</rt></ruby></div>"
+         "<div><ruby style='display:block ruby'><span id='block-base'>XX</span>"
+         "<rt id='block-reading'>abc</rt></ruby></div>");
+    for (bool retained : {false, true}) {
+        layout_html_doc(&ui, document, retained);
+        DomElement* base = element("base");
+        DomElement* reading = element("reading");
+        DomElement* block_base = element("block-base");
+        DomElement* block_reading = element("block-reading");
+        ASSERT_NE(base, nullptr);
+        ASSERT_NE(reading, nullptr);
+        ASSERT_NE(block_base, nullptr);
+        ASSERT_NE(block_reading, nullptr);
+        EXPECT_FLOAT_EQ(base->height, block_base->height);
+        EXPECT_FLOAT_EQ(reading->height, block_reading->height);
+        EXPECT_FLOAT_EQ(block_reading->y + block_reading->height, block_base->y);
+        float overlap = reading->y + reading->height - base->y;
+        float leading = max(0.0f, base->height - 64.0f) + max(0.0f, reading->height - 32.0f);
+        EXPECT_GE(overlap, 0.0f);
+        EXPECT_LE(overlap, leading);
+        if (leading > 0.0f && get_os2_typo_metrics(base->fontp()->font_handle).valid)
+            EXPECT_GT(overlap, 0.0f);
+    }
+}
+
+TEST_F(DynamicLayoutTest, JustificationSharesCharacterGapsAcrossInlineRuns) {
+    EXPECT_EQ(count_justify_opportunities("仮 名", sizeof("仮 名") - 1), 2);
+    load("<!doctype html><style>body{margin:0;font:16px/1 sans-serif}"
+         "div{width:240px;text-align-last:justify}</style>"
+         "<div><span id='a'>仮</span><span id='b'>名</span><rt id='c'>が</rt><rt id='d'>な</rt></div>"
+         "<div style='text-justify:inter-word'><span id='left'>仮</span><span id='right'>名</span></div>");
+    float advance = (240.0f - element("d")->width) / 3.0f;
+    for (const char* id : {"a", "b", "c"}) {
+        EXPECT_NEAR(element(id)->width, advance, 0.1f) << id;
+    }
+    EXPECT_NEAR(element("d")->x, 3.0f * advance, 0.1f);
+    EXPECT_FLOAT_EQ(element("left")->width, element("right")->x);
+    EXPECT_LT(element("right")->x + element("right")->width, 240.0f);
+}
+
 TEST_F(DynamicLayoutTest, DefaultFocusOutlineAppliesToDialogWithoutTabindex) {
     load("<!doctype html><dialog id='dialog' open>Dialog</dialog>");
     DomElement* dialog = element("dialog");
@@ -1832,6 +2038,36 @@ TEST_F(DynamicLayoutTest, GridAbsoluteChildRetainsGridLineContainingBlock) {
     EXPECT_FLOAT_EQ(element("item")->y, 1.0f);
 }
 
+TEST_F(DynamicLayoutTest, GridProjectsDeferredGeneratedAndAuthoredChildren) {
+    // relevance styles defer generated boxes until the contents wrapper is visited.
+    load("<!doctype html><style>body{margin:0;content-visibility:visible}"
+         ".grid{display:grid;position:relative;grid-template-columns:40px 60px;grid-auto-rows:30px}"
+         ".contents{display:contents}.contents::before{content:'x';display:block;width:17px;height:12px}"
+         "#authored{width:24px;height:13px}#positioned{position:absolute;grid-column:2;grid-row:1;"
+         "top:3px;left:4px;width:10px;height:11px}</style>"
+         "<div class='grid'><span id='wrap' class='contents'><b id='authored'></b></span>"
+         "<span id='positioned'></span></div>"
+         "<div class='grid' id='only'><span id='emptied' class='contents'></span></div>");
+    ASSERT_NE(document, nullptr);
+    for (const char* id : {"wrap", "emptied"}) {
+        SCOPED_TRACE(id);
+        DomElement* wrapper = element(id);
+        ASSERT_NE(wrapper, nullptr);
+        ASSERT_NE(wrapper->pseudo_prop(), nullptr);
+        DomElement* before = wrapper->pseudo_prop()->before;
+        ASSERT_NE(before, nullptr);
+        EXPECT_FLOAT_EQ(before->x, 0.0f);
+        EXPECT_FLOAT_EQ(before->width, 17.0f);
+    }
+    ASSERT_NE(element("authored"), nullptr);
+    EXPECT_FLOAT_EQ(element("authored")->x, 40.0f);
+    ASSERT_NE(element("positioned"), nullptr);
+    EXPECT_FLOAT_EQ(element("positioned")->x, 44.0f);
+    EXPECT_FLOAT_EQ(element("positioned")->y, 3.0f);
+    ASSERT_NE(element("only"), nullptr);
+    EXPECT_FLOAT_EQ(element("only")->height, 30.0f);
+}
+
 TEST_F(DynamicLayoutTest, OverflowingAtomicInlineFitsBeforeOutsideFloat) {
     load("<!doctype html><style>#wrap{width:600px;border:1px solid}"
          "#float{float:right;width:18%;height:160px}#narrow{width:80%}"
@@ -1984,6 +2220,87 @@ TEST_F(DynamicLayoutTest, GeneratedCountersKeepImagesAndTextInOrderAcrossReflow)
         EXPECT_STREQ(suffix->as_text()->text, reset_to_seven ? "label]" : "updated]");
         EXPECT_EQ(suffix->next_sibling, nullptr);
     }
+}
+
+TEST_F(DynamicLayoutTest, TableColumnOwnersFollowSpansAndRelayout) {
+    load("<!doctype html><style>table{border-collapse:collapse}td{padding:0;border:1px solid}</style>"
+         "<table id='table'><colgroup id='group'><col id='first' span='2'><col id='last'></colgroup>"
+         "<colgroup id='empty' span='2'></colgroup><tr><td rowspan='2'>a</td><td colspan='2'>b</td>"
+         "<td id='fourth'>c</td></tr><tr><td id='second'>d</td><td id='third'>e</td></tr></table>");
+    auto check = [&](const char* id, int index, const char* column, const char* group) {
+        SCOPED_TRACE(id);
+        auto* cell = lam::view_require<RDT_VIEW_TABLE_CELL>(element(id));
+        ASSERT_NE(cell->cell(), nullptr);
+        EXPECT_EQ(cell->cell()->col_index, index);
+        EXPECT_EQ(cell->cell()->column.get(), column ? element(column) : nullptr);
+        EXPECT_EQ(cell->cell()->column_group.get(), group ? element(group) : nullptr);
+    };
+    check("second", 1, "first", "group");
+    check("third", 2, "last", "group");
+    check("fourth", 3, nullptr, "empty");
+    ASSERT_TRUE(element("first")->set_attribute("span", "1"));
+    ASSERT_TRUE(element("table")->set_attribute("style", "width:200px;table-layout:fixed;border-collapse:separate"));
+    radiant_recascade_document(document);
+    layout_html_doc(&ui, document, false);
+    check("second", 1, "last", "group");
+    check("third", 2, nullptr, "empty");
+    check("fourth", 3, nullptr, "empty");
+}
+
+TEST_F(DynamicLayoutTest, FlexAndGridKeepTiedOrderAcrossContentsAndMutation) {
+    load("<!doctype html><style>body{margin:0}#parent{display:flex;width:120px;grid-template-columns:repeat(3,40px)}"
+         "#parent b{display:block;width:40px;height:24px;order:-2}#parent #late{order:3}"
+         "#parent input{position:absolute;top:5px;height:80px}span{display:contents}</style>"
+         "<div id='parent'><b id='late'></b><span><b id='a'></b><input><b id='b'></b></span></div>");
+    auto check_order = [&]() {
+        EXPECT_FLOAT_EQ(element("parent")->height, 24.0f);
+        EXPECT_FLOAT_EQ(element("a")->x, 0.0f);
+        EXPECT_FLOAT_EQ(element("b")->x, 40.0f);
+        EXPECT_FLOAT_EQ(element("late")->x, 80.0f);
+    };
+    check_order();
+    ASSERT_TRUE(element("parent")->set_attribute("style", "display:grid"));
+    radiant_recascade_document(document);
+    layout_html_doc(&ui, document, false);
+    check_order();
+    ASSERT_TRUE(element("late")->set_attribute("style", "order:-2"));
+    radiant_recascade_document(document);
+    layout_html_doc(&ui, document, false);
+    EXPECT_FLOAT_EQ(element("late")->x, 0.0f);
+    EXPECT_FLOAT_EQ(element("a")->x, 40.0f);
+    EXPECT_FLOAT_EQ(element("b")->x, 80.0f);
+}
+
+TEST_F(DynamicLayoutTest, ScalarControlMeasurementsPreservePublishedDescendants) {
+    load("<!doctype html><select id='select' size='4'><optgroup label='Letters'>"
+         "<option>A</option><option id='option' selected>Wide label</option></optgroup></select>"
+         "<svg id='svg' width='80' height='40'><foreignObject width='60' height='25'>"
+         "<div id='text'>hello</div></foreignObject></svg>");
+    LayoutContext context = {};
+    layout_init(&context, document, &ui);
+    auto check = [&](const char* id, const char* child_id, bool control) {
+        SCOPED_TRACE(id);
+        auto* block = lam::view_require_block(element(id));
+        auto* child = element(child_id);
+        ASSERT_NE(child, nullptr);
+        float x = child->x, y = child->y, width = child->width, height = child->height;
+        float used = block->height;
+        EXPECT_GT(height, 0.0f);
+        for (float available : {160.0f, 80.0f, 160.0f}) {
+            AvailableSpace space = AvailableSpace::make_width_definite(available);
+            IntrinsicSize size = control ? layout_measure_form_control(&context, block, space)
+                                         : layout_measure_replaced(&context, block, space);
+            EXPECT_GT(size.max_width, 0.0f);
+            EXPECT_EQ(block->height, used);
+            EXPECT_EQ(child->x, x);
+            EXPECT_EQ(child->y, y);
+            EXPECT_EQ(child->width, width);
+            EXPECT_EQ(child->height, height);
+        }
+    };
+    check("select", "option", true);
+    check("svg", "text", false);
+    layout_cleanup(&context);
 }
 
 TEST_F(DynamicLayoutTest, EmptyTableCellDoesNotRaiseTextBaselineToSpecifiedHeight) {
@@ -2535,6 +2852,29 @@ TEST_F(DynamicLayoutTest, NestedColumnIntrinsicHeightRetainsInlineForcedBreaks) 
         EXPECT_NEAR(element("heading")->height, 108.0f, 0.1f);
     }
     layout_cleanup(&context);
+}
+
+TEST_F(DynamicLayoutTest, TextBreaksAndTransformsInheritIndependently) {
+    load("<!doctype html><style>div{word-break:keep-all;text-transform:uppercase}"
+         "span{display:contents;overflow-wrap:anywhere}b{line-break:strict;text-transform:unset}"
+         "i{line-break:initial;overflow-wrap:normal;text-transform:none}</style>"
+         "<div><span><b id='outer'>abc<i id='inner'>def</i></b></span></div>");
+    LayoutContext context = {};
+    LayoutPassScope pass(&context, document, &ui);
+    DomNode* outer = element("outer")->first_child;
+    DomNode* inner = element("inner")->first_child;
+    LayoutTextBreakStyle inherited = layout_text_break_style(&context, outer);
+    EXPECT_EQ(inherited.word_break, CSS_VALUE_KEEP_ALL);
+    EXPECT_EQ(inherited.line_break, CSS_VALUE_STRICT);
+    EXPECT_TRUE(inherited.anywhere());
+    LayoutTextBreakStyle overridden = layout_text_break_style(&context, inner);
+    EXPECT_EQ(overridden.word_break, CSS_VALUE_KEEP_ALL);
+    EXPECT_EQ(overridden.line_break, CSS_VALUE_AUTO);
+    EXPECT_FALSE(overridden.anywhere());
+    for (auto source : {TextTransformSource::Declarations, TextTransformSource::UsedStyle}) {
+        EXPECT_EQ(layout_text_transform(outer, source), CSS_VALUE_UPPERCASE);
+        EXPECT_EQ(layout_text_transform(inner, source), CSS_VALUE_NONE);
+    }
 }
 
 TEST_F(DynamicLayoutTest, CenteredAutoColumnMeasuresFlattenedTextItemsBeforeAlignment) {

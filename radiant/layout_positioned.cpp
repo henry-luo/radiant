@@ -1643,10 +1643,14 @@ static void recalculate_right_positioned_x(ViewBlock* block, ViewBlock* cb) {
         margin_right - block->width;
 }
 static LayoutContainingBlock positioned_child_used_containing_block(
-        LayoutContext* lycon, ViewBlock* parent, ViewBlock* child, LayoutContainingBlock cb) {
+        LayoutContext* lycon, ViewBlock* parent, ViewBlock* child) {
     if (lycon && lycon->anchor_frame && lycon->anchor_frame->block == child &&
         lycon->anchor_frame->area) return lycon->anchor_frame->box;
     if (layout_is_top_layer_box(child->as_element())) return layout_initial_containing_block(lycon);
+    // the late horizontal replay runs after the active layout context is gone.
+    LayoutContainingBlock cb = lycon
+        ? layout_absolute_containing_block(lycon, parent, child->positionp()->position)
+        : layout_containing_block_for_view(parent);
     GridItemProp* gi = grid_item_prop(child);
     if (!parent || parent->display.inner != CSS_VALUE_GRID || !gi) return cb;
     AbsChildLayoutState* area = lycon ? lycon->abspos_grid_area.get() : nullptr;
@@ -1672,9 +1676,7 @@ static LayoutContainingBlock positioned_child_used_containing_block(
 void calculate_absolute_position(LayoutContext* lycon, ViewBlock* block, ViewBlock* containing_block,
     BlockContext* pa_block, Linebox* pa_line) {
 
-    LayoutContainingBlock cb = positioned_child_used_containing_block(lycon,
-        containing_block, block, layout_absolute_containing_block(
-            lycon, containing_block, block->positionp()->position));
+    LayoutContainingBlock cb = positioned_child_used_containing_block(lycon, containing_block, block);
     float cb_width = cb.padding_width;
     float cb_height = cb.padding_height;
     float border_offset_x = 0.0f;
@@ -2135,9 +2137,7 @@ void re_resolve_abs_children_vertical(LayoutContext* lycon,
     // Compute containing block's padding box height (CSS 2.1 §10.1)
     ViewBlock* child = containing_block->positionp()->first_abs_child;
     while (child) {
-        LayoutContainingBlock cb = positioned_child_used_containing_block(lycon,
-            containing_block, child, layout_absolute_containing_block(lycon,
-                containing_block, child->positionp()->position));
+        LayoutContainingBlock cb = positioned_child_used_containing_block(lycon, containing_block, child);
         float cb_height = cb.padding_height;
         float old_height = child->height;
         // calculated percentages need the final containing height just like bare percentages.
@@ -2247,8 +2247,7 @@ static void re_resolve_abs_children_horizontal(ViewBlock* containing_block) {
     for (ViewBlock* child = containing_block->positionp()->first_abs_child; child;
          child = child->position ? child->positionp()->next_abs_sibling : nullptr) {
         if (!child->blk || isnan(child->block()->given_width_percent)) continue;
-        LayoutContainingBlock cb = positioned_child_used_containing_block(nullptr,
-            containing_block, child, layout_containing_block_for_view(containing_block));
+        LayoutContainingBlock cb = positioned_child_used_containing_block(nullptr, containing_block, child);
         float cb_width = cb.padding_width;
         if (cb_width <= 0.0f) continue;
 
@@ -2289,6 +2288,318 @@ void re_resolve_abs_descendant_widths(View* root) {
     }
 }
 
+static void positioned_resolve_image_size(LayoutContext* lycon, ViewBlock* block, ViewBlock* cb, const LayoutContainingBlock& used_cb) {
+    if (block->tag() != MARKUP_NAME_IMG || !block->is_element()) return;
+    layout_ensure_replaced_image_surface(lycon, block, block->as_element());
+    // unloaded images keep the declared geometry resolved by the axis solver.
+    if (!block->embed || !block->embedp()->img) return;
+    ImageSurface* img = block->embedp()->img;
+    ReplacedIntrinsicFacts facts = {};
+    layout_replaced_image_facts(&facts, img,
+        layout_image_orientation_uses_from_image(block->as_element()),
+        layout_replaced_image_density(block));
+    float ratio = layout_used_preferred_aspect_ratio(block);
+    bool content_ratio = !layout_uses_border_box(block) || ratio <= 0.0f ||
+        layout_aspect_ratio_uses_content_box(block);
+    if (ratio <= 0.0f && facts.has_natural_aspect_ratio) ratio = facts.natural_aspect_ratio;
+    auto image_axis_size = [&](LayoutAxis axis) {
+        bool horizontal = layout_axis_is_horizontal(axis);
+        CssEnum type = layout_axis_given_type(block->blk, axis);
+        // intrinsic block sizes behave as auto, not as a provisional default object size.
+        bool intrinsic_block = !layout_axis_is_inline_for_block(block, axis) &&
+            (type == CSS_VALUE_MIN_CONTENT || type == CSS_VALUE_MAX_CONTENT);
+        return positioned_axis_is_auto(block, horizontal) || intrinsic_block
+            ? NAN : horizontal ? lycon->block.content_width : lycon->block.content_height;
+    };
+    ReplacedSizeConstraints constraints = layout_replaced_size_constraints(block,
+        image_axis_size(LAYOUT_AXIS_X), image_axis_size(LAYOUT_AXIS_Y),
+        ratio, content_ratio);
+    float content_width = 0.0f, content_height = 0.0f;
+    if (layout_replaced_content_size(&facts, &constraints, used_cb.padding_width,
+            &content_width, &content_height)) {
+        // natural ratio transfer uses content axes; border-box publication adds chrome once.
+        lycon->block.content_width = block->content_width = content_width;
+        lycon->block.content_height = block->content_height = content_height;
+        block->width = layout_border_size_from_content_box(block, content_width, true);
+        block->height = layout_border_size_from_content_box(block, content_height, false);
+        float offset_x = 0.0f, offset_y = 0.0f;
+        positioned_containing_block_offsets(lycon, block, cb, used_cb, &offset_x, &offset_y);
+        for (LayoutAxis axis : layout_axes()) {
+            bool horizontal = layout_axis_is_horizontal(axis);
+            float size = layout_used_css_size_from_border_box(
+                block, horizontal ? block->width : block->height, horizontal);
+            layout_store_given_axis(lycon, block, size, horizontal);
+            float available = horizontal ? used_cb.padding_width : used_cb.padding_height;
+            positioned_finalize_auto_margins(block, available, size, axis, true,
+                horizontal ? get_static_position_direction(cb) : TD_LTR);
+            positioned_set_axis_position(lycon, block, cb, horizontal ? offset_x : offset_y,
+                available, size, axis);
+        }
+        if (img->format == IMAGE_FORMAT_SVG)
+            img->max_render_width = max(content_width, img->max_render_width);
+    }
+}
+
+static void positioned_prepare_content(LayoutContext* lycon, ViewBlock* block,
+        bool vertical_writing_abs, bool is_intrinsic_width, bool is_intrinsic_height) {
+    // CSS 2.2 §9.4.1 establishes an independent formatting context.
+    lycon->block.is_bfc_root = true;
+    lycon->block.establishing_element = lam::up(block);
+    block_context_reset_floats(&lycon->block);
+    CssEnum width_type = layout_axis_given_type(block->blk, LAYOUT_AXIS_X);
+    if (is_intrinsic_width && width_type == CSS_VALUE_MAX_CONTENT) {
+        lycon->available_space = AvailableSpace::make_max_content();
+    } else if (is_intrinsic_width && width_type == CSS_VALUE_MIN_CONTENT) {
+        lycon->available_space = AvailableSpace::make_min_content();
+    } else if (is_intrinsic_width || is_intrinsic_height) {
+        // a resolved inset width replaces the parent's speculative measurement mode.
+        lycon->available_space.width = AvailableSize::make_definite(lycon->block.content_width);
+    }
+    if (vertical_writing_abs && block->blk) {
+        block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::vertical_geometry_published, false);
+    }
+    if (vertical_writing_abs) {
+        // CSS Writing Modes: the absolute block's logical inline size is its
+        // physical height; using physical width here prevents inline wrapping.
+        float physical_content_width = lycon->block.content_width;
+        float physical_content_height = lycon->block.content_height;
+        lycon->block.content_width = lycon->block.content_height;
+        lycon->block.content_height = physical_content_width;
+        setup_inline(lycon, block);
+        // the surrogate line uses the logical inline extent, while child sizing
+        // and intrinsic replaced-element resolution still use physical axes.
+        lycon->block.content_width = physical_content_width;
+        lycon->block.content_height = physical_content_height;
+    } else {
+        setup_inline(lycon, block);
+    }
+}
+
+static void positioned_finalize_width(LayoutContext* lycon, ViewBlock* block, ViewBlock* cb,
+        float pre_layout_width, bool vertical_writing_abs, bool is_intrinsic_width) {
+    bool is_flex_container = (block->display.inner == CSS_VALUE_FLEX);
+    bool is_grid_container = (block->display.inner == CSS_VALUE_GRID);
+    bool has_flex_calculated_width = is_flex_container &&
+        (block->first_child != nullptr || layout_box_metrics(block).pad_border_h > 0);
+    bool is_table_container = block->display.inner == CSS_VALUE_TABLE;
+    bool has_form_intrinsic_width = block->form_control() && block->width > 0;
+
+    // vertical writing has already mapped logical inline/block flow to physical
+    // dimensions; a second horizontal auto-width pass would swap those axes.
+    bool auto_width = lycon->block.given_width < 0.0f &&
+        !(block->positionp()->has_left && block->positionp()->has_right);
+    if (auto_width && (!vertical_writing_abs || block->width <= 0.0f) &&
+            !has_flex_calculated_width && !is_grid_container &&
+            !has_form_intrinsic_width && !is_table_container) {
+        if (pre_layout_width > 0.0f) {
+            // CSS 2.1 §10.3.7 resolves auto width before layout. Percentage
+            // spacing can make descendant overflow depend on that width.
+            bool has_table_flow_child = false;
+            bool has_percentage_spacing = layout_view_tree_has_percentage_spacing(block);
+            for (View* ch = block->first_child; ch; ch = ch->next_sibling) {
+                if (!ch->is_element()) continue;
+                ViewBlock* child_block = lam::view_as_block(ch);
+                if (!child_block) continue;
+                if (view_tree_has_table_flow(child_block)) {
+                    has_table_flow_child = true;
+                }
+            }
+
+            float final_width = pre_layout_width;
+            if (!positioned_has_percentage_width_child(block) &&
+                !has_percentage_spacing &&
+                lycon->block.max_width > 0.0f) {
+                float post_layout_flow_width = lycon->block.max_width +
+                    layout_axis_decoration_end(block->bound, LAYOUT_AXIS_X);
+                if (post_layout_flow_width > final_width) {
+                    final_width = post_layout_flow_width;
+                }
+                float table_flow_width = post_layout_flow_width;
+                if (has_table_flow_child && table_flow_width > 0.0f && table_flow_width < final_width) {
+                    final_width = table_flow_width;
+                }
+            }
+            block->width = final_width;
+        } else {
+            // Note: max_width already includes left border + left padding from setup_inline
+            // So we only need to add right padding and right border
+            float flow_width = lycon->block.max_width;
+            BoxMetrics flow_box = layout_box_metrics(block);
+
+            float border_box_width = flow_width + flow_box.padding.right + flow_box.border.right;
+            // CSS 2.1 §10.4: Apply min/max-width constraints to auto-sized width.
+            // Must handle border-box vs content-box correctly:
+            border_box_width = layout_apply_min_max_axis(
+                block, border_box_width, true, true);
+            block->width = border_box_width;
+            // CSS 2.1 §10.3.7: When the pre-layout width was computed via shrink-to-fit
+            // max_width < shrink-to-fit. The container must not shrink below the
+            if (block->width < pre_layout_width) {
+                if (positioned_has_percentage_width_child(block)) {
+                    block->width = pre_layout_width;
+                }
+            }
+            // CRITICAL FIX: Re-align text after shrink-to-fit width calculation
+            if (lycon->block.text_align == CSS_VALUE_CENTER || lycon->block.text_align == CSS_VALUE_RIGHT) {
+                float final_content_width = block->width -
+                    layout_box_metrics(block).pad_border_h;
+
+                View* child = block->first_child;
+                while (child) {
+                    if (child->view_type == RDT_VIEW_TEXT) {
+                        ViewText* text = lam::view_require<RDT_VIEW_TEXT>(child);
+                        TextRect* rect = text->rect;
+                        while (rect) {
+                            float line_width = rect->width;
+                            float padding_left = block->bound ? block->boundary()->padding.left : 0;
+                            float current_offset_in_content = rect->x - padding_left;
+                            float target_offset_in_content;
+                            if (lycon->block.text_align == CSS_VALUE_CENTER) {
+                                target_offset_in_content = (final_content_width - line_width) / 2;
+                            } else { // RIGHT
+                                target_offset_in_content = final_content_width - line_width;
+                            }
+                            float offset = target_offset_in_content - current_offset_in_content;
+                            if (fabs(offset) > 0.5f) {
+                                rect->x += offset;
+                                text->x = rect->x;  // Also update text bounds
+                            }
+                            rect = rect->next;
+                        }
+                    }
+                    child = child->next();
+                }
+            }
+        }
+    }
+
+    bool late_auto_width_position = block->display.inner == CSS_VALUE_TABLE &&
+        positioned_axis_is_auto(block, true) && block->positionp()->has_left &&
+        block->positionp()->has_right;
+    if ((is_intrinsic_width || late_auto_width_position) && block->positionp()->has_left &&
+        block->positionp()->has_right) {
+        // CSS 2.1 §10.3.7: a table's intrinsic width is known only after its
+        // grid layout, so opposing auto margins must be resolved afterward.
+        LayoutContainingBlock used_cb = positioned_child_used_containing_block(lycon, cb, block);
+        float used_content_width = layout_used_css_size_from_border_box(
+            block, block->width, true);
+        resolve_abs_auto_margins_axis(
+            block, used_cb.padding_width, used_content_width,
+            LAYOUT_AXIS_X, get_static_position_direction(cb));
+        float used_offset_x = 0.0f;
+        float used_offset_y = 0.0f;
+        positioned_containing_block_offsets(lycon, block, cb, used_cb,
+                                            &used_offset_x, &used_offset_y);
+        // The measured table width can change the resolved logical start edge;
+        // reuse the normal positioned-axis solver instead of forcing left.
+        positioned_set_axis_position(lycon, block, cb, used_offset_x,
+                                     used_cb.padding_width, used_content_width,
+                                     LAYOUT_AXIS_X);
+    }
+}
+
+static void positioned_finalize_height(LayoutContext* lycon, ViewBlock* block, ViewBlock* cb,
+        bool vertical_writing_abs, bool is_intrinsic_height) {
+    bool owns_height = block->height > 0.0f && (block->display.inner == CSS_VALUE_FLEX ||
+        block->display.inner == CSS_VALUE_GRID || block->display.inner == RDT_DISPLAY_REPLACED ||
+        block->form_control());
+    // descendant style resolution may overwrite the context's provisional given height.
+    float abs_block_given_height = layout_axis_has_given_size(block, false)
+        ? layout_axis_given_size(block->block(), LAYOUT_AXIS_Y) : -1.0f;
+    bool ratio_auto_height = block->blk && block->block()->rare().aspect_ratio_auto_height;
+    float ratio_auto_height_floor = 0.0f;
+    if (ratio_auto_height) {
+        float preferred_aspect_ratio = layout_preferred_aspect_ratio(block);
+        bool ratio_uses_border_box = !layout_aspect_ratio_uses_content_box(block) &&
+            layout_uses_border_box(block);
+        float ratio_source_width = ratio_uses_border_box
+            ? block->width : layout_content_size_from_border_box(block, block->width, true);
+        float ratio_height = preferred_aspect_ratio > 0.0f
+            ? ratio_source_width / preferred_aspect_ratio : 0.0f;
+        ratio_auto_height_floor = ratio_uses_border_box
+            ? layout_apply_min_max_axis(block, ratio_height, false, true)
+            : layout_border_size_from_content_box(
+                block, layout_apply_min_max_axis(block, ratio_height, false, false), false);
+    }
+    bool late_auto_height_position = block->display.inner == CSS_VALUE_TABLE &&
+        positioned_axis_is_auto(block, false) && block->positionp()->has_top &&
+        block->positionp()->has_bottom;
+    bool height_uses_self_alignment = positioned_axis_self_alignment(
+        block, cb, LAYOUT_AXIS_Y).active;
+    // vertical writing has already mapped logical inline/block flow to physical
+    // dimensions; a second vertical auto-height pass would truncate the inline axis.
+    if ((!vertical_writing_abs || block->height <= 0.0f || late_auto_height_position) &&
+        !((abs_block_given_height >= 0 && !ratio_auto_height) ||
+          (block->positionp()->has_top && block->positionp()->has_bottom &&
+           !is_intrinsic_height && block->display.inner != CSS_VALUE_TABLE &&
+           !height_uses_self_alignment))) {
+        if (!owns_height) {
+            float flow_height = lycon->block.advance_y;
+            // Note: advance_y already includes top border + top padding from setup_inline
+            // So we only need to add bottom padding and bottom border
+            BoxMetrics flow_box = layout_box_metrics(block);
+            float trailing_height = flow_box.padding.bottom + flow_box.border.bottom;
+            block->height = layout_apply_min_max_axis(
+                block, flow_height + trailing_height, false, true);
+
+            if (ratio_auto_height) {
+                bool scrolls_in_ratio_axis = block->scroller &&
+                    layout_is_scrollable_overflow(block->scroll()->overflow_y);
+                // the preferred ratio retains an auto content minimum outside scroll containers.
+                if (scrolls_in_ratio_axis) {
+                    block->height = ratio_auto_height_floor;
+                } else if (layout_explicit_min_axis_or(block, false, -1.0f) >= 0.0f) {
+                    float min_height = layout_explicit_min_axis_or(block, false, 0.0f);
+                    float min_border_height = layout_border_size_if_content_box(
+                        block, min_height, false);
+                    block->height = max(ratio_auto_height_floor, min_border_height);
+                } else {
+                    block->height = max(block->height, ratio_auto_height_floor);
+                }
+            }
+
+            if ((is_intrinsic_height || late_auto_height_position) &&
+                block->positionp()->has_top && block->positionp()->has_bottom) {
+                // CSS 2.1 §10.6.4: a late intrinsic height is known only after
+                // child layout, so auto margins must be resolved again here.
+                float used_content_height = layout_used_css_size_from_border_box(
+                    block, block->height, false);
+                LayoutContainingBlock used_cb = positioned_child_used_containing_block(lycon, cb, block);
+                resolve_abs_auto_margins_axis(
+                    block, used_cb.padding_height, used_content_height, LAYOUT_AXIS_Y, TD_LTR);
+                block->y = used_cb.padding_y + block->positionp()->top +
+                    (block->bound ? block->boundary()->margin.top : 0.0f);
+            }
+        }
+
+        if (!(block->blk && block->block()->rare().text_box_trim) &&
+                (lycon->block.is_bfc_root || lycon->block.establishing_element == block)) {
+            float bottom = max(lycon->block.lowest_float_bottom, block_context_float_bottom(&lycon->block));
+            block->height = max(block->height, bottom);
+        }
+    }
+}
+
+static void positioned_finalize_insets(LayoutContext* lycon, ViewBlock* block, ViewBlock* cb) {
+    LayoutContainingBlock final_cb = positioned_child_used_containing_block(lycon, cb, block);
+    float final_offset_x = 0.0f;
+    float final_offset_y = 0.0f;
+    positioned_containing_block_offsets(lycon, block, cb, final_cb,
+                                        &final_offset_x, &final_offset_y);
+    // end insets constrain the final border box even when vertical flow
+    // has already published its size and bypassed the automatic height pass.
+    for (LayoutAxis axis : layout_axes()) {
+        LayoutAxisRefs refs(block, axis);
+        if (refs.has_start() || !refs.has_end()) continue;
+        bool horizontal = layout_axis_is_horizontal(axis);
+        positioned_set_axis_position(lycon, block, cb,
+            horizontal ? final_offset_x : final_offset_y,
+            horizontal ? final_cb.padding_width : final_cb.padding_height,
+            layout_used_css_size_from_border_box(block, refs.get_size(), horizontal), axis);
+    }
+    positioned_realign_self_axes(lycon, block, cb, final_cb, final_offset_x, final_offset_y);
+}
+
 static void layout_abs_block_internal(LayoutContext* lycon, DomNode *elmt,
                                       ViewBlock* block, BlockContext *pa_block,
                                       Linebox *pa_line,
@@ -2308,8 +2619,7 @@ static void layout_abs_block_internal(LayoutContext* lycon, DomNode *elmt,
 
     ViewBlock* cb = find_containing_block(block, block->positionp()->position);
     if (!cb) { log_error("Missing containing block");  lycon->depth--;  log_leave();  return; }
-    LayoutContainingBlock original_cb = positioned_child_used_containing_block(lycon,
-        cb, block, layout_absolute_containing_block(lycon, cb, block->positionp()->position));
+    LayoutContainingBlock original_cb = positioned_child_used_containing_block(lycon, cb, block);
     LayoutAnchorFrame anchors(lycon, block, cb, original_cb);
     LayoutContainingBlock used_cb = anchors.box;
     LayoutContainingBlockScope percentage_scope(lycon,
@@ -2337,58 +2647,7 @@ static void layout_abs_block_internal(LayoutContext* lycon, DomNode *elmt,
 
     calculate_absolute_position(lycon, block, cb, pa_block, pa_line);
 
-    NameId elmt_name = block->tag();
-    if (elmt_name == MARKUP_NAME_IMG && block->is_element()) {
-        layout_ensure_replaced_image_surface(lycon, block, block->as_element());
-        if (block->embed && block->embedp()->img) {
-            ImageSurface* img = block->embedp()->img;
-            ReplacedIntrinsicFacts facts = {};
-            layout_replaced_image_facts(&facts, img,
-                layout_image_orientation_uses_from_image(block->as_element()),
-                layout_replaced_image_density(block));
-            float ratio = layout_used_preferred_aspect_ratio(block);
-            bool content_ratio = !layout_uses_border_box(block) || ratio <= 0.0f ||
-                layout_aspect_ratio_uses_content_box(block);
-            if (ratio <= 0.0f && facts.has_natural_aspect_ratio) ratio = facts.natural_aspect_ratio;
-            auto image_axis_size = [&](LayoutAxis axis) {
-                bool horizontal = layout_axis_is_horizontal(axis);
-                CssEnum type = layout_axis_given_type(block->blk, axis);
-                // intrinsic block sizes behave as auto, not as a provisional default object size.
-                bool intrinsic_block = !layout_axis_is_inline_for_block(block, axis) &&
-                    (type == CSS_VALUE_MIN_CONTENT || type == CSS_VALUE_MAX_CONTENT);
-                return positioned_axis_is_auto(block, horizontal) || intrinsic_block
-                    ? NAN : horizontal ? lycon->block.content_width : lycon->block.content_height;
-            };
-            ReplacedSizeConstraints constraints = layout_replaced_size_constraints(block,
-                image_axis_size(LAYOUT_AXIS_X), image_axis_size(LAYOUT_AXIS_Y),
-                ratio, content_ratio);
-            float content_width = 0.0f, content_height = 0.0f;
-            if (layout_replaced_content_size(&facts, &constraints, used_cb.padding_width,
-                    &content_width, &content_height)) {
-                // natural ratio transfer uses content axes; border-box publication adds chrome once.
-                lycon->block.content_width = block->content_width = content_width;
-                lycon->block.content_height = block->content_height = content_height;
-                block->width = layout_border_size_from_content_box(block, content_width, true);
-                block->height = layout_border_size_from_content_box(block, content_height, false);
-                float offset_x = 0.0f, offset_y = 0.0f;
-                positioned_containing_block_offsets(lycon, block, cb, used_cb, &offset_x, &offset_y);
-                for (LayoutAxis axis : layout_axes()) {
-                    bool horizontal = layout_axis_is_horizontal(axis);
-                    float size = layout_used_css_size_from_border_box(
-                        block, horizontal ? block->width : block->height, horizontal);
-                    layout_store_given_axis(lycon, block, size, horizontal);
-                    float available = horizontal ? used_cb.padding_width : used_cb.padding_height;
-                    positioned_finalize_auto_margins(block, available, size, axis, true,
-                        horizontal ? get_static_position_direction(cb) : TD_LTR);
-                    positioned_set_axis_position(lycon, block, cb, horizontal ? offset_x : offset_y,
-                        available, size, axis);
-                }
-                if (img->format == IMAGE_FORMAT_SVG)
-                    img->max_render_width = max(content_width, img->max_render_width);
-            }
-        }
-        // unloaded images keep the declared/intrinsic geometry already resolved by the axis solver.
-    }
+    positioned_resolve_image_size(lycon, block, cb, used_cb);
     // CSS 2.2 Section 10.6.4: For absolutely positioned elements without explicit top/bottom,
     // Note: pa_line->left and pa_block->advance_y are already relative to the parent's
     // content area (they include padding/border offsets), so we only need to add
@@ -2509,58 +2768,17 @@ static void layout_abs_block_internal(LayoutContext* lycon, DomNode *elmt,
             block->position->static_x_uses_inline_start = !was_inline;
         }
     }
-    // CSS 2.2 Section 9.4.1: "Absolutely positioned elements ... establish new BFCs"
-    lycon->block.is_bfc_root = true;
-    lycon->block.establishing_element = lam::up(block);
-    block_context_reset_floats(&lycon->block);
-
     bool is_intrinsic_width = layout_axis_uses_intrinsic_size(
         block->blk, LAYOUT_AXIS_X);
     bool is_intrinsic_height = layout_axis_uses_intrinsic_size(
         block->blk, LAYOUT_AXIS_Y);
-
-    if (is_intrinsic_width) {
-        if (layout_axis_given_type(block->block(), LAYOUT_AXIS_X) == CSS_VALUE_MAX_CONTENT) {
-            lycon->available_space = AvailableSpace::make_max_content();
-        } else if (layout_axis_given_type(block->block(), LAYOUT_AXIS_X) == CSS_VALUE_MIN_CONTENT) {
-            lycon->available_space = AvailableSpace::make_min_content();
-        } else {
-            // must use that definite content box instead of max-content mode.
-            lycon->available_space.width = AvailableSize::make_definite(
-                lycon->block.content_width);
-        }
-    } else if (is_intrinsic_height) {
-        // A definite abspos width from inset constraints must replace the
-        // parent measurement mode, otherwise normal text remains unwrapped.
-        lycon->available_space.width = AvailableSize::make_definite(
-            lycon->block.content_width);
-    }
-
-    // CSS 2.1 §10.3.7: Save the pre-layout width (border-box) computed by
     float pre_layout_width = block->width;
     bool vertical_writing_abs = layout_block_inline_axis_is_vertical(block);
     bool preserve_vertical_static_x = vertical_writing_abs && parent &&
         parent->view_type == RDT_VIEW_INLINE &&
         !block->positionp()->has_left && !block->positionp()->has_right;
     float vertical_static_x = block->x;
-    if (vertical_writing_abs && block->blk) {
-        block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::vertical_geometry_published, false);
-    }
-    if (vertical_writing_abs) {
-        // CSS Writing Modes: the absolute block's logical inline size is its
-        // physical height; using physical width here prevents inline wrapping.
-        float physical_content_width = lycon->block.content_width;
-        float physical_content_height = lycon->block.content_height;
-        lycon->block.content_width = lycon->block.content_height;
-        lycon->block.content_height = physical_content_width;
-        setup_inline(lycon, block);
-        // the surrogate line uses the logical inline extent, while child sizing
-        // and intrinsic replaced-element resolution still use physical axes.
-        lycon->block.content_width = physical_content_width;
-        lycon->block.content_height = physical_content_height;
-    } else {
-        setup_inline(lycon, block);
-    }
+    positioned_prepare_content(lycon, block, vertical_writing_abs, is_intrinsic_width, is_intrinsic_height);
     layout_block_inner_content(lycon, block);
     // Apply CSS float layout after positioning
     if (block->position && element_has_float(block)) {
@@ -2570,145 +2788,7 @@ static void layout_abs_block_internal(LayoutContext* lycon, DomNode *elmt,
     if (block->position && block->positionp()->clear != CSS_VALUE_NONE) {
         layout_clear_element(lycon, block);
     }
-    // CSS 2.2 Section 10.6.7: For BFC roots (including position:absolute),
-    float max_float_bottom = 0;
-    if (lycon->block.is_bfc_root || lycon->block.establishing_element == block) {
-        for (FloatBox* fb = lycon->block.left_floats; fb; fb = fb->next) {
-            if (fb->margin_box_bottom > max_float_bottom) {
-                max_float_bottom = fb->margin_box_bottom;
-            }
-        }
-        for (FloatBox* fb = lycon->block.right_floats; fb; fb = fb->next) {
-            if (fb->margin_box_bottom > max_float_bottom) {
-                max_float_bottom = fb->margin_box_bottom;
-            }
-        }
-        if (lycon->block.lowest_float_bottom > max_float_bottom) {
-            max_float_bottom = lycon->block.lowest_float_bottom;
-        }
-    }
-    // CRITICAL: Check if this is a flex/grid container that already calculated its dimensions
-    bool is_flex_container = (block->display.inner == CSS_VALUE_FLEX);
-    bool is_grid_container = (block->display.inner == CSS_VALUE_GRID);
-    bool has_flex_calculated_width = is_flex_container &&
-        (block->first_child != nullptr || layout_box_metrics(block).pad_border_h > 0);
-    bool has_grid_calculated_width = is_grid_container;
-    bool is_table_container = block->display.inner == CSS_VALUE_TABLE;
-    bool has_form_intrinsic_width = block->form_control() && block->width > 0;
-
-    // vertical writing has already mapped logical inline/block flow to physical
-    // dimensions; a second horizontal auto-width pass would swap those axes.
-    if ((!vertical_writing_abs || block->width <= 0.0f) &&
-        !(lycon->block.given_width >= 0 || (block->positionp()->has_left && block->positionp()->has_right))) {
-        if (!(has_flex_calculated_width || has_grid_calculated_width || has_form_intrinsic_width ||
-              is_table_container)) {
-            if (pre_layout_width > 0) {
-            // CSS 2.1 §10.3.7: non-replaced abspos auto width is resolved by
-            // effect of that used width, not a second sizing pass.
-            bool has_table_flow_child = false;
-            bool has_percentage_spacing = layout_view_tree_has_percentage_spacing(block);
-            for (View* ch = block->first_child; ch; ch = ch->next_sibling) {
-                if (!ch->is_element()) continue;
-                ViewBlock* child_block = lam::view_as_block(ch);
-                if (!child_block) continue;
-                if (view_tree_has_table_flow(child_block)) {
-                    has_table_flow_child = true;
-                }
-            }
-
-            float final_width = pre_layout_width;
-            if (!positioned_has_percentage_width_child(block) &&
-                !has_percentage_spacing &&
-                lycon->block.max_width > 0.0f) {
-                float post_layout_flow_width = lycon->block.max_width +
-                    layout_axis_decoration_end(block->bound, LAYOUT_AXIS_X);
-                if (post_layout_flow_width > final_width) {
-                    final_width = post_layout_flow_width;
-                }
-                float table_flow_width = post_layout_flow_width;
-                if (has_table_flow_child && table_flow_width > 0.0f && table_flow_width < final_width) {
-                    final_width = table_flow_width;
-                }
-            }
-            block->width = final_width;
-        } else {
-            // Note: max_width already includes left border + left padding from setup_inline
-            // So we only need to add right padding and right border
-            float flow_width = lycon->block.max_width;
-            BoxMetrics flow_box = layout_box_metrics(block);
-
-            float border_box_width = flow_width + flow_box.padding.right + flow_box.border.right;
-            // CSS 2.1 §10.4: Apply min/max-width constraints to auto-sized width.
-            // Must handle border-box vs content-box correctly:
-            border_box_width = layout_apply_min_max_axis(
-                block, border_box_width, true, true);
-            block->width = border_box_width;
-            // CSS 2.1 §10.3.7: When the pre-layout width was computed via shrink-to-fit
-            // max_width < shrink-to-fit. The container must not shrink below the
-            if (block->width < pre_layout_width) {
-                if (positioned_has_percentage_width_child(block)) {
-                    block->width = pre_layout_width;
-                }
-            }
-            // CRITICAL FIX: Re-align text after shrink-to-fit width calculation
-            if (lycon->block.text_align == CSS_VALUE_CENTER || lycon->block.text_align == CSS_VALUE_RIGHT) {
-                float final_content_width = block->width -
-                    layout_box_metrics(block).pad_border_h;
-
-                View* child = block->first_child;
-                while (child) {
-                    if (child->view_type == RDT_VIEW_TEXT) {
-                        ViewText* text = lam::view_require<RDT_VIEW_TEXT>(child);
-                        TextRect* rect = text->rect;
-                        while (rect) {
-                            float line_width = rect->width;
-                            float padding_left = block->bound ? block->boundary()->padding.left : 0;
-                            float current_offset_in_content = rect->x - padding_left;
-                            float target_offset_in_content;
-                            if (lycon->block.text_align == CSS_VALUE_CENTER) {
-                                target_offset_in_content = (final_content_width - line_width) / 2;
-                            } else { // RIGHT
-                                target_offset_in_content = final_content_width - line_width;
-                            }
-                            float offset = target_offset_in_content - current_offset_in_content;
-                            if (fabs(offset) > 0.5f) {
-                                rect->x += offset;
-                                text->x = rect->x;  // Also update text bounds
-                            }
-                            rect = rect->next;
-                        }
-                    }
-                    child = child->next();
-                }
-            }
-        }
-    }
-    }
-
-    bool late_auto_width_position = block->display.inner == CSS_VALUE_TABLE &&
-        positioned_axis_is_auto(block, true) && block->positionp()->has_left &&
-        block->positionp()->has_right;
-    if ((is_intrinsic_width || late_auto_width_position) && block->positionp()->has_left &&
-        block->positionp()->has_right) {
-        // CSS 2.1 §10.3.7: a table's intrinsic width is known only after its
-        // grid layout, so opposing auto margins must be resolved afterward.
-        LayoutContainingBlock used_cb = positioned_child_used_containing_block(lycon,
-            cb, block, layout_absolute_containing_block(lycon, cb, block->positionp()->position));
-        float used_content_width = layout_used_css_size_from_border_box(
-            block, block->width, true);
-        resolve_abs_auto_margins_axis(
-            block, used_cb.padding_width, used_content_width,
-            LAYOUT_AXIS_X, get_static_position_direction(cb));
-        float used_offset_x = 0.0f;
-        float used_offset_y = 0.0f;
-        positioned_containing_block_offsets(lycon, block, cb, used_cb,
-                                            &used_offset_x, &used_offset_y);
-        // The measured table width can change the resolved logical start edge;
-        // reuse the normal positioned-axis solver instead of forcing left.
-        positioned_set_axis_position(lycon, block, cb, used_offset_x,
-                                     used_cb.padding_width, used_content_width,
-                                     LAYOUT_AXIS_X);
-    }
+    positioned_finalize_width(lycon, block, cb, pre_layout_width, vertical_writing_abs, is_intrinsic_width);
     // CSS 2.1 §10.3.7: For RTL direction with neither left nor right specified,
     // For inline-level elements, account for float avoidance and text-align.
     bool preserve_vertical_lr_block_static_x =
@@ -2766,94 +2846,11 @@ static void layout_abs_block_internal(LayoutContext* lycon, DomNode *elmt,
         }
         block->x = parent_to_cb_offset_x + line_right - block->width - margin_right;
     }
-    // CRITICAL: Skip auto-sizing for flex/grid containers - they calculate their own height
-    bool has_flex_calculated_height = is_flex_container && block->height > 0;
-    bool has_grid_calculated_height = is_grid_container && block->height > 0;
-    // CSS 2.1 §10.6.5: Replaced elements (img, iframe) use intrinsic height
-    bool has_replaced_intrinsic_height = ((block->display.inner == RDT_DISPLAY_REPLACED) ||
-        (block->form_control())) && block->height > 0;
-    // CRITICAL: Use block->block()->given_height (canonical CSS value) instead of lycon->block.given_height
-    // here, because lycon->block.given_height can be corrupted by child CSS style resolution
-    // given_height into lycon->block). block->block()->given_height is set once from CSS parsing
-    // and from calculate_absolute_position for top+bottom constraints; it is not corrupted.
-    float abs_block_given_height = layout_axis_has_given_size(block, false)
-        ? layout_axis_given_size(block->block(), LAYOUT_AXIS_Y) : -1.0f;
-    bool ratio_auto_height = block->blk && block->block()->rare().aspect_ratio_auto_height;
-    float ratio_auto_height_floor = 0.0f;
-    if (ratio_auto_height) {
-        float preferred_aspect_ratio = layout_preferred_aspect_ratio(block);
-        bool ratio_uses_border_box = !layout_aspect_ratio_uses_content_box(block) &&
-            layout_uses_border_box(block);
-        float ratio_source_width = ratio_uses_border_box
-            ? block->width : layout_content_size_from_border_box(block, block->width, true);
-        float ratio_height = preferred_aspect_ratio > 0.0f
-            ? ratio_source_width / preferred_aspect_ratio : 0.0f;
-        ratio_auto_height_floor = ratio_uses_border_box
-            ? layout_apply_min_max_axis(block, ratio_height, false, true)
-            : layout_border_size_from_content_box(
-                block, layout_apply_min_max_axis(block, ratio_height, false, false), false);
-    }
-    bool late_auto_height_position = block->display.inner == CSS_VALUE_TABLE &&
-        positioned_axis_is_auto(block, false) && block->positionp()->has_top &&
-        block->positionp()->has_bottom;
-    bool height_uses_self_alignment = positioned_axis_self_alignment(
-        block, cb, LAYOUT_AXIS_Y).active;
-    // vertical writing has already mapped logical inline/block flow to physical
-    // dimensions; a second vertical auto-height pass would truncate the inline axis.
-    if ((!vertical_writing_abs || block->height <= 0.0f || late_auto_height_position) &&
-        !((abs_block_given_height >= 0 && !ratio_auto_height) ||
-          (block->positionp()->has_top && block->positionp()->has_bottom &&
-           !is_intrinsic_height && block->display.inner != CSS_VALUE_TABLE &&
-           !height_uses_self_alignment))) {
-        if (!(has_flex_calculated_height || has_grid_calculated_height || has_replaced_intrinsic_height)) {
-            float flow_height = lycon->block.advance_y;
-            // Note: advance_y already includes top border + top padding from setup_inline
-            // So we only need to add bottom padding and bottom border
-            BoxMetrics flow_box = layout_box_metrics(block);
-            float trailing_height = flow_box.padding.bottom + flow_box.border.bottom;
-            block->height = layout_apply_min_max_axis(
-                block, flow_height + trailing_height, false, true);
-
-            if (ratio_auto_height) {
-                bool scrolls_in_ratio_axis = block->scroller &&
-                    layout_is_scrollable_overflow(block->scroll()->overflow_y);
-                // the preferred ratio retains an auto content minimum outside scroll containers.
-                if (scrolls_in_ratio_axis) {
-                    block->height = ratio_auto_height_floor;
-                } else if (layout_explicit_min_axis_or(block, false, -1.0f) >= 0.0f) {
-                    float min_height = layout_explicit_min_axis_or(block, false, 0.0f);
-                    float min_border_height = layout_border_size_if_content_box(
-                        block, min_height, false);
-                    block->height = max(ratio_auto_height_floor, min_border_height);
-                } else {
-                    block->height = max(block->height, ratio_auto_height_floor);
-                }
-            }
-
-            if ((is_intrinsic_height || late_auto_height_position) &&
-                block->positionp()->has_top && block->positionp()->has_bottom) {
-                // CSS 2.1 §10.6.4: a late intrinsic height is known only after
-                // child layout, so auto margins must be resolved again here.
-                float used_content_height = layout_used_css_size_from_border_box(
-                    block, block->height, false);
-                LayoutContainingBlock used_cb = positioned_child_used_containing_block(lycon,
-                    cb, block, layout_absolute_containing_block(lycon, cb, block->positionp()->position));
-                resolve_abs_auto_margins_axis(
-                    block, used_cb.padding_height, used_content_height, LAYOUT_AXIS_Y, TD_LTR);
-                block->y = used_cb.padding_y + block->positionp()->top +
-                    (block->bound ? block->boundary()->margin.top : 0.0f);
-            }
-        }
-
-        bool has_text_box_trim = block->blk && block->block_mut()->rare().text_box_trim;
-        if (!has_text_box_trim && max_float_bottom > block->height) {
-            block->height = max_float_bottom;
-        }
-    }
+    positioned_finalize_height(lycon, block, cb, vertical_writing_abs, is_intrinsic_height);
     // CSS Writing Modes: absolute flow boxes need the same logical-to-physical
     // child publication as normal blocks after their used size is finalized.
-    if (vertical_writing_abs && !is_flex_container && !is_grid_container &&
-        !is_table_container) {
+    if (vertical_writing_abs && block->display.inner != CSS_VALUE_FLEX &&
+        block->display.inner != CSS_VALUE_GRID && block->display.inner != CSS_VALUE_TABLE) {
         layout_publish_vertical_flow_geometry(lycon, block, block->height);
         layout_publish_vertical_children(lycon, block, layout_block_writing_mode(block), false);
         layout_normalize_vertical_breaks(block);
@@ -2869,24 +2866,7 @@ static void layout_abs_block_internal(LayoutContext* lycon, DomNode *elmt,
         // its used height from in-flow content; both used the provisional zero.
         re_resolve_abs_children_vertical(lycon, block);
     }
-    LayoutContainingBlock final_cb = positioned_child_used_containing_block(lycon,
-        cb, block, layout_absolute_containing_block(lycon, cb, block->positionp()->position));
-    float final_offset_x = 0.0f;
-    float final_offset_y = 0.0f;
-    positioned_containing_block_offsets(lycon, block, cb, final_cb,
-                                        &final_offset_x, &final_offset_y);
-    // end insets constrain the final border box even when vertical flow
-    // has already published its size and bypassed the automatic height pass.
-    for (LayoutAxis axis : layout_axes()) {
-        LayoutAxisRefs refs(block, axis);
-        if (refs.has_start() || !refs.has_end()) continue;
-        bool horizontal = layout_axis_is_horizontal(axis);
-        positioned_set_axis_position(lycon, block, cb,
-            horizontal ? final_offset_x : final_offset_y,
-            horizontal ? final_cb.padding_width : final_cb.padding_height,
-            layout_used_css_size_from_border_box(block, refs.get_size(), horizontal), axis);
-    }
-    positioned_realign_self_axes(lycon, block, cb, final_cb, final_offset_x, final_offset_y);
+    positioned_finalize_insets(lycon, block, cb);
     if (defer_vertical_rtl_static_y) {
         // CSS Position 3 §4.1: resolve the RTL static edge after shrink-to-fit
         // sizing, because the provisional width is not the used border-box size.

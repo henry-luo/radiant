@@ -436,6 +436,18 @@ static void apply_html_body_margin_attribute(LayoutContext* lycon, ViewBlock* bl
 
 static constexpr float HTML_BODY_DEFAULT_MARGIN = 8.0f;
 
+static constexpr float HTML_RUBY_ANNOTATION_SCALE = 0.5f;
+
+bool layout_html_ua_is_ruby_reading(DomElement* element) {
+    // match the same ruby > rt selector for display and size, including after reparenting.
+    return dom_element_is_html_tag(element, MARKUP_NAME_RT) &&
+        dom_element_is_html_tag(dom_parent_element(element), MARKUP_NAME_RUBY);
+}
+
+float HtmlUaElementDefault::font_scale_for(DomElement* element) const {
+    return layout_html_ua_is_ruby_reading(element) ? HTML_RUBY_ANNOTATION_SCALE : font_scale;
+}
+
 bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result) {
     HtmlUaElementDefault value = {1.0f, false, false,
         CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF,
@@ -484,7 +496,6 @@ bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result) {
     case MARKUP_NAME_SMALL: value.font_scale = 0.83f; break;
     case MARKUP_NAME_BIG: value.font_scale = 1.17f; break;
     case MARKUP_NAME_RT:
-        value.font_scale = 0.5f;
         // the UA annotation default keeps descendants independent of the base paragraph's leading.
         value.line_height = CSS_VALUE_NORMAL;
         break;
@@ -671,6 +682,7 @@ bool layout_html_ua_stylesheet(StrBuf* css) {
         html_ua_length(css, "padding-inline-start", value.padding_inline_start_px, "px");
         strbuf_append_char(css, '}');
     }
+    strbuf_append_format(css, "ruby>rt{font-size:%gem;}", HTML_RUBY_ANNOTATION_SCALE);
     // HTML's more specific direct-row rule prevents inheritance from the outer table.
     strbuf_append_str(css, "table>tr{vertical-align:middle}");
     // UA focus indicators participate in the cascade; author outline rules can replace or suppress them.
@@ -1318,8 +1330,7 @@ static bool apply_html_inline_text_default(LayoutContext* lycon, ViewSpan* span,
         case MARKUP_NAME_SMALL: case MARKUP_NAME_BIG: case MARKUP_NAME_SUB: case MARKUP_NAME_SUP:
             break;
         case MARKUP_NAME_RT:
-            // css ruby: an HTML rt element generates a ruby-text box.
-            span->display = {CSS_VALUE_INLINE, CSS_VALUE_RUBY_TEXT};
+            span->display = css_default_display_for_element(span, span);
             break;
         case MARKUP_NAME_RUBY:
             // Ruby's inner formatting context is a display default, not a font default.
@@ -1332,7 +1343,7 @@ static bool apply_html_inline_text_default(LayoutContext* lycon, ViewSpan* span,
     if (!layout_html_ua_element_default(tag, &value)) return false;
     CssEnum style = value.font_style, weight = value.font_weight;
     CssEnum decoration = value.text_decoration, vertical_align = value.vertical_align;
-    float size_scale = value.font_scale;
+    float size_scale = value.font_scale_for(span);
     FontProp* font = span->ensure_font(lycon);
     if (tag == MARKUP_NAME_RT) {
         // CSS Text Decoration 4 §3.1: the UA disables emphasis inheritance on

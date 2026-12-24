@@ -128,7 +128,7 @@ float layout_broken_image_fallback_inline_size(LayoutContext* lycon, ViewBlock* 
     if (!lycon || !block || !fallback_text || fallback_text[0] == '\0') return 0.0f;
     TextIntrinsicWidths text_widths = measure_text_intrinsic_widths(
         lycon, fallback_text, strlen(fallback_text),
-        get_element_text_transform(block->as_element()),
+        layout_text_transform(block->as_element(), TextTransformSource::Declarations),
         get_element_font_variant(block->as_element()));
     return FormDefaults::IMAGE_INPUT_HEIGHT + text_widths.max_content;
 }
@@ -789,7 +789,7 @@ struct TextWrapBalanceProbe {
         if (has_boundaries) {
             if (!paragraph) return {};
             TextIntrinsicWidths sizes = layout_measure_text_intrinsic_widths(
-                lycon, paragraph, length, get_element_text_transform(block),
+                lycon, paragraph, length, layout_text_transform(block, TextTransformSource::Declarations),
                 get_element_font_variant(block), block->block()->white_space,
                 block->block()->rare().overflow_wrap, block->block()->rare().word_break);
             return {sizes.min_content, sizes.max_content};
@@ -815,7 +815,7 @@ struct TextWrapBalanceProbe {
         bool measured_flow = height >= 0.0f;
         if (!measured_flow) height = (has_boundaries || query_floats)
             ? (paragraph ? compute_text_height_at_width(lycon, paragraph, length,
-                width, line_height, get_element_text_transform(block),
+                width, line_height, layout_text_transform(block, TextTransformSource::Declarations),
                 get_element_font_variant(block), false,
                 query_floats ? line_width : nullptr, this) : 0.0f)
             // the candidate is already this paragraph's content width, not its containing width.
@@ -1434,14 +1434,6 @@ static double layout_block_record_elapsed(uint64_t start) {
     g_block_layout_count++;
     return elapsed;
 }
-
-extern "C" void process_document_font_faces(UiContext* uicon, DomDocument* doc);
-void resolve_inline_default(LayoutContext* lycon, ViewSpan* span);
-void layout_table_content(LayoutContext* lycon, DomNode* elmt, DisplayValue display);
-void layout_form_control(LayoutContext* lycon, ViewBlock* block);
-void layout_abs_block(LayoutContext* lycon, DomNode *elmt, ViewBlock* block, BlockContext *pa_block, Linebox *pa_line);
-
-bool wrap_orphaned_table_children(LayoutContext* lycon, DomElement* parent);
 
 static void refresh_pseudo_element_style(LayoutContext* lycon, DomElement* parent,
                                          DomElement* pseudo,
@@ -2335,8 +2327,6 @@ static void adjust_text_bounds_in_view(View* view) {
     }
 }
 
-static float block_context_float_bottom(const BlockContext* context,
-                                        bool include_lowest);
 static void shift_block_axis_content_for_alignment(ViewBlock* block, float delta);
 
 float layout_button_content_center_offset(ViewBlock* block, float content_extent) {
@@ -2403,7 +2393,7 @@ static void apply_block_axis_content_alignment(LayoutContext* lycon, ViewBlock* 
     if (bfc && bfc->establishing_element == block) {
         // CSS Align 3 §5.1.1 aligns all block contents as one unit, including
         // floats that extend beyond the in-flow content height.
-        flow_height = max(flow_height, block_context_float_bottom(bfc, false));
+        flow_height = max(flow_height, block_context_float_bottom(bfc));
     }
     float free_space = block->height - flow_height;
     bool is_safe = !alignment.overflow_explicit || alignment.safe;
@@ -2669,6 +2659,9 @@ static void recompute_inline_descendant_bounds(View* view, FontHandle* fallback_
     // SVG owns its internal geometry; foreignObject lays out its HTML subtree
     // separately, so outer inline bounds must not walk or resize SVG graphics.
     if (layout_is_svg_viewport(view->tag())) return;
+    // block ruby already aligned both levels to their final font boxes.
+    // rebuilding just the base from its text rect detaches the reading.
+    if (view->is_block() && view->as_element()->display.inner == CSS_VALUE_RUBY) return;
     if (view->view_type == RDT_VIEW_INLINE &&
         layout_inline_span_isolate(lam::view_require<RDT_VIEW_INLINE>(view))) {
         // CSS Writing Modes: an isolated inline is an atomic item in the
@@ -3722,10 +3715,9 @@ static void set_block_scroller_clip(ViewBlock* block) {
     block->scroll_mut()->clip.bottom = block->height;
 }
 
-static float block_context_float_bottom(const BlockContext* context,
-                                         bool include_lowest) {
+float block_context_float_bottom(const BlockContext* context) {
     if (!context) return 0.0f;
-    float max_bottom = include_lowest ? context->lowest_float_bottom : 0.0f;
+    float max_bottom = 0.0f;
     for (FloatBox* float_box = context->left_floats; float_box; float_box = float_box->next) {
         max_bottom = max(max_bottom, float_box->margin_box_bottom);
     }
@@ -3739,7 +3731,7 @@ float layout_bfc_float_block_extent(const BlockContext* context, ViewBlock* bloc
     if (!context || context->establishing_element != block) return 0.0f;
     BoxMetrics box = layout_box_metrics(block);
     float decorations = layout_block_inline_axis_is_vertical(block) ? box.pad_border_h : box.pad_border_v;
-    return max(block_context_float_bottom(context, false) - box.border.top - box.padding.top + decorations, 0.0f);
+    return max(block_context_float_bottom(context) - box.border.top - box.padding.top + decorations, 0.0f);
 }
 
 static void layout_apply_vertical_block_justify_self(ViewBlock* block,
@@ -4711,7 +4703,7 @@ void finalize_block_flow(LayoutContext* lycon, ViewBlock* block, CssEnum display
     bool has_text_box_trim = block->blk && block->block_mut()->rare().text_box_trim;
     if (!layout_block_inline_axis_is_vertical(block) &&
         lycon->block.establishing_element == block && block_given_height < 0 && !has_text_box_trim) {
-        float max_float_bottom = block_context_float_bottom(&lycon->block, false);
+        float max_float_bottom = block_context_float_bottom(&lycon->block);
         float float_border_box_height = max_float_bottom +
             layout_axis_decoration_end(block->bound, LAYOUT_AXIS_Y);
         if (float_border_box_height > block->height) {
@@ -4866,18 +4858,6 @@ static void update_inline_multipass_width(LayoutContext* lycon, ViewBlock* block
     }
     if (max_right <= 0.0f) return;
     lycon->block.max_width = max_right;
-}
-
-static void layout_empty_flex_or_grid(LayoutContext* lycon, ViewBlock* block,
-                                      bool is_grid) {
-    uint64_t start = time_now_ns();
-    if (is_grid) layout_grid_content(lycon, block);
-    else layout_flex_content(lycon, block);
-    double elapsed = time_elapsed_ms_f(start, time_now_ns());
-    if (is_grid) g_grid_layout_time += elapsed;
-    else g_flex_layout_time += elapsed;
-    update_multipass_advance_y(lycon, block);
-    finalize_block_flow(lycon, block, block->display.outer);
 }
 
 static void layout_table_block_content(LayoutContext* lycon, ViewBlock* block,
@@ -5177,7 +5157,7 @@ bool layout_iframe_content_size(DomDocument* doc, float* width, float* height) {
     return true;
 }
 
-void layout_iframe(LayoutContext* lycon, ViewBlock* block, DisplayValue display) {
+static void layout_iframe(LayoutContext* lycon, ViewBlock* block, DisplayValue display) {
     // only the replaced frame box contributes to trial flow, so keep its document live.
     if (lycon->run_mode == radiant::RunMode::MeasureFlow) return;
     LayoutContentBox content = layout_content_box(block);
@@ -5707,8 +5687,6 @@ void layout_materialize_pseudo_content(LayoutContext* lycon, ViewBlock* block,
     }
 }
 
-void layout_block(LayoutContext* lycon, DomNode *elmt, DisplayValue display);
-
 DisplayValue layout_button_used_display(DomElement* element,
                                                 DisplayValue computed) {
     if (!element || element->tag() != MARKUP_NAME_BUTTON ||
@@ -5957,7 +5935,8 @@ void prescan_and_layout_floats(LayoutContext* lycon, DomNode* first_child, ViewB
         CssEnum float_value = get_element_float_value(elem);
         if (float_value == CSS_VALUE_LEFT || float_value == CSS_VALUE_RIGHT) {
             has_floats = true;
-        } else if (!has_floats) {
+            break;
+        } else {
             CssEnum outer = layout_resolved_display(child).outer;
             if (outer == CSS_VALUE_BLOCK || outer == CSS_VALUE_LIST_ITEM) return;
         }
@@ -6244,9 +6223,298 @@ static DomNode* layout_refill_flow(LayoutContext* lycon, ViewBlock* block) {
             log_notice("PREVIEW_FLOW: page full at %.1f / %.1f", used, lycon->height);
         return nullptr;
     }
-    DomNode* first = refill->advance(refill->data, lycon);
-    if (first && lycon->line.is_line_start) prescan_and_layout_floats(lycon, first, block);
-    return first;
+    return refill->advance(refill->data, lycon);
+}
+
+static void layout_replaced_block_content(LayoutContext* lycon, ViewBlock* block) {
+    NameId elmt_name = block->tag();
+    auto canvas_contained = [&](bool horizontal) {
+        return elmt_name == MARKUP_NAME_CANVAS &&
+            layout_block_has_size_containment_in_axis(block, horizontal) &&
+            block_axis_has_automatic_css_size(block, horizontal) &&
+            layout_axis_has_given_size(block, horizontal);
+    };
+    bool width_is_contained = canvas_contained(true);
+    bool height_is_contained = canvas_contained(false);
+    if (width_is_contained || height_is_contained) {
+        float natural_width = 0.0f;
+        float natural_height = 0.0f;
+        layout_canvas_intrinsic_size(lycon, block, &natural_width,
+                                     &natural_height);
+        bool width_is_auto = layout_css_size_is_automatic(block, true);
+        float used_width = natural_width;
+        float used_height = natural_height;
+        if (width_is_contained && !height_is_contained) {
+            used_width = lycon->block.given_width >= 0.0f
+                ? lycon->block.given_width : 0.0f;
+            used_height = natural_height;
+        } else if (height_is_contained && !width_is_contained) {
+            used_width = !width_is_auto && lycon->block.given_width >= 0.0f
+                ? lycon->block.given_width : natural_width;
+            used_height = lycon->block.given_height >= 0.0f
+                ? lycon->block.given_height : 0.0f;
+        } else {
+            if (lycon->block.given_width >= 0.0f) {
+                used_width = lycon->block.given_width;
+            }
+            if (lycon->block.given_height >= 0.0f) {
+                used_height = lycon->block.given_height;
+            }
+        }
+        block->content_width = max(used_width, 0.0f);
+        block->content_height = max(used_height, 0.0f);
+        block->width = layout_border_size_from_content_box(block, block->content_width, true);
+        block->height = layout_border_size_from_content_box(block, block->content_height, false);
+    }
+    else if (elmt_name == MARKUP_NAME_IFRAME ||
+             (elmt_name == MARKUP_NAME_OBJECT && block->get_attribute(MARKUP_NAME_DATA) &&
+              !(block->embed && block->embedp()->img))) {
+        layout_iframe(lycon, block, block->display);
+    }
+    else if (elmt_name == MARKUP_NAME_WEBVIEW) {
+        // a native web view runs its page's scripts
+        if (lycon->doc && (lycon->doc->services.svg_image_document || lycon->doc->scripting_disabled)) return;
+        if (!block->ensure_embed()) return;
+        if (!block->embedp()->webview) {
+            WebViewProp* wv = (WebViewProp*)alloc_prop(lycon, sizeof(WebViewProp));
+            // webview attributes are borrowed from the DOM pool and must stay registered across retained view-pool resets.
+            radiant_retain_webview_src(wv, lam::PoolPtr<const char>(block->get_attribute("src")));
+            radiant_retain_webview_srcdoc(wv, lam::PoolPtr<const char>(block->get_attribute("srcdoc")));
+            const char* mode_attr = block->get_attribute("mode");
+            wv->mode = (mode_attr && strcmp(mode_attr, "layer") == 0)
+                ? WEBVIEW_MODE_LAYER : WEBVIEW_MODE_WINDOW;
+            wv->needs_create = true;
+            block->embed->webview = wv;
+            log_info("%s webview layout: src=%s mode=%s size=%.0fx%.0f",
+                     block->source_loc(),
+                     wv->src ? wv->src : "(srcdoc)",
+                     wv->mode == WEBVIEW_MODE_WINDOW ? "window" : "layer",
+                     block->width, block->height);
+        }
+    }
+    else if (layout_is_svg_viewport(elmt_name)) {
+        layout_inline_svg(lycon, block);
+    }
+    else if (elmt_name == MARKUP_NAME_HR) {
+        // hr element: Use explicit height if specified, otherwise use border height
+        BoxMetrics hr_box = layout_box_metrics(block);
+        if (lycon->block.given_height >= 0) {
+            float content_height = lycon->block.given_height;
+            block->height = content_height + hr_box.pad_border_v;
+        } else {
+            block->height = hr_box.border_v;
+        }
+    }
+    else if (block->form_control() &&
+             elmt_name != MARKUP_NAME_BUTTON) {
+        layout_form_control(lycon, block);
+    }
+}
+
+static void layout_normal_flow_children(LayoutContext* lycon, ViewBlock* block, DomNode* child,
+        float* fieldset_body_origin) {
+    DomElement* block_elem = block->as_element();
+    DomElement* rendered_legend = find_fieldset_rendered_legend(block);
+    if (rendered_legend) {
+        fieldset_initialize_contents_ancestors(
+            lycon, block->as_element(),
+            static_cast<DomNode*>(rendered_legend));
+        child = static_cast<DomNode*>(rendered_legend);
+    }
+    prescan_and_layout_floats(lycon, child, block);
+    // CSS 2.1 §16.1 measures the first-line indent from the float exclusion edge.
+    if (lycon->block.is_first_line && lycon->block.text_indent != 0 &&
+        lycon->block.direction != CSS_VALUE_RTL) {
+        BlockContext* bfc = block_context_find_bfc(&lycon->block);
+        if (bfc && (bfc->left_float_count > 0 || bfc->right_float_count > 0)) {
+            float bfc_y = lycon->block.bfc_offset_y + lycon->block.advance_y;
+            float line_h = lycon->block.line_height > 0 ? lycon->block.line_height : 16.0f;
+            FloatAvailableSpace space = block_context_space_at_y(bfc, bfc_y, line_h, false, false, 0.0f, true);
+            if (space.has_left_float) {
+                float float_left = space.left - lycon->block.bfc_offset_x;
+                float target = float_left + lycon->block.text_indent;
+                if (target > lycon->line.advance_x) {
+                    lycon->line.advance_x = target;
+                    lycon->line.effective_left = target;
+                    lycon->line.has_float_intrusion = true;
+                }
+            }
+        }
+    }
+    bool block_only_flow = !rendered_legend && layout_can_retain_geometry(lycon);
+    if (block_only_flow) {
+        for (DomNode* flow_child = child; flow_child;
+             flow_child = layout_formatting_next_child(block_elem, flow_child)) {
+            // only rendered inline content can leave line state;
+            // use the same whitespace decision as layout_flow_node.
+            if (flow_child->is_text() &&
+                should_collapse_inter_element_whitespace(flow_child)) continue;
+            if (!flow_child->is_element() && !flow_child->is_text()) continue;
+            // a retained block's height cannot reconstruct a sibling's line state.
+            CssEnum outer = flow_child->is_element()
+                ? layout_resolved_display(flow_child).outer : CSS_VALUE_INLINE;
+            if (outer == CSS_VALUE_NONE) continue;
+            if (outer != CSS_VALUE_BLOCK) {
+                block_only_flow = false;
+                break;
+            }
+        }
+    }
+    do {
+        float pre_advance_y = lycon->block.advance_y;
+        if (block_only_flow &&
+            layout_can_shift_clean_block(lycon, block, child)) {
+            layout_shift_clean_block(lycon, child);
+        } else {
+            layout_flow_node(lycon, child);
+        }
+        if (child == static_cast<DomNode*>(rendered_legend)) {
+            // HTML Rendering: the legend is outside the anonymous content's baseline set.
+            lycon->block.first_line_ascender = 0.0f;
+            lycon->block.last_line_ascender = 0.0f;
+            if (fieldset_body_origin) *fieldset_body_origin = lycon->block.advance_y;
+        }
+        child->layout_height_contribution = lycon->block.advance_y - pre_advance_y;
+        ViewBlock* child_block = child->is_element()
+            ? lam::view_as_block(static_cast<View*>(child)) : nullptr;
+        if (child_block && lycon->line.is_line_start) {
+            // css 2.1 §9.5.1: refresh the next anonymous line
+            // after a block child has contributed floats to this BFC.
+            update_line_for_bfc_floats(lycon);
+        }
+        child = rendered_legend
+            ? fieldset_next_flow_child(block, child, rendered_legend)
+            : layout_formatting_next_child(block_elem, child);
+        if (!child && lycon->flow_refill) {
+            child = layout_refill_flow(lycon, block);
+            // the initial batch was scanned at entry. Only a fresh batch
+            // starting a line needs another float exclusion pass.
+            if (child && lycon->line.is_line_start) prescan_and_layout_floats(lycon, child, block);
+        }
+    } while (child);
+}
+
+static void layout_flex_fieldset_legend(LayoutContext* lycon, ViewBlock* block, DomElement* rendered_legend) {
+    bool vertical_fieldset = layout_block_inline_axis_is_vertical(block);
+    bool vertical_rl_fieldset = layout_block_writing_mode(block) == WM_VERTICAL_RL;
+    ViewBlock* legend_view = lam::view_as_block(static_cast<View*>(rendered_legend));
+    if (!legend_view) return;
+    if (vertical_fieldset) {
+        BoxMetrics fieldset_box = layout_box_metrics(block);
+        float legend_content_start = legend_view->x;
+        float legend_content_width = fieldset_legend_content_width(
+            legend_view, &legend_content_start);
+        if (legend_content_width > 0.0f &&
+            (!block->blk || block->block()->given_width < 0.0f)) {
+            float block_start_border = vertical_rl_fieldset
+                ? fieldset_box.border.right
+                : fieldset_box.border.left;
+            float legend_contribution = max(
+                legend_content_width - block_start_border,
+                0.0f);
+            block->width += legend_contribution;
+            float baseline_delta = legend_contribution;
+            layout_shift_content_baselines(
+                lycon,block, baseline_delta);
+            block->content_width = max(
+                block->width - fieldset_box.pad_border_h, 0.0f);
+            legend_view->width = legend_content_width;
+            legend_view->x = vertical_rl_fieldset
+                ? block->width - legend_view->width : 0.0f;
+            legend_view->y = fieldset_box.border.top +
+                fieldset_box.padding.top;
+            center_fieldset_legend_children(
+                legend_view, legend_content_start);
+            if (!vertical_rl_fieldset) {
+                shift_fieldset_vertical_content_x(
+                    block, rendered_legend, legend_contribution, true);
+            }
+        }
+        float content_height = max(
+            block->height - fieldset_box.pad_border_v,
+            legend_view->height);
+        block->height = content_height + fieldset_box.pad_border_v;
+        block->content_height = content_height;
+    } else {
+        BoxMetrics fieldset_box = layout_box_metrics(block);
+        if (!block->blk || block->block()->given_width < 0.0f) {
+            float content_width = max(
+                block->width - fieldset_box.pad_border_h,
+                legend_view->width);
+            block->width = content_width + fieldset_box.pad_border_h;
+            block->content_width = max(block->content_width, content_width);
+        }
+        float border_top = fieldset_box.border.top;
+        float legend_reserve = max(legend_view->height - border_top, 0.0f);
+        for (DomNode* child = block->first_child; child; child = child->next_sibling) {
+            if (child == static_cast<DomNode*>(rendered_legend)) continue;
+            if (child->is_element() && child->as_element()->view_type) {
+                child->as_element()->y += legend_reserve;
+            } else if (child->is_text() && child->view_type) {
+                shift_text_geometry(static_cast<View*>(child), legend_reserve,
+                    TEXT_RECT_SHIFT_ALL);
+            }
+        }
+        block->height += legend_view->height;
+        block->content_height += legend_view->height;
+    }
+}
+
+static void layout_flex_grid_block(LayoutContext* lycon, ViewBlock* block, bool has_children) {
+    bool grid = block->display.inner == CSS_VALUE_GRID;
+    uint64_t start = time_now_ns();
+    DomElement* rendered_legend = !grid && has_children ? find_fieldset_rendered_legend(block) : nullptr;
+    if (rendered_legend) {
+        fieldset_initialize_contents_ancestors(
+            lycon, block->as_element(),
+            static_cast<DomNode*>(rendered_legend));
+        // collection must not consume or reposition this box.
+        LayoutContextScope context_scope(lycon);
+        LayoutViewScope view_scope(lycon);
+        layout_flow_node(lycon, static_cast<DomNode*>(rendered_legend));
+        if (ViewBlock* legend_view = lam::view_as_block(static_cast<View*>(rendered_legend))) {
+            legend_view->width = max(
+                legend_view->width,
+                layout_compute_in_flow_child_width_extent(legend_view, true));
+        }
+    }
+    if (grid) layout_grid_content(lycon, block);
+    else layout_flex_content(lycon, block);
+    double elapsed = time_elapsed_ms_f(start, time_now_ns());
+    if (grid) g_grid_layout_time += elapsed;
+    else g_flex_layout_time += elapsed;
+    if (rendered_legend) layout_flex_fieldset_legend(lycon, block, rendered_legend);
+    update_multipass_advance_y(lycon, block);
+    if (grid && has_children) update_inline_multipass_width(lycon, block, false);
+    finalize_block_flow(lycon, block, block->display.outer);
+}
+
+// margin-trim walks placed siblings. An inline box stops the adjoining chain.
+static ViewBlock* layout_trim_candidate(View* view) {
+    while (view && view->is_block()) {
+        ViewBlock* block = lam::view_require_block(view);
+        if (!layout_block_is_out_of_flow(block)) return block;
+        view = view->prev_placed_view();
+    }
+    return nullptr;
+}
+
+static void layout_trim_block_end(LayoutContext* lycon, ViewBlock* block) {
+    if (!block->blk || !(block->block()->rare().margin_trim & MARGIN_TRIM_BLOCK_END)) return;
+    ViewBlock* last = layout_trim_candidate(block->last_placed_child());
+    if (!last || !last->bound) return;
+    if (!layout_block_is_self_collapsing(last)) {
+        lycon->block.advance_y -= last->boundary()->margin.bottom;
+        set_margin_chain(last->boundary_mut(), 0.0f, 0.0f);
+        return;
+    }
+    // zero the entire adjoining chain, including the last non-collapsing anchor.
+    do {
+        if (last->bound) set_margin_chain(last->boundary_mut(), 0.0f, 0.0f);
+        last = layout_trim_candidate(last->prev_placed_view());
+    } while (last && layout_block_is_self_collapsing(last));
+    if (last && last->bound) set_margin_chain(last->boundary_mut(), 0.0f, 0.0f);
+    lycon->block.advance_y = last ? last->y + last->height : 0.0f;
 }
 
 void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
@@ -6293,411 +6561,55 @@ void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
     bool is_replaced_element = block->display.inner == RDT_DISPLAY_REPLACED ||
         (block->tag() != MARKUP_NAME_BUTTON &&
          layout_element_is_replaced(block->as_element()));
-    if (is_replaced_element) {  // image, iframe, hr, form controls, SVG
-        NameId elmt_name = block->tag();
-        bool canvas_width_is_contained = elmt_name == MARKUP_NAME_CANVAS &&
-            layout_block_has_size_containment_in_axis(block, true) &&
-            block_axis_has_automatic_css_size(block, true) &&
-            block->block()->given_width >= 0.0f;
-        bool canvas_height_is_contained = elmt_name == MARKUP_NAME_CANVAS &&
-            layout_block_has_size_containment_in_axis(block, false) &&
-            block_axis_has_automatic_css_size(block, false) &&
-            block->block()->given_height >= 0.0f;
-        if (elmt_name == MARKUP_NAME_CANVAS &&
-            (canvas_width_is_contained || canvas_height_is_contained)) {
-            float natural_width = 0.0f;
-            float natural_height = 0.0f;
-            layout_canvas_intrinsic_size(lycon, block, &natural_width,
-                                         &natural_height);
-            bool width_is_auto = layout_css_size_is_automatic(block, true);
-            bool width_is_contained = canvas_width_is_contained;
-            bool height_is_contained = canvas_height_is_contained;
-            float used_width = natural_width;
-            float used_height = natural_height;
-            if (width_is_contained && !height_is_contained) {
-                used_width = lycon->block.given_width >= 0.0f
-                    ? lycon->block.given_width : 0.0f;
-                used_height = natural_height;
-            } else if (height_is_contained && !width_is_contained) {
-                used_width = !width_is_auto && lycon->block.given_width >= 0.0f
-                    ? lycon->block.given_width : natural_width;
-                used_height = lycon->block.given_height >= 0.0f
-                    ? lycon->block.given_height : 0.0f;
-            } else {
-                if (lycon->block.given_width >= 0.0f) {
-                    used_width = lycon->block.given_width;
-                }
-                if (lycon->block.given_height >= 0.0f) {
-                    used_height = lycon->block.given_height;
-                }
-            }
-            block->content_width = max(used_width, 0.0f);
-            block->content_height = max(used_height, 0.0f);
-            block->width = layout_border_size_from_content_box(block, block->content_width, true);
-            block->height = layout_border_size_from_content_box(block, block->content_height, false);
-        }
-        else if (elmt_name == MARKUP_NAME_IFRAME ||
-                 (elmt_name == MARKUP_NAME_OBJECT && block->get_attribute(MARKUP_NAME_DATA) &&
-                  !(block->embed && block->embedp()->img))) {
-            layout_iframe(lycon, block, block->display);
-        }
-        else if (elmt_name == MARKUP_NAME_WEBVIEW) {
-            // a native web view runs its page's scripts
-            if (lycon->doc && (lycon->doc->services.svg_image_document || lycon->doc->scripting_disabled)) return;
-            if (!block->ensure_embed()) return;
-            if (!block->embedp()->webview) {
-                WebViewProp* wv = (WebViewProp*)alloc_prop(lycon, sizeof(WebViewProp));
-                // webview attributes are borrowed from the DOM pool and must stay registered across retained view-pool resets.
-                radiant_retain_webview_src(wv, lam::PoolPtr<const char>(block->get_attribute("src")));
-                radiant_retain_webview_srcdoc(wv, lam::PoolPtr<const char>(block->get_attribute("srcdoc")));
-                const char* mode_attr = block->get_attribute("mode");
-                wv->mode = (mode_attr && strcmp(mode_attr, "layer") == 0)
-                    ? WEBVIEW_MODE_LAYER : WEBVIEW_MODE_WINDOW;
-                wv->needs_create = true;
-                block->embed->webview = wv;
-                log_info("%s webview layout: src=%s mode=%s size=%.0fx%.0f",
-                         block->source_loc(),
-                         wv->src ? wv->src : "(srcdoc)",
-                         wv->mode == WEBVIEW_MODE_WINDOW ? "window" : "layer",
-                         block->width, block->height);
-            }
-        }
-        else if (layout_is_svg_viewport(elmt_name)) {
-            layout_inline_svg(lycon, block);
-        }
-        else if (elmt_name == MARKUP_NAME_HR) {
-            // hr element: Use explicit height if specified, otherwise use border height
-            BoxMetrics hr_box = layout_box_metrics(block);
-            if (lycon->block.given_height >= 0) {
-                float content_height = lycon->block.given_height;
-                block->height = content_height + hr_box.pad_border_v;
-            } else {
-                block->height = hr_box.border_v;
-            }
-        }
-        else if (block->form_control() &&
-                 elmt_name != MARKUP_NAME_BUTTON) {
-            layout_form_control(lycon, block);
-        }
-    } else if (block->form_control() &&
-               block->tag() != MARKUP_NAME_BUTTON) {
-        layout_form_control(lycon, block);
-    } else {  // layout block child content
-        DomNode *child = nullptr;
-        DomElement* block_elem = block->as_element();
-        // MathML's package consumes semantic children directly, before generic
-        // flow can flatten scripts or allocate text boxes for inert annotations.
-        if (block_elem && !(layout_is_mathml_root(block_elem) &&
-                layout_resolved_display(block).inner == CSS_VALUE_MATH)) {
-            child = layout_formatting_first_child(block_elem);
-        }
-        if (!child && lycon->flow_refill &&
-            (block->display.inner == CSS_VALUE_FLOW || block->display.inner == CSS_VALUE_FLOW_ROOT))
-            child = layout_refill_flow(lycon, block);
-        if (child) {
-            // CSS 2.1 §17.2.1: Orphaned table-internal elements (table-row, table-cell, etc.)
-            bool is_orphaned_table_internal =
-                is_table_internal_display(block->display.inner);
-            // CSS 2.1 §17.2.1: Before flow layout, check if any children are orphaned
-            if ((block->display.inner == CSS_VALUE_FLOW || block->display.inner == CSS_VALUE_FLOW_ROOT) && !is_orphaned_table_internal) {
-                if (block_elem && wrap_orphaned_table_children(lycon, block_elem)) {
-                    // fixup changes the DOM child chain; the retained view chain still describes the pre-fixup tree.
-                    child = block_elem->first_child;
-                }
-            }
-            if (block->display.inner == CSS_VALUE_FLOW || block->display.inner == CSS_VALUE_FLOW_ROOT || is_orphaned_table_internal) {
-                bool is_multicol = is_multicol_container(block);
-                if (is_multicol) {
-                    layout_multicol_content(lycon, block);
-                    block_context_refresh_descendant_float_geometry(
-                        block_context_find_bfc(&lycon->block),
-                        lam::view_require_element(block));
-                    finalize_block_flow(lycon, block, block->display.outer);
-                    return;
-                } else {
-                    DomElement* rendered_legend = find_fieldset_rendered_legend(block);
-                    if (rendered_legend) {
-                        fieldset_initialize_contents_ancestors(
-                            lycon, block->as_element(),
-                            static_cast<DomNode*>(rendered_legend));
-                        child = static_cast<DomNode*>(rendered_legend);
-                    }
-                    prescan_and_layout_floats(lycon, child, block);
-                    // CSS 2.1 §16.1: text-indent is "with respect to the left (or right)
-                    if (lycon->block.is_first_line && lycon->block.text_indent != 0 &&
-                        lycon->block.direction != CSS_VALUE_RTL) {
-                        BlockContext* bfc = block_context_find_bfc(&lycon->block);
-                        if (bfc && (bfc->left_float_count > 0 || bfc->right_float_count > 0)) {
-                            float bfc_y = lycon->block.bfc_offset_y + lycon->block.advance_y;
-                            float line_h = lycon->block.line_height > 0 ? lycon->block.line_height : 16.0f;
-                            FloatAvailableSpace space = block_context_space_at_y(bfc, bfc_y, line_h, false, false, 0.0f, true);
-                            if (space.has_left_float) {
-                                float float_left = space.left - lycon->block.bfc_offset_x;
-                                float target = float_left + lycon->block.text_indent;
-                                if (target > lycon->line.advance_x) {
-                                    lycon->line.advance_x = target;
-                                    lycon->line.effective_left = target;
-                                    lycon->line.has_float_intrusion = true;
-                                }
-                            }
-                        }
-                    }
-                    bool block_only_flow = !rendered_legend;
-                    if (block_only_flow && lycon->doc && lycon->doc->incremental_layout) {
-                        for (DomNode* flow_child = child; flow_child;
-                             flow_child = layout_formatting_next_child(block_elem, flow_child)) {
-                            // only rendered inline content can leave line state;
-                            // use the same whitespace decision as layout_flow_node.
-                            if (flow_child->is_text() &&
-                                should_collapse_inter_element_whitespace(flow_child)) continue;
-                            if (!flow_child->is_element() && !flow_child->is_text()) continue;
-                            if (flow_child->is_element() &&
-                                layout_resolved_display(flow_child).outer == CSS_VALUE_NONE) continue;
-                            // Any inline-level or text sibling can leave line state
-                            // that a retained block's height cannot reconstruct.
-                            if (!flow_child->is_element() ||
-                                layout_resolved_display(flow_child).outer != CSS_VALUE_BLOCK) {
-                                block_only_flow = false;
-                                break;
-                            }
-                        }
-                    }
-                    do {
-                        float pre_advance_y = lycon->block.advance_y;
-                        if (block_only_flow &&
-                            layout_can_shift_clean_block(lycon, block, child)) {
-                            layout_shift_clean_block(lycon, child);
-                        } else {
-                            layout_flow_node(lycon, child);
-                        }
-                        if (child == static_cast<DomNode*>(rendered_legend)) {
-                            // HTML Rendering: the legend is outside the anonymous content's baseline set.
-                            lycon->block.first_line_ascender = 0.0f;
-                            lycon->block.last_line_ascender = 0.0f;
-                            if (fieldset_body_origin) *fieldset_body_origin = lycon->block.advance_y;
-                        }
-                        child->layout_height_contribution = lycon->block.advance_y - pre_advance_y;
-                        ViewBlock* child_block = child->is_element()
-                            ? lam::view_as_block(static_cast<View*>(child)) : nullptr;
-                        if (child_block && lycon->line.is_line_start) {
-                            // css 2.1 §9.5.1: refresh the next anonymous line
-                            // after a block child has contributed floats to this BFC.
-                            update_line_for_bfc_floats(lycon);
-                        }
-                        child = rendered_legend
-                            ? fieldset_next_flow_child(block, child, rendered_legend)
-                            : layout_formatting_next_child(block_elem, child);
-                        if (!child && lycon->flow_refill)
-                            child = layout_refill_flow(lycon, block);
-                    } while (child);
-                    if (!lycon->line.is_line_start) {
-                        lycon->line.is_last_line = true;
-                        line_break(lycon);
-                    } else {
-                        layout_finalize_phantom_inline_line(lycon);
-                    }
-                }
-            }
-            else if (block->display.inner == CSS_VALUE_FLEX) {
-                uint64_t t_flex_start = time_now_ns();
-                DomElement* rendered_legend = find_fieldset_rendered_legend(block);
-                if (rendered_legend) {
-                    fieldset_initialize_contents_ancestors(
-                        lycon, block->as_element(),
-                        static_cast<DomNode*>(rendered_legend));
-                    // collection must not consume or reposition this box.
-                    LayoutContextScope context_scope(lycon);
-                    LayoutViewScope view_scope(lycon);
-                    layout_flow_node(lycon, static_cast<DomNode*>(rendered_legend));
-                    if (ViewBlock* legend_view = lam::view_as_block(static_cast<View*>(rendered_legend))) {
-                        legend_view->width = max(
-                            legend_view->width,
-                            layout_compute_in_flow_child_width_extent(legend_view, true));
-                    }
-                }
-                layout_flex_content(lycon, block);
-                g_flex_layout_time += time_elapsed_ms_f(t_flex_start, time_now_ns());
-                bool vertical_fieldset = layout_block_inline_axis_is_vertical(block);
-                bool vertical_rl_fieldset = layout_block_writing_mode(block) == WM_VERTICAL_RL;
-                if (rendered_legend) {
-                    ViewBlock* legend_view = lam::view_as_block(static_cast<View*>(rendered_legend));
-                    if (legend_view) {
-                        if (vertical_fieldset) {
-                            BoxMetrics fieldset_box = layout_box_metrics(block);
-                            float legend_content_start = legend_view->x;
-                            float legend_content_width = fieldset_legend_content_width(
-                                legend_view, &legend_content_start);
-                            if (legend_content_width > 0.0f &&
-                                (!block->blk || block->block()->given_width < 0.0f)) {
-                                float block_start_border = vertical_rl_fieldset
-                                    ? fieldset_box.border.right
-                                    : fieldset_box.border.left;
-                                float legend_contribution = max(
-                                    legend_content_width - block_start_border,
-                                    0.0f);
-                                block->width += legend_contribution;
-                                float baseline_delta = legend_contribution;
-                                layout_shift_content_baselines(
-                                    lycon,block, baseline_delta);
-                                block->content_width = max(
-                                    block->width - fieldset_box.pad_border_h, 0.0f);
-                                legend_view->width = legend_content_width;
-                                legend_view->x = vertical_rl_fieldset
-                                    ? block->width - legend_view->width : 0.0f;
-                                legend_view->y = fieldset_box.border.top +
-                                    fieldset_box.padding.top;
-                                center_fieldset_legend_children(
-                                    legend_view, legend_content_start);
-                                if (!vertical_rl_fieldset) {
-                                    shift_fieldset_vertical_content_x(
-                                        block, rendered_legend, legend_contribution, true);
-                                }
-                            }
-                            float content_height = max(
-                                block->height - fieldset_box.pad_border_v,
-                                legend_view->height);
-                            block->height = content_height + fieldset_box.pad_border_v;
-                            block->content_height = content_height;
-                        } else {
-                        BoxMetrics fieldset_box = layout_box_metrics(block);
-                        if (!block->blk || block->block()->given_width < 0.0f) {
-                            float content_width = max(
-                                block->width - fieldset_box.pad_border_h,
-                                legend_view->width);
-                            block->width = content_width + fieldset_box.pad_border_h;
-                            block->content_width = max(block->content_width, content_width);
-                        }
-                        float border_top = fieldset_box.border.top;
-                        float legend_reserve = max(legend_view->height - border_top, 0.0f);
-                        for (DomNode* child = block->first_child; child; child = child->next_sibling) {
-                            if (child == static_cast<DomNode*>(rendered_legend)) continue;
-                            if (child->is_element() && child->as_element()->view_type) {
-                                child->as_element()->y += legend_reserve;
-                            } else if (child->is_text() && child->view_type) {
-                                shift_text_geometry(static_cast<View*>(child), legend_reserve,
-                                    TEXT_RECT_SHIFT_ALL);
-                            }
-                        }
-                        block->height += legend_view->height;
-                        block->content_height += legend_view->height;
-                        }
-                    }
-                }
-                update_multipass_advance_y(lycon, block);
-                finalize_block_flow(lycon, block, block->display.outer);
-                return;
-            }
-            else if (block->display.inner == CSS_VALUE_RUBY) {
-                // CSS Ruby §2.1.2: the block owns an anonymous inline Ruby.
-                layout_ruby_children(lycon, block);
-            }
-            else if (block->display.inner == CSS_VALUE_GRID) {
-                uint64_t t_grid_start = time_now_ns();
-                layout_grid_content(lycon, block);
-                g_grid_layout_time += time_elapsed_ms_f(t_grid_start, time_now_ns());
-                update_multipass_advance_y(lycon, block);
-                // CSS Grid §12.1: For inline-grid with auto width, compute
-                update_inline_multipass_width(lycon, block, false);
-                finalize_block_flow(lycon, block, block->display.outer);
-                return;
-            }
-            else if (block->display.inner == CSS_VALUE_TABLE) {
-                layout_table_block_content(lycon, block, false);
-                return;
-            }
-        } else {
-            if (block->display.inner == CSS_VALUE_FLEX) {
-                layout_empty_flex_or_grid(lycon, block, false);
-                return;
-            }
-            else if (block->display.inner == CSS_VALUE_GRID) {
-                layout_empty_flex_or_grid(lycon, block, true);
-                return;
-            }
-            else if (block->display.inner == CSS_VALUE_TABLE) {
-                layout_table_block_content(lycon, block, true);
-                return;
-            }
-        }
-        if (!lycon->line.is_line_start) {
-            lycon->line.is_last_line = true;
-            line_break(lycon);
-        } else {
-            layout_finalize_phantom_inline_line(lycon);
-        }
-        // CSS Box 4 §3.1 margin-trim: block-end — trim the last in-flow child's
-        if (block->blk && (block->block()->rare().margin_trim & MARGIN_TRIM_BLOCK_END)) {
-            View* last = block->last_placed_child();
-            while (last && last->is_block()) {
-                ViewBlock* lvb = lam::view_require_block(last);
-                if ((lvb->position && element_has_float(lvb)) ||
-                    layout_block_is_out_of_flow_positioned(lvb)) {
-                    last = last->prev_placed_view();
-                    continue;
-                }
-                break;
-            }
-            if (last && last->is_block()) {
-                ViewBlock* last_block = lam::view_require_block(last);
-                if (last_block->bound) {
-                    bool is_sc = layout_block_is_self_collapsing(last_block);
-                    if (is_sc) {
-                        // CSS Box 4 §3.1: When the last in-flow child is self-collapsing,
-                        View* prev = last_block;
-                        while (prev) {
-                            ViewBlock* vb = lam::view_require_block(prev);
-                            if (vb->bound) {
-                                vb->boundary_mut()->margin.bottom = 0;
-                                vb->bound->margin_chain_positive = 0;
-                                vb->bound->margin_chain_negative = 0;
-                            }
-                            View* p = prev->prev_placed_view();
-                            while (p && p->is_block()) {
-                                ViewBlock* pb = lam::view_require_block(p);
-                                if ((pb->position && element_has_float(pb)) ||
-                                    layout_block_is_out_of_flow_positioned(pb)) {
-                                    p = p->prev_placed_view();
-                                    continue;
-                                }
-                                break;
-                            }
-                            if (p && p->is_block() && layout_block_is_self_collapsing(lam::view_require_block(p))) {
-                                prev = p;
-                                continue;
-                            }
-                            if (p && p->is_block()) {
-                                ViewBlock* anchor = lam::view_require_block(p);
-                                if (anchor->bound) {
-                                    anchor->boundary_mut()->margin.bottom = 0;
-                                    anchor->bound->margin_chain_positive = 0;
-                                    anchor->bound->margin_chain_negative = 0;
-                                }
-                                lycon->block.advance_y = anchor->y + anchor->height;
-                            } else {
-                                lycon->block.advance_y = 0;
-                            }
-                            break;
-                        }
-                    } else {
-                        float trimmed = last_block->boundary()->margin.bottom;
-                        if (trimmed != 0) {
-                            lycon->block.advance_y -= trimmed;
-                            last_block->boundary_mut()->margin.bottom = 0;
-                        }
-                        last_block->bound->margin_chain_positive = 0;
-                        last_block->bound->margin_chain_negative = 0;
-                    }
-                }
-            }
-        }
-        finalize_block_flow(lycon, block, block->display.outer);
+    if (is_replaced_element || (block->form_control() && block->tag() != MARKUP_NAME_BUTTON)) {
+        layout_replaced_block_content(lycon, block);
+        return;
     }
+
+    DomElement* element = block->as_element();
+    // MathML owns its semantic children, including inert annotations.
+    bool math = element && layout_is_mathml_root(element) &&
+        layout_resolved_display(block).inner == CSS_VALUE_MATH;
+    DomNode* child = element && !math ? layout_formatting_first_child(element) : nullptr;
+    CssEnum inner = block->display.inner;
+    bool flow = inner == CSS_VALUE_FLOW || inner == CSS_VALUE_FLOW_ROOT;
+    if (!child && lycon->flow_refill && flow) child = layout_refill_flow(lycon, block);
+
+    if (inner == CSS_VALUE_FLEX || inner == CSS_VALUE_GRID) {
+        layout_flex_grid_block(lycon, block, child != nullptr);
+        return;
+    }
+    if (inner == CSS_VALUE_TABLE) {
+        layout_table_block_content(lycon, block, !child);
+        return;
+    }
+    if (child && (flow || is_table_internal_display(inner))) {
+        // anonymous table fixup replaces the child chain before flow starts.
+        if (flow && wrap_orphaned_table_children(lycon, element)) child = element->first_child;
+        if (is_multicol_container(block)) {
+            layout_multicol_content(lycon, block);
+            block_context_refresh_descendant_float_geometry(block_context_find_bfc(&lycon->block), block);
+            finalize_block_flow(lycon, block, block->display.outer);
+            return;
+        }
+        layout_normal_flow_children(lycon, block, child, fieldset_body_origin);
+    } else if (child && inner == CSS_VALUE_RUBY) {
+        layout_ruby_children(lycon, block);
+    }
+    if (!lycon->line.is_line_start) {
+        lycon->line.is_last_line = true;
+        line_break(lycon);
+    } else {
+        layout_finalize_phantom_inline_line(lycon);
+    }
+    layout_trim_block_end(lycon, block);
+    finalize_block_flow(lycon, block, block->display.outer);
 }
 
 void layout_svg_foreign_object(LayoutContext* lycon, DomElement* element, float width, float height) {
     if (!lycon || !element || width <= 0.0f || height <= 0.0f) return;
-    LayoutViewScope view_scope(lycon); LayoutFontScope font_scope(lycon);
-    BlockContext saved_block = lycon->block; Linebox saved_line = lycon->line;
+    LayoutViewScope view_scope(lycon);
+    LayoutContextScope context(lycon);
     AvailableSpace saved_space = lycon->available_space;
     ViewBlock* block = lam::view_require_block(set_view(lycon, RDT_VIEW_BLOCK, element));
     dom_node_resolve_style(element, lycon);
@@ -6705,11 +6617,15 @@ void layout_svg_foreign_object(LayoutContext* lycon, DomElement* element, float 
     block->display.outer = CSS_VALUE_BLOCK; block->display.inner = CSS_VALUE_FLOW_ROOT;
     block->ensure_block(lycon); block->ensure_position(lycon);
     block->x = block->y = 0.0f;
-    block->width = block->content_width = width; block->height = block->content_height = height;
+    auto set_viewport = [&]() {
+        block->width = block->content_width = width;
+        block->height = block->content_height = height;
+    };
+    set_viewport();
     layout_store_given_axis(lycon, block, width, true, true);
     layout_store_given_axis(lycon, block, height, false, true);
     block_context_init(&lycon->block, block, lycon->pool);
-    lycon->block.parent = lam::up(&saved_block);
+    lycon->block.parent = lam::up(&context.saved_block);
     lycon->block.content_width = lycon->block.given_width = width;
     lycon->block.content_height = lycon->block.given_height = height;
     lycon->block.max_width = width; lycon->block.float_right_edge = width;
@@ -6718,8 +6634,8 @@ void layout_svg_foreign_object(LayoutContext* lycon, DomElement* element, float 
     setup_line_height(lycon, block); layout_setup_block_font_metrics(lycon);
     line_init(lycon, 0.0f, width);
     layout_block_inner_content(lycon, block);
-    block->width = block->content_width = width; block->height = block->content_height = height;
-    lycon->block = saved_block; lycon->line = saved_line; lycon->available_space = saved_space;
+    set_viewport();
+    lycon->available_space = saved_space;
 }
 
 void layout_svg_foreign_objects(LayoutContext* lycon, DomElement* element, unsigned depth) {
@@ -7991,6 +7907,389 @@ static void layout_apply_vertical_block_justify_self(ViewBlock* block,
                                     available_height);
 }
 
+// only in-flow block-level boxes enter this stage. A vertical BFC publishes
+// logical avoidance in BlockFlowOutput for the later physical-axis mapping.
+static BlockFloatFitResult layout_block_float_constraints(LayoutContext* lycon, ViewBlock* block,
+        BlockContext* pa_block, ViewBlock* containing, bool vertical_float_flow, bool is_block_level_replaced) {
+    BlockContext* parent_bfc = block_context_find_bfc(pa_block);
+    if (!parent_bfc || (!parent_bfc->left_float_count && !parent_bfc->right_float_count)) return {};
+    LayoutAxis inline_axis = vertical_float_flow ? LAYOUT_AXIS_Y : LAYOUT_AXIS_X;
+    LayoutAxis block_axis = vertical_float_flow ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y;
+    float parent_inline_size = vertical_float_flow ? pa_block->content_height : pa_block->content_width;
+    float parent_block_size = vertical_float_flow ? pa_block->content_width : pa_block->content_height;
+    LayoutFloatMetrics metrics = layout_float_metrics(block, containing);
+    float block_margin_top = metrics.margin.top;
+    bool margin_will_collapse_with_parent = false;
+    if (!vertical_float_flow && block_margin_top > 0 && block->y == 0) {
+        ViewBlock* pa = lam::view_as_block(block->parent_view());
+        if (pa && pa->parent_view()) {
+            bool pa_creates_bfc = block_context_establishes_bfc(pa);
+            float pa_decoration_top = layout_axis_decoration_start(
+                pa->bound ? pa->boundary() : nullptr, LAYOUT_AXIS_Y);
+            margin_will_collapse_with_parent = !pa_creates_bfc && pa_decoration_top == 0;
+        }
+    }
+    float effective_margin = margin_will_collapse_with_parent ? 0 : block_margin_top;
+    float y_in_bfc = block->y + effective_margin;
+    if (vertical_float_flow) {
+        // the used normal-block anchor already includes its adjoining start margin.
+        y_in_bfc = block->y + layout_vertical_block_prefix_adjustment(
+            containing, static_cast<View*>(block));
+    }
+    float x_in_bfc = block->x;
+    BlockContextOffset parent_offset = block_context_offset_to_bfc(
+        block->parent_view(), parent_bfc);
+    y_in_bfc += parent_offset.y;
+    x_in_bfc += parent_offset.x;
+    // a block split out of an inline shares the containing block's BFC interval.
+    float border_inline = layout_block_float_fit_border_size(block, inline_axis, parent_inline_size);
+    bool has_explicit_inline = border_inline >= 0.0f;
+    bool stretch_constraint = layout_axis_uses_stretch_size(block->blk, inline_axis);
+    if (block->blk) {
+        LayoutAxisRefs refs(block->block_mut(), inline_axis);
+        stretch_constraint |= *refs.minimum_type == CSS_VALUE_STRETCH ||
+            *refs.maximum_type == CSS_VALUE_STRETCH;
+    }
+    if (stretch_constraint) has_explicit_inline = false;
+    float required_inline = has_explicit_inline ? border_inline : 0.0f;
+    bool is_table = block->display.inner == CSS_VALUE_TABLE || block->view_type == RDT_VIEW_TABLE;
+    if (!has_explicit_inline && (is_table || is_block_level_replaced) && block->is_element()) {
+        IntrinsicSizes intrinsic = vertical_float_flow
+            ? intrinsic_sizes_for_axis(measure_intrinsic_sizes(lycon, block, lycon->available_space), false)
+            : layout_measure_intrinsic_widths(lycon, block->as_element());
+        required_inline = intrinsic.min_content + layout_axis_box_metrics(block, inline_axis).pad_border;
+    }
+    if (has_explicit_inline || required_inline > 0.0f) {
+        required_inline += metrics.margin.left + metrics.margin.right;
+    }
+    float border_block = layout_block_float_fit_border_size(block, block_axis, parent_block_size);
+    bool auto_block = border_block < 0.0f;
+    float query_extent = auto_block ? max(parent_bfc->lowest_float_bottom - y_in_bfc, 1.0f) : border_block;
+    auto fit_at = [&](float y) {
+        return find_block_float_fit(parent_bfc, y, x_in_bfc, parent_inline_size, query_extent,
+            parent_bfc->lowest_float_bottom, auto_block, has_explicit_inline, required_inline,
+            metrics.margin.left, metrics.margin.right, block->source_loc());
+    };
+    BlockFloatFitResult fit = fit_at(y_in_bfc);
+    bool resolve_clearance = layout_position_has_clear(block->position);
+    if (resolve_clearance) {
+        float clear_y = block_context_clear_y(parent_bfc, block->positionp()->clear);
+        // CSS2 §9.5.2 compares the clear:none hypothetical fit before introducing clearance.
+        float hypothetical_y = fit.y;
+        if (!vertical_float_flow && fit.y == y_in_bfc) {
+            hypothetical_y -= sibling_margin_collapse_amount(block);
+        }
+        if (hypothetical_y < clear_y) {
+            block->ensure_boundary(lycon);
+            block->bound->has_clearance = true;
+            pa_block->saved_clear_y = clear_y - parent_offset.y;
+            fit = fit_at(clear_y);
+        }
+    }
+    block->ensure_block(lycon);
+    block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_clearance_resolved, resolve_clearance);
+    block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_inline_start, fit.offset_x);
+    block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_inline_reduction, fit.width_reduction);
+    // physical-width consumers run before vertical publication; only horizontal flows use these slots.
+    float bfc_shift_down = fit.y - y_in_bfc;
+    block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_block_shift, bfc_shift_down);
+    if (bfc_shift_down > 0.0f ||
+        (bfc_shift_down < 0.0f && pa_block->saved_clear_y >= 0.0f)) {
+        block->y += bfc_shift_down;
+        pa_block->advance_y += bfc_shift_down;
+    }
+    return fit;
+}
+
+static void layout_finalize_fieldset(LayoutContext* lycon, ViewBlock* block, float fieldset_body_origin) {
+    bool is_flow_fieldset = block->display.inner == CSS_VALUE_FLOW ||
+        block->display.inner == CSS_VALUE_FLOW_ROOT;
+    bool is_vertical_writing = layout_block_inline_axis_is_vertical(block);
+    bool is_vertical_rl = layout_block_writing_mode(block) == WM_VERTICAL_RL;
+    BoxMetrics fieldset_box = layout_box_metrics(block);
+    float legend_shift = fieldset_box.border.top + fieldset_box.padding.top;
+    if (is_vertical_writing && is_flow_fieldset) {
+        DomElement* rendered_legend = find_fieldset_rendered_legend(block);
+        // Depth truncation can leave the selected legend without a generated box.
+        ViewBlock* first_legend = rendered_legend
+            ? lam::view_as_block(static_cast<View*>(rendered_legend)) : nullptr;
+        if (first_legend && first_legend->view_type) {
+            float legend_content_width = 0.0f;
+            float legend_content_start = first_legend->x;
+            legend_content_width = fieldset_legend_content_width(
+                first_legend, &legend_content_start);
+            if (legend_content_width > 0.0f) {
+                float legend_leading = max(
+                    first_legend->width - legend_content_width, 0.0f);
+                float block_start_border = is_vertical_rl
+                    ? fieldset_box.border.right : fieldset_box.border.left;
+                block->width = max(
+                    block->width - block_start_border - legend_leading, 0.0f);
+                float block_start_padding = is_vertical_rl
+                    ? fieldset_box.padding.right : fieldset_box.padding.left;
+                block->content_width = max(block->width - fieldset_box.border_h, 0.0f);
+                first_legend->width = legend_content_width;
+                first_legend->x = is_vertical_rl
+                    ? block->width - first_legend->width : 0.0f;
+                first_legend->y = fieldset_box.border.top + fieldset_box.padding.top;
+                center_fieldset_legend_children(
+                    first_legend, legend_content_start);
+                // so vertical-lr and vertical-rl use the same invariant.
+                align_fieldset_vertical_content_to_legend(
+                    block, rendered_legend, is_vertical_rl,
+                    block_start_padding);
+                if (fieldset_body_origin >= 0.0f) {
+                    // the body baseline set follows the same source-to-used origin as its boxes.
+                    float used_body_origin = (is_vertical_rl
+                        ? block->width - first_legend->x
+                        : first_legend->x + first_legend->width) + block_start_padding;
+                    layout_shift_content_baselines(lycon,block,
+                        used_body_origin - fieldset_body_origin);
+                    lycon->block.first_line_ascender = block->block()->first_line_baseline;
+                    lycon->block.last_line_ascender = block->block()->last_line_baseline;
+                }
+            }
+        }
+    }
+    if (legend_shift > 0 && !is_vertical_writing) {
+        DomElement* rendered_legend = find_fieldset_rendered_legend(block);
+        ViewBlock* first_legend = rendered_legend
+            ? lam::view_as_block(static_cast<View*>(rendered_legend)) : nullptr;
+        if (first_legend && first_legend->view_type) {
+            first_legend->y -= legend_shift;
+            bool passed_legend = false;
+            for (DomNode* child = block->first_child; child; child = child->next_sibling) {
+                if (child == static_cast<DomNode*>(rendered_legend)) {
+                    passed_legend = true;
+                    continue;
+                }
+                if (!is_flow_fieldset && !passed_legend) continue;
+                if (child->is_element() && child->as_element()->view_type) {
+                    child->as_element()->y -= fieldset_box.border.top;
+                } else if (child->is_text() && child->view_type) {
+                    shift_text_geometry(static_cast<View*>(child), -fieldset_box.border.top,
+                        TEXT_RECT_SHIFT_ALL);
+                }
+            }
+            block->height -= fieldset_box.border.top;
+            if (block->content_height > fieldset_box.border.top)
+                block->content_height -= fieldset_box.border.top;
+        }
+    }
+}
+
+static void layout_finalize_normal_block(LayoutContext* lycon, ViewBlock* block, BlockContext* pa_block,
+        Linebox* pa_line, bool is_float, float fieldset_body_origin) {
+    recompute_inline_descendant_bounds(static_cast<View*>(block), font_box_handle(&lycon->font));
+    if (layout_is_svg_viewport(block->tag()) && block->blk) {
+        // descendant bounds cannot replace a constrained SVG viewport.
+        for (LayoutAxis axis : layout_axes()) {
+            float given = layout_axis_given_size(block->block(), axis);
+            if (given < 0.0f) continue;
+            LayoutAxisRefs refs(block, axis);
+            bool horizontal = refs.horizontal();
+            float used = layout_apply_min_max_axis(block, given, horizontal, false);
+            float& content = horizontal ? block->content_width : block->content_height;
+            content = layout_content_size_if_border_box(block, used, horizontal);
+            refs.set_size(layout_uses_border_box(block) ? layout_floor_border_box_axis(block, used, horizontal)
+                : layout_border_size_from_content_box(block, content, horizontal));
+        }
+    }
+    if (block->tag() == MARKUP_NAME_FIELDSET && block->first_child)
+        layout_finalize_fieldset(lycon, block, fieldset_body_origin);
+    // CSS 2.1 §10.3.4: For block-level replaced elements (SVG, IMG) with auto margins,
+    // Skip floats and inline-level elements — their auto margins resolve to 0 (CSS 2.1 §10.3.5, §10.3.2).
+    if (block->bound && block->display.inner == RDT_DISPLAY_REPLACED && !is_float &&
+        block->display.outer != CSS_VALUE_INLINE_BLOCK && block->display.outer != CSS_VALUE_INLINE &&
+        (block->boundary()->margin.left_type == CSS_VALUE_AUTO || block->boundary()->margin.right_type == CSS_VALUE_AUTO)) {
+        layout_resolve_in_flow_margins_after_width_change(
+            lycon, block, pa_block->content_width, is_float);
+    }
+    // CSS 2.2 Section 8.3.1: Margins collapse when parent has no border/padding
+    // IMPORTANT: Elements that establish a BFC do NOT collapse margins with their children
+    // CSS 2.1 §8.3.1: Bottom margin of parent collapses with last child's bottom margin
+    bool has_border_bottom = block->bound && block->boundary_mut()->border && block->boundary_mut()->border->width.bottom > 0;
+    bool has_padding_bottom = block->bound && block->boundary_mut()->padding.bottom > 0;
+    // CSS 2.1 §9.4.1: Elements that establish a BFC prevent margin collapsing
+    bool creates_bfc_for_collapse = block_context_establishes_bfc(block);
+    // CSS 2.1 §8.3.1: Bottom margins only collapse when parent has auto computed height.
+    // Per CSS 2.1 erratum q313, min-height has no influence on bottom margin adjacency.
+    bool has_explicit_height = layout_axis_has_given_size(block, false);
+    bool quirky_container_bottom = is_quirky_container(block, lycon);
+    if (block && !layout_block_inline_axis_is_vertical(block) &&
+        !has_border_bottom && !has_padding_bottom && !creates_bfc_for_collapse &&
+        !has_explicit_height && layout_rendered_first_placed_child(block)) {
+        // CSS 2.2 Section 8.3.1: An empty block allows margins to collapse "through" it when:
+        View* last_in_flow = margin_collapse_last_in_flow_child(block);
+        // CSS 2.2 Section 8.3.1: Margins collapse through self-collapsing blocks
+        // CSS 2.1 §9.2.1.1: Zero-height inline content is wrapped in implicit
+        View* effective_last = margin_collapse_effective_last_child(last_in_flow);
+        if (effective_last && effective_last->is_block() && lam::view_require_block(effective_last)->bound) {
+            ViewBlock* last_child_block = lam::view_require_block(effective_last);
+            // CSS 2.1 §8.3.1: Check if last child has margin to collapse with parent.
+            bool child_mb_is_quirky = quirky_container_bottom &&
+                has_quirky_margin(last_child_block, false);
+            float effective_child_mb = child_mb_is_quirky ? 0 : last_child_block->boundary()->margin.bottom;
+            if (effective_child_mb != 0 || (!child_mb_is_quirky && has_margin_chain(last_child_block->bound))) {
+                // CSS 2.1 §8.3.1: Bottom margins collapse regardless of sign (positive or negative).
+                // CSS 2.2 Section 8.3.1: Margins collapse only if there's NO content separating them.
+                bool has_content_after = margin_collapse_has_separating_content_after(effective_last);
+                if (!has_content_after && !last_child_block->boundary()->clearance_in_margin_chain) {
+                    // CSS 2.1 §8.3.1: If the last child's margin chain includes a
+                    float parent_margin = block->bound ? block->boundary()->margin.bottom : 0;
+                    // CSS 2.1 §8.3.1: Use chain-aware collapse when the child has chain components.
+                    float margin_bottom;
+                    float chain_pos = 0, chain_neg = 0;
+                    if (!child_mb_is_quirky && has_margin_chain(last_child_block->bound)) {
+                        float parent_pos, parent_neg;
+                        margin_to_chain(parent_margin, &parent_pos, &parent_neg);
+                        chain_pos = max(parent_pos, last_child_block->boundary()->margin_chain_positive);
+                        chain_neg = min(parent_neg, last_child_block->boundary()->margin_chain_negative);
+                        margin_bottom = chain_pos + chain_neg;
+                    } else {
+                        float child_positive, child_negative;
+                        margin_to_chain(parent_margin, &chain_pos, &chain_neg);
+                        margin_to_chain(effective_child_mb, &child_positive, &child_negative);
+                        include_margin_chain(&chain_pos, &chain_neg, child_positive, child_negative);
+                        margin_bottom = chain_pos + chain_neg;
+                    }
+                    // CSS 2.1 §10.6.3 + erratum q313: The collapsible margin was already
+                    if (!block->bound) {
+                        block->ensure_boundary(lycon);
+                    }
+                    float own_mb = block->boundary()->margin.bottom;
+                    block->boundary_mut()->margin.bottom = margin_bottom;
+                    block->bound->margin_chain_positive = chain_pos;
+                    block->bound->margin_chain_negative = chain_neg;
+                    block->bound->collapsed_through_mb = max(0.f, margin_bottom - own_mb);
+                    set_margin_chain(last_child_block->boundary_mut(), 0.0f, 0.0f);
+                }
+            }
+        }
+    }
+    // CSS 2.1 §8.3.1: Transitive margin adjacency through self-collapsing children.
+    if (block && !layout_block_inline_axis_is_vertical(block) && block->bound &&
+        block->boundary_mut()->margin.bottom != block->boundary_mut()->margin.top &&
+        !has_border_bottom && !has_padding_bottom && !creates_bfc_for_collapse &&
+        !has_explicit_height && !block->boundary()->has_clearance) {
+        bool has_border_t = block->boundary_mut()->border && block->boundary_mut()->border->width.top > 0;
+        bool has_padding_t = block->boundary()->padding.top > 0;
+        if (!has_border_t && !has_padding_t) {
+            bool all_self_collapsing = true;
+            bool has_any_in_flow = false;
+            View* sc_child = lam::view_require_element(block)->first_placed_child();
+            while (sc_child) {
+                if (sc_child->is_block()) {
+                    ViewBlock* vb = lam::view_require_block(sc_child);
+                    bool oof = (vb->position && element_has_float(vb)) ||
+                        layout_block_is_out_of_flow_positioned(vb);
+                    if (!oof) {
+                        has_any_in_flow = true;
+                        if (!layout_block_is_self_collapsing(vb)) {
+                            all_self_collapsing = false;
+                            break;
+                        }
+                        // CSS 2.1 §9.5.2: clearance breaks margin adjacency.
+                        if (vb->bound && vb->boundary_mut()->clearance_in_margin_chain) {
+                            all_self_collapsing = false;
+                            break;
+                        }
+                    }
+                } else if (sc_child->view_type) {
+                    if (sc_child->height > 0) {
+                        all_self_collapsing = false;
+                        break;
+                    }
+                    // CSS Inline 3 §2.1: zero-height inline with non-zero inline-axis
+                    if (sc_child->view_type == RDT_VIEW_INLINE &&
+                        is_inline_substantial(lam::view_require_element(sc_child))) {
+                        all_self_collapsing = false;
+                        break;
+                    }
+                }
+                View* next = static_cast<View*>(sc_child->next_sibling);
+                next = layout_first_view_with_type(next);
+                sc_child = next;
+            }
+            if (has_any_in_flow && all_self_collapsing) {
+                float old_mt = block->boundary()->margin.top;
+                float new_mt = block->boundary()->margin.bottom;
+                float delta = new_mt - old_mt;
+                block->boundary_mut()->margin.top = new_mt;
+                block->boundary_mut()->margin.bottom = 0;  // consumed by unified collapse
+                block->bound->margin_chain_positive = 0;
+                block->bound->margin_chain_negative = 0;
+                block->y += delta;
+                // CSS 2.1 §10.6.4: The parent block's y changed; adjust any abs-pos
+                if (delta != 0 && (!block->position || block->positionp()->position == CSS_VALUE_STATIC)) {
+                    adjust_abs_descendants_y(lam::view_require_element(block), delta);
+                }
+                // CSS 2.1 §8.3.1: All self-collapsing children's margins were absorbed
+                View* fix_child = lam::view_require_element(block)->first_placed_child();
+                while (fix_child) {
+                    if (fix_child->is_block()) {
+                        ViewBlock* vb = lam::view_require_block(fix_child);
+                        bool oof = (vb->position && element_has_float(vb)) ||
+                            layout_block_is_out_of_flow_positioned(vb);
+                        if (!oof) {
+                            float child_delta = -vb->y;  // resetting to 0
+                            vb->y = 0;
+                            if (vb->bound) vb->boundary_mut()->margin.top = 0;
+                            if (child_delta != 0 &&
+                                (!vb->position || vb->positionp()->position == CSS_VALUE_STATIC)) {
+                                adjust_abs_descendants_y(lam::view_require_element(vb), child_delta);
+                            }
+                        }
+                    }
+                    View* next = static_cast<View*>(fix_child->next_sibling);
+                    next = layout_first_view_with_type(next);
+                    fix_child = next;
+                }
+                // CSS 2.1 §8.3.1: Floats inside this block were positioned in
+                shift_descendant_float_boxes(
+                    block_context_find_bfc(&lycon->block), block, delta);
+            }
+        }
+    }
+    // CSS 2.1 §10.6.7: In certain cases (BFC roots with AUTO height), the heights
+    bool creates_bfc = block->scroller &&
+                       (block->scroll()->overflow_x != CSS_VALUE_VISIBLE ||
+                        block->scroll()->overflow_y != CSS_VALUE_VISIBLE);
+    if (!layout_block_inline_axis_is_vertical(block) && lycon->block.establishing_element == block &&
+            (creates_bfc || lycon->block.is_bfc_root) && !has_explicit_height) {
+        float active_bottom = block_context_float_bottom(&lycon->block);
+        float bottom = max(active_bottom, lycon->block.lowest_float_bottom);
+        if (bottom > block->height)
+            block->height = layout_apply_min_max_axis(block, bottom, false, true);
+        // only live floats can overflow the constrained clip.
+        if (active_bottom > block->height && block->scroller && block->scroll()->has_clip)
+            block->scroll_mut()->clip.bottom = block->height;
+    }
+    // CSS 2.1 §10.5: Re-resolve percentage heights for absolutely positioned children.
+    if (block->position && block->positionp()->first_abs_child) {
+        bool had_auto_height = !layout_axis_has_given_size(block, false);
+        bool had_percent_height = block->blk && !isnan(block->block()->given_height_percent);
+        if (had_auto_height || had_percent_height) {
+            re_resolve_abs_children_vertical(lycon, block);
+        }
+    }
+    // IMPORTANT: Floats must be added to the BFC root, not just the immediate parent
+    if (block->position && element_has_float(block)) {
+        // CSS 2.1 §9.5.1: A float encountered on a non-empty line can stay on
+        // existing line content. Auto-width floats must be checked here after
+        float minimum_margin_block_start = NAN;
+        if (same_line_float_needs_next_line(pa_block, pa_line, block)) {
+            float line_height = pa_block->line_height > 0 ? pa_block->line_height : 18.0f;
+            minimum_margin_block_start = pa_block->advance_y + line_height;
+        }
+        layout_float_element(lycon, block, minimum_margin_block_start);
+        BlockContext* bfc = block_context_find_bfc(pa_block);
+        if (!bfc) bfc = pa_block;
+        block_context_add_float(bfc, block, lycon);
+        adjust_current_line_after_same_line_float(pa_block, pa_line, bfc, block);
+    }
+}
+
 __attribute__((noinline))
 void layout_block_content(LayoutContext* lycon, ViewBlock* block, BlockContext *pa_block,
                           Linebox *pa_line, float* out_original_margin_top,
@@ -8001,13 +8300,16 @@ void layout_block_content(LayoutContext* lycon, ViewBlock* block, BlockContext *
     if (layout_block_content_count % 5000 == 0) {
         log_notice("layout_block_content: count=%d", layout_block_content_count);
     }
-    if (block->blk) {
-        block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_block_shift, 0.0f);
-        block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_inline_start, 0.0f);
-        block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_inline_reduction, 0.0f);
-        block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_clearance_resolved, false);
-        block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::initial_letter_float_clearance, false);
-        block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::vertical_geometry_published, false);
+    // a fresh block has default flow output. Clear only the placement
+    // fields of a reused record, preserving inherited clamp and trim state.
+    if (block->blk && block->blk->ext) {
+        BlockFlowOutput& flow = block->blk->ext->flow;
+        flow.bfc_float_avoidance_block_shift = 0.0f;
+        flow.bfc_float_avoidance_inline_start = 0.0f;
+        flow.bfc_float_avoidance_inline_reduction = 0.0f;
+        flow.bfc_clearance_resolved = false;
+        flow.initial_letter_float_clearance = false;
+        flow.vertical_geometry_published = false;
     }
     block->x = pa_line->left;  block->y = pa_block->advance_y;
     // a page flow consumes forced breaks and a full fragmentainer before the box is placed
@@ -8021,9 +8323,7 @@ void layout_block_content(LayoutContext* lycon, ViewBlock* block, BlockContext *
     // must not overlap the margin box of any floats in the same block formatting context
     bool is_block_level_replaced = (block->display.outer == CSS_VALUE_BLOCK &&
                                     block->display.inner == RDT_DISPLAY_REPLACED);
-    bool is_normal_flow = !is_float &&
-        (!block->position || (block->positionp()->position != CSS_VALUE_ABSOLUTE &&
-                              block->positionp()->position != CSS_VALUE_FIXED));
+    bool is_normal_flow = !is_float && !layout_view_is_abs_or_fixed(block);
     bool is_block_level_for_clear = block->display.outer != CSS_VALUE_INLINE &&
         block->display.outer != CSS_VALUE_INLINE_BLOCK;
     pa_block->saved_clear_y = -1.0f;
@@ -8051,103 +8351,12 @@ void layout_block_content(LayoutContext* lycon, ViewBlock* block, BlockContext *
     bool should_avoid_floats = (establishes_bfc || is_block_level_replaced) &&
         is_normal_flow && is_block_level_for_clear;
     bool vertical_float_flow = layout_block_inline_axis_is_vertical(justify_self_containing_block);
-    float bfc_float_offset_x = 0;
-    float bfc_available_width_reduction = 0;
-    float bfc_shift_down = 0;  // Amount to shift down if element doesn't fit beside floats
-    BlockContext* parent_bfc = nullptr;
-    if (should_avoid_floats) {
-        parent_bfc = block_context_find_bfc(pa_block);
-        if (parent_bfc && (parent_bfc->left_float_count > 0 || parent_bfc->right_float_count > 0)) {
-            LayoutAxis inline_axis = vertical_float_flow ? LAYOUT_AXIS_Y : LAYOUT_AXIS_X;
-            LayoutAxis block_axis = vertical_float_flow ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y;
-            float parent_inline_size = vertical_float_flow ? pa_block->content_height : pa_block->content_width;
-            float parent_block_size = vertical_float_flow ? pa_block->content_width : pa_block->content_height;
-            LayoutFloatMetrics metrics = layout_float_metrics(block, justify_self_containing_block);
-            float block_margin_top = metrics.margin.top;
-            bool margin_will_collapse_with_parent = false;
-            if (!vertical_float_flow && block_margin_top > 0 && block->y == 0) {
-                ViewBlock* pa = lam::view_as_block(block->parent_view());
-                if (pa && pa->parent_view()) {
-                    bool pa_creates_bfc = block_context_establishes_bfc(pa);
-                    float pa_decoration_top = layout_axis_decoration_start(
-                        pa->bound ? pa->boundary() : nullptr, LAYOUT_AXIS_Y);
-                    margin_will_collapse_with_parent = !pa_creates_bfc && pa_decoration_top == 0;
-                }
-            }
-            float effective_margin = margin_will_collapse_with_parent ? 0 : block_margin_top;
-            float y_in_bfc = block->y + effective_margin;
-            if (vertical_float_flow) {
-                // the used normal-block anchor already includes its adjoining start margin.
-                y_in_bfc = block->y + layout_vertical_block_prefix_adjustment(
-                    justify_self_containing_block, static_cast<View*>(block));
-            }
-            float x_in_bfc = block->x;
-            BlockContextOffset parent_offset = block_context_offset_to_bfc(
-                block->parent_view(), parent_bfc);
-            y_in_bfc += parent_offset.y;
-            x_in_bfc += parent_offset.x;
-            // a block split out of an inline shares the containing block's BFC interval.
-            float border_inline = layout_block_float_fit_border_size(block, inline_axis, parent_inline_size);
-            bool has_explicit_inline = border_inline >= 0.0f;
-            bool stretch_constraint = layout_axis_uses_stretch_size(block->blk, inline_axis);
-            if (block->blk) {
-                LayoutAxisRefs refs(block->block_mut(), inline_axis);
-                stretch_constraint |= *refs.minimum_type == CSS_VALUE_STRETCH ||
-                    *refs.maximum_type == CSS_VALUE_STRETCH;
-            }
-            if (stretch_constraint) has_explicit_inline = false;
-            float required_inline = has_explicit_inline ? border_inline : 0.0f;
-            bool is_table = block->display.inner == CSS_VALUE_TABLE || block->view_type == RDT_VIEW_TABLE;
-            if (!has_explicit_inline && (is_table || is_block_level_replaced) && block->is_element()) {
-                IntrinsicSizes intrinsic = vertical_float_flow
-                    ? intrinsic_sizes_for_axis(measure_intrinsic_sizes(lycon, block, lycon->available_space), false)
-                    : layout_measure_intrinsic_widths(lycon, block->as_element());
-                required_inline = intrinsic.min_content + layout_axis_box_metrics(block, inline_axis).pad_border;
-            }
-            if (has_explicit_inline || required_inline > 0.0f) {
-                required_inline += metrics.margin.left + metrics.margin.right;
-            }
-            float border_block = layout_block_float_fit_border_size(block, block_axis, parent_block_size);
-            bool auto_block = border_block < 0.0f;
-            float query_extent = auto_block ? max(parent_bfc->lowest_float_bottom - y_in_bfc, 1.0f) : border_block;
-            BlockFloatFitResult fit = find_block_float_fit(parent_bfc, y_in_bfc, x_in_bfc,
-                parent_inline_size, query_extent, parent_bfc->lowest_float_bottom, auto_block,
-                has_explicit_inline, required_inline, metrics.margin.left, metrics.margin.right, block->source_loc());
-            bool resolve_clearance = is_block_level_for_clear && layout_position_has_clear(block->position);
-            if (resolve_clearance) {
-                float clear_y = block_context_clear_y(parent_bfc, block->positionp()->clear);
-                // CSS2 §9.5.2 compares the clear:none hypothetical fit before introducing clearance.
-                float hypothetical_y = fit.y;
-                if (!vertical_float_flow && is_normal_flow && fit.y == y_in_bfc) {
-                    hypothetical_y -= sibling_margin_collapse_amount(block);
-                }
-                if (hypothetical_y < clear_y) {
-                    block->ensure_boundary(lycon);
-                    block->bound->has_clearance = true;
-                    pa_block->saved_clear_y = clear_y - parent_offset.y;
-                    fit = find_block_float_fit(parent_bfc, clear_y, x_in_bfc,
-                        parent_inline_size, query_extent, parent_bfc->lowest_float_bottom, auto_block,
-                        has_explicit_inline, required_inline, metrics.margin.left, metrics.margin.right, block->source_loc());
-                }
-            }
-            block->ensure_block(lycon);
-            block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_clearance_resolved, resolve_clearance);
-            block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_inline_start, fit.offset_x);
-            block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_inline_reduction, fit.width_reduction);
-            // physical-width consumers run before vertical publication; only horizontal flows use these slots.
-            if (!vertical_float_flow) {
-                bfc_float_offset_x = fit.offset_x;
-                bfc_available_width_reduction = fit.width_reduction;
-            }
-            bfc_shift_down = fit.y - y_in_bfc;
-            block->blk->set_flow(layout_prop_pool(lycon), &BlockFlowOutput::bfc_float_avoidance_block_shift, bfc_shift_down);
-            if (bfc_shift_down > 0.0f ||
-                (bfc_shift_down < 0.0f && pa_block->saved_clear_y >= 0.0f)) {
-                block->y += bfc_shift_down;
-                pa_block->advance_y += bfc_shift_down;
-            }
-        }
-    }
+    BlockFloatFitResult fit = {};
+    if (should_avoid_floats)
+        fit = layout_block_float_constraints(lycon, block, pa_block, justify_self_containing_block,
+            vertical_float_flow, is_block_level_replaced);
+    float bfc_float_offset_x = vertical_float_flow ? 0.0f : fit.offset_x;
+    float bfc_available_width_reduction = vertical_float_flow ? 0.0f : fit.width_reduction;
     if (establishes_bfc) {
         lycon->block.is_bfc_root = true;
         lycon->block.establishing_element = lam::up(block);
@@ -9328,16 +9537,10 @@ void layout_block_content(LayoutContext* lycon, ViewBlock* block, BlockContext *
         *out_original_margin_top = block->boundary()->margin.top;
         block->x += block->boundary()->margin.left;
         block->y += block->boundary()->margin.top;
-        if (bfc_float_offset_x > 0) {
-            block->x += bfc_float_offset_x;
-        }
-    }
-    else {
+    } else {
         block->x += used_inline_start_margin;
-        if (bfc_float_offset_x > 0) {
-            block->x += bfc_float_offset_x;
-        }
     }
+    if (bfc_float_offset_x > 0.0f) block->x += bfc_float_offset_x;
     // IMPORTANT: Apply clear BEFORE setting up inline context and laying out children
     // CSS 2.1 §9.5.2: 'clear' applies only to block-level elements, not inline-level
     if (is_block_level_for_clear && layout_position_has_clear(block->position) &&
@@ -9649,309 +9852,7 @@ void layout_block_content(LayoutContext* lycon, ViewBlock* block, BlockContext *
             block, details_default_summary_line, false);
         block->content_height = details_default_summary_line;
     }
-    recompute_inline_descendant_bounds(static_cast<View*>(block), font_box_handle(&lycon->font));
-    if (layout_is_svg_viewport(block->tag()) && block->blk) {
-        bool is_border_box = layout_uses_border_box(block);
-        if (block->block()->given_width >= 0.0f) {
-            // descendant-bound recomputation must not restore an unconstrained SVG viewport.
-            float used_width = layout_apply_min_max_axis(block, block->block()->given_width, true, false);
-            block->content_width = layout_content_size_if_border_box(
-                block, used_width, true);
-            block->width = is_border_box
-                ? layout_floor_border_box_axis(block, used_width, true)
-                : layout_border_size_from_content_box(block, block->content_width, true);
-        }
-        if (block->block()->given_height >= 0.0f) {
-            float used_height = layout_apply_min_max_axis(block, block->block()->given_height, false, false);
-            block->content_height = layout_content_size_if_border_box(
-                block, used_height, false);
-            block->height = is_border_box
-                ? layout_floor_border_box_axis(block, used_height, false)
-                : layout_border_size_from_content_box(block, block->content_height, false);
-        }
-    }
-    if (block->is_element() && block->tag() == MARKUP_NAME_FIELDSET && block->first_child) {
-        bool is_flow_fieldset = block->display.inner == CSS_VALUE_FLOW ||
-            block->display.inner == CSS_VALUE_FLOW_ROOT;
-        bool is_vertical_writing = layout_block_inline_axis_is_vertical(block);
-        bool is_vertical_rl = layout_block_writing_mode(block) == WM_VERTICAL_RL;
-        BoxMetrics fieldset_box = layout_box_metrics(block);
-        float legend_shift = fieldset_box.border.top + fieldset_box.padding.top;
-        if (is_vertical_writing && is_flow_fieldset) {
-            DomElement* rendered_legend = find_fieldset_rendered_legend(block);
-            // Depth truncation can leave the selected legend without a generated box.
-            ViewBlock* first_legend = rendered_legend
-                ? lam::view_as_block(static_cast<View*>(rendered_legend)) : nullptr;
-            if (first_legend && first_legend->view_type) {
-                float legend_content_width = 0.0f;
-                float legend_content_start = first_legend->x;
-                legend_content_width = fieldset_legend_content_width(
-                    first_legend, &legend_content_start);
-                if (legend_content_width > 0.0f) {
-                    float legend_leading = max(
-                        first_legend->width - legend_content_width, 0.0f);
-                    float block_start_border = is_vertical_rl
-                        ? fieldset_box.border.right : fieldset_box.border.left;
-                    block->width = max(
-                        block->width - block_start_border - legend_leading, 0.0f);
-                    float block_start_padding = is_vertical_rl
-                        ? fieldset_box.padding.right : fieldset_box.padding.left;
-                    block->content_width = max(block->width - fieldset_box.border_h, 0.0f);
-                    first_legend->width = legend_content_width;
-                    first_legend->x = is_vertical_rl
-                        ? block->width - first_legend->width : 0.0f;
-                    first_legend->y = fieldset_box.border.top + fieldset_box.padding.top;
-                    center_fieldset_legend_children(
-                        first_legend, legend_content_start);
-                    // so vertical-lr and vertical-rl use the same invariant.
-                    align_fieldset_vertical_content_to_legend(
-                        block, rendered_legend, is_vertical_rl,
-                        block_start_padding);
-                    if (fieldset_body_origin >= 0.0f) {
-                        // the body baseline set follows the same source-to-used origin as its boxes.
-                        float used_body_origin = (is_vertical_rl
-                            ? block->width - first_legend->x
-                            : first_legend->x + first_legend->width) + block_start_padding;
-                        layout_shift_content_baselines(lycon,block,
-                            used_body_origin - fieldset_body_origin);
-                        lycon->block.first_line_ascender = block->block()->first_line_baseline;
-                        lycon->block.last_line_ascender = block->block()->last_line_baseline;
-                    }
-                }
-            }
-        }
-        if (legend_shift > 0 && !is_vertical_writing) {
-            DomElement* rendered_legend = find_fieldset_rendered_legend(block);
-            ViewBlock* first_legend = rendered_legend
-                ? lam::view_as_block(static_cast<View*>(rendered_legend)) : nullptr;
-            if (first_legend && first_legend->view_type) {
-                first_legend->y -= legend_shift;
-                bool passed_legend = false;
-                for (DomNode* child = block->first_child; child; child = child->next_sibling) {
-                    if (child == static_cast<DomNode*>(rendered_legend)) {
-                        passed_legend = true;
-                        continue;
-                    }
-                    if (!is_flow_fieldset && !passed_legend) continue;
-                    if (child->is_element() && child->as_element()->view_type) {
-                        child->as_element()->y -= fieldset_box.border.top;
-                    } else if (child->is_text() && child->view_type) {
-                        shift_text_geometry(static_cast<View*>(child), -fieldset_box.border.top,
-                            TEXT_RECT_SHIFT_ALL);
-                    }
-                }
-                block->height -= fieldset_box.border.top;
-                if (block->content_height > fieldset_box.border.top)
-                    block->content_height -= fieldset_box.border.top;
-            }
-        }
-    }
-    // CSS 2.1 §10.3.4: For block-level replaced elements (SVG, IMG) with auto margins,
-    // Skip floats and inline-level elements — their auto margins resolve to 0 (CSS 2.1 §10.3.5, §10.3.2).
-    if (block->bound && block->display.inner == RDT_DISPLAY_REPLACED && !is_float &&
-        block->display.outer != CSS_VALUE_INLINE_BLOCK && block->display.outer != CSS_VALUE_INLINE &&
-        (block->boundary()->margin.left_type == CSS_VALUE_AUTO || block->boundary()->margin.right_type == CSS_VALUE_AUTO)) {
-        layout_resolve_in_flow_margins_after_width_change(
-            lycon, block, pa_block->content_width, is_float);
-    }
-    // CSS 2.2 Section 8.3.1: Margins collapse when parent has no border/padding
-    // IMPORTANT: Elements that establish a BFC do NOT collapse margins with their children
-    // CSS 2.1 §8.3.1: Bottom margin of parent collapses with last child's bottom margin
-    bool has_border_bottom = block->bound && block->boundary_mut()->border && block->boundary_mut()->border->width.bottom > 0;
-    bool has_padding_bottom = block->bound && block->boundary_mut()->padding.bottom > 0;
-    // CSS 2.1 §9.4.1: Elements that establish a BFC prevent margin collapsing
-    bool creates_bfc_for_collapse = block_context_establishes_bfc(block);
-    // CSS 2.1 §8.3.1: Bottom margins only collapse when parent has auto computed height.
-    // Per CSS 2.1 erratum q313, min-height has no influence on bottom margin adjacency.
-    bool has_explicit_height = layout_axis_has_given_size(block, false);
-    bool quirky_container_bottom = is_quirky_container(block, lycon);
-    if (block && !layout_block_inline_axis_is_vertical(block) &&
-        !has_border_bottom && !has_padding_bottom && !creates_bfc_for_collapse &&
-        !has_explicit_height && layout_rendered_first_placed_child(block)) {
-        // CSS 2.2 Section 8.3.1: An empty block allows margins to collapse "through" it when:
-        View* last_in_flow = margin_collapse_last_in_flow_child(block);
-        // CSS 2.2 Section 8.3.1: Margins collapse through self-collapsing blocks
-        // CSS 2.1 §9.2.1.1: Zero-height inline content is wrapped in implicit
-        View* effective_last = margin_collapse_effective_last_child(last_in_flow);
-        if (effective_last && effective_last->is_block() && lam::view_require_block(effective_last)->bound) {
-            ViewBlock* last_child_block = lam::view_require_block(effective_last);
-            // CSS 2.1 §8.3.1: Check if last child has margin to collapse with parent.
-            bool child_mb_is_quirky = quirky_container_bottom &&
-                has_quirky_margin(last_child_block, false);
-            float effective_child_mb = child_mb_is_quirky ? 0 : last_child_block->boundary()->margin.bottom;
-            if (effective_child_mb != 0 || (!child_mb_is_quirky && has_margin_chain(last_child_block->bound))) {
-                // CSS 2.1 §8.3.1: Bottom margins collapse regardless of sign (positive or negative).
-                // CSS 2.2 Section 8.3.1: Margins collapse only if there's NO content separating them.
-                bool has_content_after = margin_collapse_has_separating_content_after(effective_last);
-                if (!has_content_after && !last_child_block->boundary()->clearance_in_margin_chain) {
-                    // CSS 2.1 §8.3.1: If the last child's margin chain includes a
-                    float parent_margin = block->bound ? block->boundary()->margin.bottom : 0;
-                    // CSS 2.1 §8.3.1: Use chain-aware collapse when the child has chain components.
-                    float margin_bottom;
-                    float chain_pos = 0, chain_neg = 0;
-                    if (!child_mb_is_quirky && has_margin_chain(last_child_block->bound)) {
-                        float parent_pos, parent_neg;
-                        margin_to_chain(parent_margin, &parent_pos, &parent_neg);
-                        chain_pos = max(parent_pos, last_child_block->boundary()->margin_chain_positive);
-                        chain_neg = min(parent_neg, last_child_block->boundary()->margin_chain_negative);
-                        margin_bottom = chain_pos + chain_neg;
-                    } else {
-                        float child_positive, child_negative;
-                        margin_to_chain(parent_margin, &chain_pos, &chain_neg);
-                        margin_to_chain(effective_child_mb, &child_positive, &child_negative);
-                        include_margin_chain(&chain_pos, &chain_neg, child_positive, child_negative);
-                        margin_bottom = chain_pos + chain_neg;
-                    }
-                    // CSS 2.1 §10.6.3 + erratum q313: The collapsible margin was already
-                    if (!block->bound) {
-                        block->ensure_boundary(lycon);
-                    }
-                    float own_mb = block->boundary()->margin.bottom;
-                    block->boundary_mut()->margin.bottom = margin_bottom;
-                    block->bound->margin_chain_positive = chain_pos;
-                    block->bound->margin_chain_negative = chain_neg;
-                    block->bound->collapsed_through_mb = max(0.f, margin_bottom - own_mb);
-                    last_child_block->boundary_mut()->margin.bottom = 0;
-                    last_child_block->bound->margin_chain_positive = 0;
-                    last_child_block->bound->margin_chain_negative = 0;
-                }
-            }
-        }
-    }
-    // CSS 2.1 §8.3.1: Transitive margin adjacency through self-collapsing children.
-    if (block && !layout_block_inline_axis_is_vertical(block) && block->bound &&
-        block->boundary_mut()->margin.bottom != block->boundary_mut()->margin.top &&
-        !has_border_bottom && !has_padding_bottom && !creates_bfc_for_collapse &&
-        !has_explicit_height && !block->boundary()->has_clearance) {
-        bool has_border_t = block->boundary_mut()->border && block->boundary_mut()->border->width.top > 0;
-        bool has_padding_t = block->boundary()->padding.top > 0;
-        if (!has_border_t && !has_padding_t) {
-            bool all_self_collapsing = true;
-            bool has_any_in_flow = false;
-            View* sc_child = lam::view_require_element(block)->first_placed_child();
-            while (sc_child) {
-                if (sc_child->is_block()) {
-                    ViewBlock* vb = lam::view_require_block(sc_child);
-                    bool oof = (vb->position && element_has_float(vb)) ||
-                        layout_block_is_out_of_flow_positioned(vb);
-                    if (!oof) {
-                        has_any_in_flow = true;
-                        if (!layout_block_is_self_collapsing(vb)) {
-                            all_self_collapsing = false;
-                            break;
-                        }
-                        // CSS 2.1 §9.5.2: clearance breaks margin adjacency.
-                        if (vb->bound && vb->boundary_mut()->clearance_in_margin_chain) {
-                            all_self_collapsing = false;
-                            break;
-                        }
-                    }
-                } else if (sc_child->view_type) {
-                    if (sc_child->height > 0) {
-                        all_self_collapsing = false;
-                        break;
-                    }
-                    // CSS Inline 3 §2.1: zero-height inline with non-zero inline-axis
-                    if (sc_child->view_type == RDT_VIEW_INLINE &&
-                        is_inline_substantial(lam::view_require_element(sc_child))) {
-                        all_self_collapsing = false;
-                        break;
-                    }
-                }
-                View* next = static_cast<View*>(sc_child->next_sibling);
-                next = layout_first_view_with_type(next);
-                sc_child = next;
-            }
-            if (has_any_in_flow && all_self_collapsing) {
-                float old_mt = block->boundary()->margin.top;
-                float new_mt = block->boundary()->margin.bottom;
-                float delta = new_mt - old_mt;
-                block->boundary_mut()->margin.top = new_mt;
-                block->boundary_mut()->margin.bottom = 0;  // consumed by unified collapse
-                block->bound->margin_chain_positive = 0;
-                block->bound->margin_chain_negative = 0;
-                block->y += delta;
-                // CSS 2.1 §10.6.4: The parent block's y changed; adjust any abs-pos
-                if (delta != 0 && (!block->position || block->positionp()->position == CSS_VALUE_STATIC)) {
-                    adjust_abs_descendants_y(lam::view_require_element(block), delta);
-                }
-                // CSS 2.1 §8.3.1: All self-collapsing children's margins were absorbed
-                View* fix_child = lam::view_require_element(block)->first_placed_child();
-                while (fix_child) {
-                    if (fix_child->is_block()) {
-                        ViewBlock* vb = lam::view_require_block(fix_child);
-                        bool oof = (vb->position && element_has_float(vb)) ||
-                            layout_block_is_out_of_flow_positioned(vb);
-                        if (!oof) {
-                            float child_delta = -vb->y;  // resetting to 0
-                            vb->y = 0;
-                            if (vb->bound) vb->boundary_mut()->margin.top = 0;
-                            if (child_delta != 0 &&
-                                (!vb->position || vb->positionp()->position == CSS_VALUE_STATIC)) {
-                                adjust_abs_descendants_y(lam::view_require_element(vb), child_delta);
-                            }
-                        }
-                    }
-                    View* next = static_cast<View*>(fix_child->next_sibling);
-                    next = layout_first_view_with_type(next);
-                    fix_child = next;
-                }
-                // CSS 2.1 §8.3.1: Floats inside this block were positioned in
-                shift_descendant_float_boxes(
-                    block_context_find_bfc(&lycon->block), block, delta);
-            }
-        }
-    }
-    // CSS 2.1 §10.6.7: In certain cases (BFC roots with AUTO height), the heights
-    bool creates_bfc = block->scroller &&
-                       (block->scroll()->overflow_x != CSS_VALUE_VISIBLE ||
-                        block->scroll()->overflow_y != CSS_VALUE_VISIBLE);
-    if (!layout_block_inline_axis_is_vertical(block) &&
-        (creates_bfc || lycon->block.is_bfc_root) && !has_explicit_height) {
-        if (lycon->block.establishing_element == block) {
-            float max_float_bottom = block_context_float_bottom(&lycon->block, true);
-            float content_bottom = block->y + block->height;
-            if (max_float_bottom > content_bottom - block->y) {
-                block->height = layout_apply_min_max_axis(block, max_float_bottom, false, true);
-            }
-        }
-        if (lycon->block.establishing_element == block) {
-            float max_float_bottom = block_context_float_bottom(&lycon->block, false);
-            if (max_float_bottom > block->height) {
-                block->height = layout_apply_min_max_axis(block, max_float_bottom, false, true);
-                if (block->scroller && block->scroll_mut()->has_clip) {
-                    block->scroll_mut()->clip.bottom = block->height;
-                }
-            }
-        }
-    }
-    // CSS 2.1 §10.5: Re-resolve percentage heights for absolutely positioned children.
-    if (block->position && block->positionp()->first_abs_child) {
-        bool had_auto_height = !layout_axis_has_given_size(block, false);
-        bool had_percent_height = block->blk && !isnan(block->block()->given_height_percent);
-        if (had_auto_height || had_percent_height) {
-            re_resolve_abs_children_vertical(lycon, block);
-        }
-    }
-    // IMPORTANT: Floats must be added to the BFC root, not just the immediate parent
-    if (block->position && element_has_float(block)) {
-        // CSS 2.1 §9.5.1: A float encountered on a non-empty line can stay on
-        // existing line content. Auto-width floats must be checked here after
-        float minimum_margin_block_start = NAN;
-        if (same_line_float_needs_next_line(pa_block, pa_line, block)) {
-            float line_height = pa_block->line_height > 0 ? pa_block->line_height : 18.0f;
-            minimum_margin_block_start = pa_block->advance_y + line_height;
-        }
-        layout_float_element(lycon, block, minimum_margin_block_start);
-        BlockContext* bfc = block_context_find_bfc(pa_block);
-        if (bfc) {
-            block_context_add_float(bfc, block, lycon);
-            adjust_current_line_after_same_line_float(pa_block, pa_line, bfc, block);
-        } else {
-            block_context_add_float(pa_block, block, lycon);
-            adjust_current_line_after_same_line_float(pa_block, pa_line, pa_block, block);
-        }
-    }
+    layout_finalize_normal_block(lycon, block, pa_block, pa_line, is_float, fieldset_body_origin);
 }
 
 static int layout_block_count = 0;

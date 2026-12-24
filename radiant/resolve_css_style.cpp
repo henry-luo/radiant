@@ -2969,7 +2969,8 @@ DisplayValue css_default_display_for_element(DomElement* dom_elem, DomNode* node
     if (tag_id == MARKUP_NAME_CAPTION) return {CSS_VALUE_BLOCK, CSS_VALUE_TABLE_CAPTION};
     if (tag_id == MARKUP_NAME_HR) return {CSS_VALUE_BLOCK, RDT_DISPLAY_REPLACED};
     if (tag_id == MARKUP_NAME_RUBY) return {CSS_VALUE_INLINE, CSS_VALUE_RUBY};
-    if (tag_id == MARKUP_NAME_RT) return {CSS_VALUE_INLINE, CSS_VALUE_RUBY_TEXT};
+    if (tag_id == MARKUP_NAME_RT)
+        return {CSS_VALUE_INLINE, layout_html_ua_is_ruby_reading(dom_elem) ? CSS_VALUE_RUBY_TEXT : CSS_VALUE_FLOW};
     if (layout_is_svg_viewport(tag_id)) return {CSS_VALUE_INLINE, RDT_DISPLAY_REPLACED};
     if (tag_id == MARKUP_NAME_TABLE) return {CSS_VALUE_BLOCK, CSS_VALUE_TABLE};
     if (tag_id == MARKUP_NAME_THEAD || tag_id == MARKUP_NAME_TBODY ||
@@ -4850,7 +4851,7 @@ static bool preserve_html_ua_font_size(LayoutContext* lycon, DomElement* element
     }
     HtmlUaElementDefault ua;
     if (layout_html_ua_element_default(tag, &ua) &&
-        (ua.keeps_medium || ua.font_scale != 1.0f)) {
+        (ua.keeps_medium || ua.font_scale_for(element) != 1.0f)) {
         // shared UA size rules include ruby annotations, not only headings and small text.
         return span->font && span->fontp()->font_size > 0 &&
             (ua.keeps_medium || !span->fontp()->font_size_from_medium);

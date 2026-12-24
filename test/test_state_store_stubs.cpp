@@ -4,7 +4,10 @@
 #include <stdlib.h>
 
 #include "lambda/core/data.hpp"
+#include "lib/provider.hpp"
+#include "radiant/clipboard.hpp"
 #include "radiant/event.hpp"
+#include "radiant/stylesheet_sync.hpp"
 #include "radiant/event_host.hpp"
 #include "radiant/render.hpp"
 #include "radiant/view.hpp"
@@ -13,6 +16,9 @@ UiContext ui_context{};
 
 // This slice has no style resolver or layout view pool; unexpected use must fail.
 DisplayValue resolve_display_value(void*) { abort(); }
+bool radiant_css_conditional_rule_is_active(const CssRule*, CssEngine*) { abort(); }
+CssStylesheet* radiant_next_shadow_stylesheet(DomElement*, DomElement*) { abort(); }
+bool view_get_client_matrix(View*, RdtMatrix*) { abort(); }
 bool css_prop_compute_declared_overflow(DomElement*, CssEnum*, CssEnum*) { abort(); }
 struct ViewNodeState;
 ViewNodeState* view_tree_node_state(ViewTree*, View*, bool) { abort(); }
@@ -44,14 +50,16 @@ extern "C" bool dom_option_selectedness(void* dom_elem) {
 CssomCascadeQueryScope::CssomCascadeQueryScope() : previous(nullptr), refreshed(nullptr) {}
 CssomCascadeQueryScope::~CssomCascadeQueryScope() = default;
 
-bool is_view_programmatically_focusable(View* view) {
-    // StateStore tests need the DOM focus contract without linking the event
-    // dispatcher; synthetic element fixtures model programmatic focus targets.
-    return view && view->is_element();
+// the isolated source build omits event_host.cpp. Share the fixture's focus policy.
+static const RadiantEventHostOps* state_store_events;
+
+bool radiant_event_host_register(const RadiantEventHostOps* host) {
+    return lambda_provider_register(&state_store_events, host, &RadiantEventHostOps::focusable);
 }
 
 bool radiant_event_host_focusable(View* view, bool programmatic) {
-    return programmatic && is_view_programmatically_focusable(view);
+    const RadiantEventHostOps* host = lambda_provider_load(&state_store_events);
+    return host && host->focusable(view, programmatic);
 }
 
 bool radiant_event_host_change_focus(DomDocument* document, DomElement* target) {
@@ -249,10 +257,9 @@ extern "C" const char* clipboard_store_read_text(void) {
     return NULL;
 }
 
-extern "C" void clipboard_store_write_html(const char* html, const char* plain_text) {
-    (void)html;
-    (void)plain_text;
-}
+// the source-only fixture has no clipboard backend.
+extern "C" void clipboard_store_write_html_n(const char*, const char*, size_t) { abort(); }
+extern "C" void clipboard_store_write_text_n(const char*, size_t) { abort(); }
 
 extern "C" bool focus_transition(DocState* state, FocusTransitionKind kind,
                                   FocusTransitionArgs* args) {

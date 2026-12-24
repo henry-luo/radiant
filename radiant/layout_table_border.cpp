@@ -79,7 +79,7 @@ LayoutTableAxis layout_table_border_axis(DomElement* table, int rows, int column
 }
 
 LayoutTableBorderGrid layout_table_border_grid_create(ScratchScope* scope,
-        DomElement* table, int rows, int columns) {
+        DomElement* table, int rows, int columns, const LayoutTableColumn* indexed) {
     LayoutTableBorderGrid grid;
     if (!scope || !table || rows <= 0 || columns <= 0) return grid;
     grid.table = table;
@@ -88,27 +88,24 @@ LayoutTableBorderGrid layout_table_border_grid_create(ScratchScope* scope,
     grid.rows = scope->array_zero<DomElement*>(rows);
     grid.row_groups = scope->array_zero<DomElement*>(rows);
     grid.cells = scope->array_zero<DomElement*>((size_t)rows * (size_t)columns);
-    grid.columns = scope->array_zero<DomElement*>(columns);
-    grid.column_groups = scope->array_zero<DomElement*>(columns);
-    if (!grid.rows || !grid.row_groups || !grid.cells || !grid.columns || !grid.column_groups) {
+    // intrinsic sizing precedes slot placement, so only that caller needs its own index.
+    if (!indexed) {
+        auto* tracks = scope->array_zero<LayoutTableColumn>(columns);
+        if (tracks) layout_table_index_columns(table, tracks, columns);
+        indexed = tracks;
+    }
+    grid.columns = indexed;
+    if (!grid.rows || !grid.row_groups || !grid.cells || !grid.columns) {
         log_error("table_border_grid_alloc_failed: rows=%d columns=%d", rows, columns);
         return {};
     }
-    layout_table_visit_source_columns(table, &grid,
-        [](void* context, DomElement* source, size_t first, size_t span, bool) {
-            auto* grid = static_cast<LayoutTableBorderGrid*>(context);
-            bool group = layout_resolved_display(source).inner == CSS_VALUE_TABLE_COLUMN_GROUP;
-            DomElement** targets = group ? grid->column_groups : grid->columns;
-            for (size_t column = first; column < (size_t)grid->column_count && column - first < span; column++)
-                if (!targets[column]) targets[column] = source;
-        });
     return grid;
 }
 
 static LayoutTableBorderGrid table_used_border_grid_create(
         ScratchScope* scope, ViewTable* table, const TableMetadata* meta) {
     LayoutTableBorderGrid grid = layout_table_border_grid_create(
-        scope, table, meta->row_count, meta->column_count);
+        scope, table, meta->row_count, meta->column_count, meta->columns.get());
     if (!grid.cells) return grid;
     int row_index = 0;
     for (ViewTableRow* row = table->first_row(); row && row_index < grid.row_count;
@@ -218,8 +215,8 @@ CollapsedBorder layout_table_collapsed_edge(const LayoutTableBorderGrid& grid,
         if (upper != lower) { append(upper, axis.previous_side()); append(lower, axis.next_side()); }
         if (at_start || at_end) {
             CssBoxSide side = axis.table_side(at_start);
-            append(grid.columns[col], side);
-            append(grid.column_groups[col], side);
+            append(grid.columns[col].column, side);
+            append(grid.columns[col].group, side);
         }
     } else {
         if (at_start || at_end) {
@@ -227,10 +224,10 @@ CollapsedBorder layout_table_collapsed_edge(const LayoutTableBorderGrid& grid,
             append(grid.rows[row], side);
             append(grid.row_groups[row], side);
         }
-        if (!at_start) append(grid.columns[col - 1], axis.previous_side());
-        if (!at_end) append(grid.columns[col], axis.next_side());
-        DomElement* left = !at_start ? grid.column_groups[col - 1] : nullptr;
-        DomElement* right = !at_end ? grid.column_groups[col] : nullptr;
+        if (!at_start) append(grid.columns[col - 1].column, axis.previous_side());
+        if (!at_end) append(grid.columns[col].column, axis.next_side());
+        DomElement* left = !at_start ? grid.columns[col - 1].group : nullptr;
+        DomElement* right = !at_end ? grid.columns[col].group : nullptr;
         if (left != right) { append(left, axis.previous_side()); append(right, axis.next_side()); }
     }
     if (at_start) append(grid.table, axis.table_side(true));

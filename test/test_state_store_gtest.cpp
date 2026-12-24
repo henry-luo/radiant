@@ -25,6 +25,7 @@ extern "C" {
 #include "radiant/scroll_request.hpp"
 #include "radiant/select_options.hpp"
 #include "test_native_input_document.hpp"
+#include "test_native_event_host.hpp"
 
 #include <new>
 
@@ -343,6 +344,15 @@ protected:
     DomElement* orphan = nullptr;
     DomElement* drop = nullptr;
 
+    static void SetUpTestSuite() {
+        // synthetic targets support programmatic focus but have no sequential tab order.
+        static const RadiantEventHostOps host = test_event_host(
+            [](UiContext*, DomDocument*, RdtEvent*) {},
+            [](View* view, bool programmatic) { return programmatic && view && view->is_element(); },
+            [](DomDocument*, DomElement*) {});
+        ASSERT_TRUE(radiant_event_host_register(&host));
+    }
+
     void SetUp() override {
         pool = tu_setup_pool();
         arena = arena_create_default();
@@ -586,7 +596,8 @@ TEST_F(StateStoreDomMutationTest, PruneAfterReflowKeepsLiveViewStateAndDropsOrph
     ASSERT_NE(doc_state, nullptr);
 
     doc_state_set_hover_target(doc_state, static_cast<View*>(live));
-    view_state_set_active(doc_state, static_cast<View*>(orphan), true);
+    // pruning derives the active flag from the document target.
+    doc_state_set_active_target(doc_state, orphan);
 
     ViewState* live_before = view_state_get(doc_state, static_cast<View*>(live));
     ViewState* orphan_before = view_state_get(doc_state, static_cast<View*>(orphan));
@@ -605,6 +616,7 @@ TEST_F(StateStoreDomMutationTest, PruneAfterReflowKeepsLiveViewStateAndDropsOrph
     ASSERT_NE(live_after, nullptr);
     EXPECT_TRUE(live_after->flags.hovered);
     EXPECT_EQ(doc_state->hover_target, static_cast<View*>(live));
+    EXPECT_EQ(doc_state->active_target, nullptr);
 
     EXPECT_EQ(view_state_get(doc_state, static_cast<View*>(orphan)), nullptr);
 }
@@ -872,7 +884,8 @@ TEST_F(StateStoreDomMutationTest, BulkPruningPreservesLiveValuesAndRebuildsFocus
     }
     EXPECT_EQ(state_store_prune_after_reflow(doc_state), 0u);
 
-    // release both branches' native state before their borrowed DOM nodes go away.
+    // release focus while the target still has its view state and ancestor path.
+    focus_clear(doc_state);
     view_state_detach_subtree(doc_state, live);
     for (DomElement* child : children) {
         lam::dom_require_element(child->parent)->remove_child(child);
@@ -887,7 +900,7 @@ TEST_F(StateStoreDomMutationTest, PruneAfterReflowRestoresFocusAssignedBeforeVie
     live->tag_id = MARKUP_NAME_INPUT;
     static_cast<DomNode*>(live)->id = 0;
     ASSERT_EQ(live->tag(), MARKUP_NAME_INPUT);
-    ASSERT_TRUE(is_view_programmatically_focusable(static_cast<View*>(live)));
+    ASSERT_TRUE(radiant_event_host_focusable(live, true));
     // Script focus can precede retained view-id assignment during first layout.
     doc_state->transition_depth++;
     focus_set_programmatic(doc_state, static_cast<View*>(live));

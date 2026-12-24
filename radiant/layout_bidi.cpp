@@ -985,20 +985,25 @@ static void bidi_publish_text_fragments(LayoutContext* lycon, BidiCharFragment* 
 
 static float bidi_line_origin(BidiCharFragment* chars, BidiSpanInfo* spans,
                               int char_count, int span_count) {
+    // a paragraph containing only zero-width isolates still starts at its
+    // first source fragment. Synthesized bidi controls have no source box.
+    int first = -1;
     for (int i = 0; i < char_count; i++) {
-        if (chars[i].width <= 0.0f) continue;
-        float origin = chars[i].atomic_view
-            ? chars[i].atomic_flow_x - chars[i].atomic_margin_start - chars[i].atomic_relative_x
-            : chars[i].rect->x;
-        for (int span_index = 0; span_index < span_count; span_index++) {
-            BidiSpanInfo* span = &spans[span_index];
-            if (i >= span->logical_start && i <= span->logical_end) {
-                origin -= span->flow_start_edge;
-            }
-        }
-        return origin;
+        if (!chars[i].atomic_view && !chars[i].rect) continue;
+        if (first < 0) first = i;
+        if (chars[i].width > 0.0f) { first = i; break; }
     }
-    return 0.0f;
+    if (first < 0) return 0.0f;
+    const BidiCharFragment& source = chars[first];
+    float origin = source.atomic_view
+        ? source.atomic_flow_x - source.atomic_margin_start - source.atomic_relative_x
+        : source.rect->x;
+    for (int index = 0; index < span_count; index++) {
+        const BidiSpanInfo& span = spans[index];
+        if (first >= span.logical_start && first <= span.logical_end)
+            origin -= span.flow_start_edge;
+    }
+    return origin;
 }
 
 static void bidi_resolve_format_control_positions(BidiCharFragment* chars,

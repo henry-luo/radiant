@@ -3,7 +3,6 @@
 #include "tagged.hpp"
 #include "glyph_sampling.hpp"
 #include "view.hpp"
-#include "layout_table.hpp"
 #include "render_effect_raster_fallback.hpp"
 #include "lib/log.h"
 #include "lib/memtrack.h"
@@ -133,8 +132,7 @@ static bool background_sources(ViewBlock* view, Rect rect,
         ViewTableCell* cell = static_cast<ViewTableCell*>(view);
         if (table && cell->td) {
             ViewBlock* sources[] = {
-                layout_table_find_column_source(table, cell->td->col_index, true),
-                layout_table_find_column_source(table, cell->td->col_index, false), group, row
+                cell->td->column_group, cell->td->column, group, row
             };
             RdtLogicalPoint cell_origin = view_geometry_ancestor_offset(view, table);
             // CSS Tables 3 §5.3.2: each source keeps its image basis, while the cell owns coverage.

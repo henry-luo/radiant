@@ -445,8 +445,13 @@ void layout_broken_image_fallback_size(LayoutContext* lycon, ViewBlock* block,
     const char* fallback_text, float line_height, float* width, float* height);
 uint8_t layout_text_autospace_flags(LayoutContext* lycon, DomNode* text_node = nullptr);
 bool layout_text_contains_rtl_codepoint(const char* text, size_t length);
-void layout_resolve_inherited_text_wrap(LayoutContext* context, DomNode* node,
-                                         CssEnum* overflow_wrap, CssEnum* word_break = nullptr);
+struct LayoutTextBreakStyle {
+    CssEnum overflow_wrap, word_break, line_break;
+    bool anywhere() const { return overflow_wrap == CSS_VALUE_ANYWHERE || line_break == CSS_VALUE_ANYWHERE; }
+    bool break_all() const { return word_break == CSS_VALUE_BREAK_ALL || line_break == CSS_VALUE_ANYWHERE; }
+    bool keep_all() const { return word_break == CSS_VALUE_KEEP_ALL && line_break != CSS_VALUE_ANYWHERE; }
+};
+LayoutTextBreakStyle layout_text_break_style(LayoutContext* context, DomNode* node);
 // CSS Text §5.2: layout and standalone paint clients share Unicode letter units.
 inline bool is_typographic_letter_unit(uint32_t cp) {
     utf8proc_category_t cat = utf8proc_category(cp);
@@ -494,7 +499,8 @@ float measure_direct_text_children_intrinsic_width(LayoutContext* lycon,
                                                    bool use_min_content,
                                                    CssEnum text_transform);
 
-CssEnum get_element_text_transform(DomElement* element);
+enum class TextTransformSource { Declarations, UsedStyle };
+CssEnum layout_text_transform(DomNode* node, TextTransformSource source = TextTransformSource::UsedStyle);
 CssEnum get_element_font_variant(DomElement* element);
 
 typedef float (*LayoutTextLineWidthQuery)(void* context, int line_index, float required_width);
@@ -662,6 +668,7 @@ bool layout_replaced_flex_intrinsic_dimensions(ViewBlock* block,
                                                const ReplacedIntrinsicFacts* facts,
                                                float* width, float* height,
                                                bool ignore_main_preferred = false);
+void layout_form_control_box(LayoutContext* lycon, ViewBlock* block);
 void layout_form_control(LayoutContext* lycon, ViewBlock* block);
 float layout_text_input_content_width(LayoutContext* lycon, ViewBlock* block,
                                       FormControlProp* form, FontProp* font);
@@ -682,7 +689,6 @@ void layout_refresh_html_em_replaced_size(LayoutContext* lycon, DomElement* elem
 bool layout_html_em_replaced_size(LayoutContext* lycon, ViewBlock* block,
     float* width, float* height);
 float layout_select_combo_intrinsic_width(float max_text_width, bool has_ua_arrow);
-float layout_select_option_text_width(LayoutContext* lycon, DomElement* select);
 bool layout_measure_select_intrinsic(LayoutContext* lycon, ViewBlock* block,
                                      float* width);
 
@@ -1881,11 +1887,11 @@ inline float text_space_advance(const FontProp* font, float extra_spacing = 0.0f
         extra_spacing;
 }
 
-CssEnum layout_inherited_text_transform(DomNode* node);
 enum LayoutInlineTextEdgeMode {
     LAYOUT_INLINE_TEXT_SKIP_ASCII_SPACE,
     LAYOUT_INLINE_TEXT_FIND_LINE_CONTENT,
     LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE,
+    LAYOUT_INLINE_TEXT_JUSTIFICATION,
 };
 bool layout_ruby_annotation_node(DomNode* node);
 bool layout_ruby_annotation_content(DomNode* node);
@@ -1900,7 +1906,7 @@ uint32_t layout_inline_text_edge_codepoint(DomNode* node, bool backwards,
     DomNode** source = nullptr);
 uint32_t layout_adjacent_inline_codepoint(DomNode* node, bool backwards,
     LayoutInlineTextEdgeMode mode = LAYOUT_INLINE_TEXT_SKIP_ASCII_SPACE,
-    DomNode** common_ancestor = nullptr);
+    DomNode** common_ancestor = nullptr, DomNode** source = nullptr);
 bool layout_atomic_inline_boundary_allows_soft_wrap(LayoutContext* lycon,
     DomNode* node, bool before);
 bool layout_inline_text_boundary_break(LayoutContext* lycon, DomNode* owner,
@@ -1975,9 +1981,17 @@ bool layout_unicode_space_is_synthesized(struct FontHandle* handle, uint32_t cod
 float layout_measure_font_unicode_space_advance(struct FontHandle* handle, FontProp* style,
     uint32_t codepoint, float raster_scale, float em_size);
 // tier-3: layout-transient, valid within pass
+struct LayoutTableColumn {
+    DomElement* column;
+    DomElement* group;
+    bool occupied;
+};
+
 struct TableMetadata {
+    lam::OwnArr<LayoutTableColumn> columns;
     int column_count;
     int row_count;
+    int spanning_cells = 0;
     lam::OwnArr<bool> grid_occupied;
     lam::OwnArr<float> col_widths;
     lam::OwnArr<float> col_single_min_widths;
@@ -2066,9 +2080,6 @@ struct LayoutTableAxis {
         return start ? &meta->collapsed_border_left : &meta->collapsed_border_right;
     }
 };
-
-TableMetadata* table_metadata_create(ScratchScope* scope, int cols, int rows);
-void table_metadata_destroy(TableMetadata* meta);
 
 // tier-3: layout-transient, valid within pass
 typedef struct RadiantVelmtBox {
@@ -2201,6 +2212,17 @@ bool layout_list_item_has_in_flow_content(DomElement* element);
 const char* extract_counter_spec_from_style(StyleTree* style, CssPropertyCode css_property,
                                             LayoutContext* lycon);
 void apply_pseudo_counter_ops(LayoutContext* lycon, StyleTree* style, DomElement* implicit_item = nullptr);
+
+// CSS Fragmentation §4.4 uses two lines on either side unless the inherited style overrides it.
+struct LayoutFragmentLineLimits {
+    int orphans;
+    int widows;
+    LayoutFragmentLineLimits(int before, int after)
+        : orphans(before > 0 ? before : 2), widows(after > 0 ? after : 2) {}
+    explicit LayoutFragmentLineLimits(const ViewBlock* block)
+        : LayoutFragmentLineLimits(block && block->blk ? block->block()->rare().orphans : 0,
+            block && block->blk ? block->block()->rare().widows : 0) {}
+};
 
 // One in-flow item used by both direct and nested multicol distribution.
 // Keeping the break and fragmentation facts beside the measured extent avoids
@@ -2874,6 +2896,19 @@ inline float layout_flex_column_gap(ViewElement* element) {
 inline bool layout_flex_wraps(ViewElement* element) {
     return layout_flex_style_info(nullptr, element).wrapping;
 }
+// projected children are borrowed for the lifetime of the caller's scratch mark.
+struct LayoutFlattenedItems {
+    lam::OwnArr<DomNode*> nodes;
+    int count;
+};
+
+// CSS order drives placement. Only a nonidentity order needs a source-to-placement map.
+struct LayoutItemOrder {
+    lam::OwnArr<int> positions;
+    template<class Item> bool sort(LayoutContext* lycon, Item** items, int count);
+    int position(int source) const { return positions ? positions[source] : source; }
+};
+
 // tier-3: layout-transient, valid within pass
 typedef struct FlexLineInfo {
     lam::Up<View*> items;
@@ -2898,9 +2933,8 @@ typedef struct FlexResolvedAxis {
 typedef struct FlexContainerLayout : FlexProp {
     // Layout state (computed during layout)
     lam::OwnArr<View*> flex_items;  // Array of child flex items
-    lam::OwnArr<View*> source_items; // generated content follows flattened source order, before CSS order sorting
+    LayoutItemOrder order;
     int item_count;
-    int allocated_items;  // For dynamic array growth
     // Line information
     lam::OwnArr<struct FlexLineInfo> lines;
     int line_count;
@@ -2908,8 +2942,6 @@ typedef struct FlexContainerLayout : FlexProp {
     // Cached calculations
     float main_axis_size;
     float cross_axis_size;
-    // The final direct-text pass owns text geometry for this flex container.
-    bool direct_text_geometry_handled;
     // Original container used to distinguish direct text from flattened runs.
     lam::Up<ViewBlock> container;
     // an estimated auto row line supplies a stretch size that completed content may enlarge.
@@ -3063,7 +3095,9 @@ struct HtmlUaElementDefault {
     CssEnum list_style, color, cursor;
     float margin_px, margin_block_em, margin_inline_px, margin_inline_start_px;
     float padding_px, padding_inline_start_px;
+    float font_scale_for(DomElement* element) const;
 };
+bool layout_html_ua_is_ruby_reading(DomElement* element);
 bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result);
 CssEnum layout_html_ua_white_space(DomElement* element);
 // the cursor an element has before its own cursor declarations: its HTML UA default (an <a>'s pointer),
@@ -3695,7 +3729,6 @@ void advance_measurement_cache_generation(ViewTree* tree);
 void init_flex_item_view(LayoutContext* lycon, DomNode* node);
 
 void layout_flex_container_with_nested_content(LayoutContext* lycon, ViewBlock* flex_container);
-void layout_final_flex_content(LayoutContext* lycon, ViewBlock* flex_container);
 void update_multipass_advance_y(LayoutContext* lycon, ViewBlock* block);
 // Grid Layout
 
@@ -3924,10 +3957,11 @@ typedef struct GridContainerLayout : GridProp {
     int computed_column_count;
     lam::Up<radiant::grid::TrackArray> computed_rows;
     lam::Up<radiant::grid::TrackArray> computed_columns;
+    // projected DOM children are shared by the stages of this grid pass.
+    LayoutFlattenedItems projected_items;
     lam::OwnArr<struct ViewBlock*> grid_items;
-    lam::OwnArr<struct ViewBlock*> source_items;
+    LayoutItemOrder order;
     int item_count;
-    int allocated_items;
     lam::OwnArr<GridLineName> line_names;
     int line_name_count;
     int allocated_line_names;
@@ -3966,8 +4000,6 @@ void layout_grid_track_positions(GridContainerLayout* grid, bool columns, float*
 int layout_grid_auto_repeat_count(GridTrackList* tracks, int repeat_index,
                                   float available_size, float gap, bool definite_size);
 
-void init_grid_container(LayoutContext* lycon, struct ViewBlock* container);
-void cleanup_grid_container(LayoutContext* lycon);
 float layout_grid_row_border_box_extent(struct ViewBlock* container,
                                         GridContainerLayout* grid_layout);
 // Mirrors BlockContextScope: pass-local grid scratch and parent context must
@@ -4018,9 +4050,6 @@ struct GridResolvedEdges {
 };
 GridResolvedEdges grid_resolve_item_edges(GridContainerLayout* grid, const GridItemProp* item,
                                          bool rows, int explicit_tracks);
-int collect_grid_item_nodes(LayoutContext* lycon, struct ViewBlock* container,
-                            DomNode** nodes, int capacity, bool initialize_contents);
-int collect_grid_items(GridContainerLayout* grid_layout, struct ViewBlock* container, struct ViewBlock*** items);
 void determine_grid_size(GridContainerLayout* grid_layout);
 void initialize_track_sizes(GridContainerLayout* grid_layout);
 void resolve_track_sizes_enhanced(GridContainerLayout* grid_layout, struct ViewBlock* container,
@@ -4042,17 +4071,11 @@ IntrinsicSizes calculate_grid_item_intrinsic_sizes(LayoutContext* lycon, ViewBlo
 void layout_grid_container(LayoutContext* lycon, ViewBlock* container,
     bool intrinsic_width_only = false);
 void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container);
-int resolve_grid_item_styles(LayoutContext* lycon, ViewBlock* grid_container);
-void init_grid_item_view(LayoutContext* lycon, DomNode* child);
-void measure_grid_items(LayoutContext* lycon, GridContainerLayout* grid_layout,
-                        bool intrinsic_width_contribution = false);
 float measure_grid_height_at_width(LayoutContext* lycon, ViewBlock* container, float width);
 IntrinsicSizes measure_grid_intrinsic_widths(LayoutContext* lycon, ViewBlock* container);
 void layout_apply_grid_item_min_content_floor(
     LayoutContext* lycon, DomElement* item, IntrinsicSizes* sizes);
 
-void layout_final_grid_content(LayoutContext* lycon, GridContainerLayout* grid_layout);
-void layout_grid_absolute_children(LayoutContext* lycon, ViewBlock* container);
 struct LayoutFlowRefill {
     DomElement* container;
     DomNode* (*advance)(void* data, LayoutContext* layout);
@@ -4589,7 +4612,7 @@ typedef struct AbsStaticContext {
 } AbsStaticContext;
 
 void layout_absolute_children_in_context(LayoutContext* lycon, ViewBlock* container,
-    AbsStaticContext* ctx);
+    AbsStaticContext* ctx, const LayoutFlattenedItems& items);
 
 namespace radiant {
 // tier-3: layout-transient, valid within pass
@@ -4604,6 +4627,8 @@ struct LayoutRunModeScope {
     LayoutRunModeScope& operator=(const LayoutRunModeScope&) = delete;
 };
 // tier-3: layout-transient, valid within pass
+enum class MeasureViews { TrialFlow, PreserveFragments, BoxOnly };
+struct LayoutMeasureSnapshot;
 struct LayoutMeasureScope {
     lam::Up<::LayoutContext> lycon;
     BlockContext saved_block;
@@ -4613,12 +4638,12 @@ struct LayoutMeasureScope {
     RunMode saved_run_mode;
     SizingMode saved_sizing_mode;
     AvailableSpace saved_available_space;
-    lam::Up<ArrayList> saved_views;
+    lam::Up<LayoutMeasureSnapshot> saved_views;
     ScratchMark snapshot_scope;  // owns the view snapshots for the measurement
 
     // scalar-only probes keep fragments; nested flow and used-style writers invalidate their owners.
     LayoutMeasureScope(::LayoutContext* l, ::DomNode* measure_elmt,
-                       bool preserves_fragments = false);
+                       MeasureViews views = MeasureViews::TrialFlow);
     ~LayoutMeasureScope();
 
     LayoutMeasureScope(const LayoutMeasureScope&) = delete;
@@ -5046,6 +5071,10 @@ bool layout_node_is_hidden_by_closed_details(DomNode* node);
 void layout_shadow_slot_children(LayoutContext* lycon, DomElement* slot);
 DomElement* find_fieldset_rendered_legend(ViewBlock* fieldset);
 void layout_block(LayoutContext* lycon, DomNode* elmt, DisplayValue display);
+void layout_abs_block(LayoutContext* lycon, DomNode* elmt, ViewBlock* block,
+    BlockContext* pa_block, Linebox* pa_line);
+float block_context_float_bottom(const BlockContext* context);
+void prescan_and_layout_floats(LayoutContext* lycon, DomNode* first_child, ViewBlock* parent_block);
 void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
                                  float* fieldset_body_origin = nullptr);
 void layout_text(LayoutContext* lycon, DomNode* text_node);
@@ -5139,19 +5168,16 @@ static inline bool layout_suppress_ignorable_container_text(DomNode* node) {
 
 // box-tree consumers share display:contents flattening; policy selects their
 // text participation and initialization requirements independently of display role.
-typedef bool (*LayoutFlattenedTextItemPredicate)(DomNode* text,
-                                                 DomElement* container);
+enum class LayoutFlattenedText : uint8_t { Ignore, All, Participating };
 typedef struct LayoutFlattenedItemPolicy {
-    LayoutFlattenedTextItemPredicate include_text;
+    LayoutFlattenedText text;
     lam::Up<DomElement> skipped_element;
     bool initialize_contents;
-    bool reset_styles_resolved;
 } LayoutFlattenedItemPolicy;
 
 bool layout_text_has_collapsible_edge(DomText* text, bool trailing);
 DomNode* layout_adjacent_flattened_text(DomNode* node, ViewBlock* container, bool following);
 bool layout_contents_whitespace_is_text_separator(DomNode* text, ViewBlock* container);
-bool layout_collect_flattened_text_item(DomNode* text, DomElement* container);
 ViewElement* layout_create_anonymous_text_item(LayoutContext* lycon,
     ScratchMark* scope, ViewBlock* container, DomText* text);
 LayoutAnonymousTextRun* layout_append_anonymous_text_run(LayoutContext* lycon,
@@ -5164,13 +5190,10 @@ void layout_shift_anonymous_text_runs(LayoutAnonymousTextRun* runs, float dx, fl
 radiant::SizeF layout_measure_anonymous_text(LayoutContext* lycon,
     ViewElement* item, LayoutAnonymousTextRun* runs, float width, bool intrinsic = false);
 
-int layout_collect_flattened_item_nodes(LayoutContext* lycon,
-                                        DomElement* container,
-                                        DomNode** nodes, int capacity,
-                                        const LayoutFlattenedItemPolicy* policy);
-int layout_count_flattened_item_nodes(DomElement* container, bool include_text);
-int collect_flex_item_nodes(LayoutContext* lycon, ViewBlock* container,
-    DomNode** nodes, int capacity, DomElement* rendered_legend);
+bool layout_collect_flattened_items(LayoutContext* lycon, DomElement* container,
+    const LayoutFlattenedItemPolicy& policy, LayoutFlattenedItems* result, ScratchScope* scope = nullptr);
+bool collect_flex_item_nodes(LayoutContext* lycon, ViewBlock* container,
+    LayoutFlattenedItems* result, ScratchScope* scope, DomElement* rendered_legend = nullptr);
 bool layout_is_scrollable_overflow(CssEnum overflow);
 
 inline bool layout_dom_text_has_non_whitespace(DomText* text) {
@@ -5823,13 +5846,6 @@ bool inline_span_float_continuation_x(
 int apply_text_transform_full(uint32_t codepoint, CssEnum text_transform,
     bool is_word_start, uint32_t* out);
 
-/**
- * Get text-transform property from a BlockProp.
- * @param blk BlockProp structure (can be NULL)
- * @return CSS text-transform value or CSS_VALUE_NONE
- */
-CssEnum get_text_transform_from_block(BlockProp* blk);
-CssEnum get_text_transform_from_node(DomNode* node);
 // CJK Justification Utilities (CSS Text 3 §7.3)
 
 /**
@@ -5994,7 +6010,8 @@ static inline bool text_justify_character_gap(TextJustifyContext* context,
     if (mode == CSS_VALUE_INTER_WORD || mode == CSS_VALUE_NONE) return false;
     // CSS Text §6.4.5: clustered scripts admit gaps between typographic
     // units; combining marks and conjuncts stay inside their grapheme.
-    return (has_id_line_break_class(previous_unit) && has_id_line_break_class(current)) ||
+    // auto can expand both the trailing edge of an ideograph and the following word separator.
+    return (has_id_line_break_class(previous_unit) && (has_id_line_break_class(current) || current == ' ')) ||
         ((utf_is_clustered_script(previous_unit) || utf_is_clustered_script(current)) &&
          is_typographic_letter_unit(previous_unit) && is_typographic_letter_unit(current));
 }

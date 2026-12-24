@@ -9,14 +9,15 @@ extern "C" {
 }
 // Multi-pass grid layout implementation
 // Follows the same pattern as layout_flex_multipass.cpp
-// External function declarations
-void layout_flow_node(LayoutContext* lycon, DomNode* node);
-void line_init(LayoutContext* lycon, float left, float right);
-void line_break(LayoutContext* lycon);
-void finalize_block_flow(LayoutContext* lycon, ViewBlock* block, CssEnum display);
 // Forward declarations for static functions
 static void layout_grid_item_final_content_multipass(LayoutContext* lycon,
     GridContainerLayout* grid_layout, ViewBlock* grid_item);
+static bool prepare_grid_items(LayoutContext* lycon, ViewBlock* grid_container, bool* has_in_flow = nullptr);
+static void init_grid_item_view(LayoutContext* lycon, DomNode* child);
+static void measure_grid_items(LayoutContext* lycon, GridContainerLayout* grid,
+    bool intrinsic_width_contribution = false);
+static void layout_final_grid_content(LayoutContext* lycon, GridContainerLayout* grid);
+static void layout_grid_absolute_children(LayoutContext* lycon, ViewBlock* container);
 
 static float grid_container_content_size_for_item_percentages(LayoutContext* lycon,
                                                              ViewBlock* grid_container,
@@ -34,23 +35,6 @@ static float grid_container_content_size_for_item_percentages(LayoutContext* lyc
     }
     return content_size > 0.0f ? content_size : -1.0f;
 }
-
-struct GridNodeScratch {
-    ScratchScope scope;
-    DomNode** data;
-    int count;
-
-    GridNodeScratch(LayoutContext* lycon, ViewBlock* container, bool initialize)
-        : scope(&lycon->scratch), data(nullptr), count(0) {
-        int capacity = layout_count_flattened_item_nodes(container, true);
-        if (capacity > 0) {
-            data = scope.array_zero<DomNode*>((size_t)capacity);
-        }
-        if (data) {
-            count = collect_grid_item_nodes(lycon, container, data, capacity, initialize);
-        }
-    }
-};
 
 static int grid_inline_baseline_track(GridContainerLayout* grid_layout,
                                       bool prefer_last) {
@@ -150,6 +134,72 @@ static void grid_store_inline_baselines(LayoutContext* lycon,
     grid_store_inline_baseline(lycon, grid_layout, grid_container, true);
 }
 
+static bool grid_grow_rows_from_final_content(LayoutContext* lycon, GridContainerLayout* grid) {
+    if (!grid->computed_rows || grid->computed_row_count <= 0 || grid->item_count == 0) return false;
+
+    ScratchScope scope(&lycon->scratch);
+    float* row_maximums = scope.array<float>((size_t)grid->computed_row_count);
+    if (!row_maximums) {
+        log_error("layout_grid: unable to track row growth for %s", grid->container->source_loc());
+        return false;
+    }
+
+    using radiant::grid::SizingFunctionType;
+    radiant::grid::TrackArray& rows = *grid->computed_rows;
+    bool definite_rows = grid->has_explicit_height;
+    bool can_grow = false;
+    for (int row = 0; row < grid->computed_row_count; row++) {
+        const auto& track = rows[row];
+        // CSS Grid §11.5–§11.7: in a definite grid an fr row with a fixed
+        // minimum takes no final content growth. Finite maxima also cap growth.
+        bool flexed = definite_rows && track.max_track_sizing_function.type == SizingFunctionType::Fr;
+        SizingFunctionType minimum = track.min_track_sizing_function.type;
+        bool allows_growth = radiant::grid::grid_track_allows_content_growth(track) &&
+            (!flexed || minimum == SizingFunctionType::Auto || minimum == SizingFunctionType::MinContent ||
+             minimum == SizingFunctionType::MaxContent);
+        row_maximums[row] = allows_growth ? 0.0f : -1.0f;
+        can_grow |= allows_growth;
+    }
+    if (!can_grow) return false;
+
+    LayoutAxis axis = layout_grid_track_axis(grid, false);
+    bool horizontal = axis == LAYOUT_AXIS_X;
+    for (int index = 0; index < grid->item_count; index++) {
+        ViewBlock* item = grid->grid_items[index];
+        GridItemProp* placement = grid_item_prop(item);
+        if (!placement) continue;
+        int row = placement->computed_grid_row_start - 1;
+        if (row < 0 || row >= grid->computed_row_count ||
+            placement->computed_grid_row_end - 1 != row + 1 || row_maximums[row] < 0.0f) continue;
+
+        float contribution = horizontal ? item->content_width : item->content_height;
+        float maximum = layout_axis_given_max_size(item->blk, axis);
+        if (maximum >= 0.0f) {
+            float border_box = layout_css_size_to_border_box(item->bound, layout_box_sizing(item), maximum, horizontal);
+            if (layout_uses_border_box(item)) border_box = layout_floor_border_box_axis(item, border_box, horizontal);
+            if (contribution > border_box) contribution = border_box;
+        }
+        if (definite_rows) {
+            // only the automatic minimum can grow a definite row, including the scroll-container zero.
+            bool scrolls = item->scroller && layout_overflow_establishes_scroll_container(
+                horizontal ? item->scroll()->overflow_x : item->scroll()->overflow_y);
+            contribution = radiant::grid_adapter::grid_item_minimum_contribution(
+                item, horizontal, contribution, contribution, scrolls);
+        }
+        if (contribution > row_maximums[row]) row_maximums[row] = contribution;
+    }
+
+    bool rows_changed = false;
+    for (int row = 0; row < grid->computed_row_count; row++) {
+        // apply the tolerance to the row's final maximum against its original base size.
+        if (row_maximums[row] >= 0.0f && row_maximums[row] > rows[row].base_size + 0.5f) {
+            rows[row].base_size = row_maximums[row];
+            rows_changed = true;
+        }
+    }
+    return rows_changed;
+}
+
 // Main Entry Point
 
 void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container) {
@@ -202,44 +252,19 @@ void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container) {
     }
     // Initialize grid container
     GridLayoutScope grid_scope(lycon, grid_container);
+    bool has_in_flow = false;
+    if (!lycon->grid_container || !prepare_grid_items(lycon, grid_container, &has_in_flow)) {
+        log_leave();
+        return;
+    }
     // Note: Grid properties (grid-template-columns/rows) may not be populated in embed->grid
     // at this point if they haven't been resolved in resolve_css_style.cpp.
     // The grid algorithm will use defaults in this case.
-    // PASS 0: Style Resolution and View Initialization
-    int item_count = resolve_grid_item_styles(lycon, grid_container);
-
-    if (item_count == 0) {
-        // Check whether positioned children need the resolved grid lines.
-        // The node buffer's scope must end before layout_grid_container: the
-        // track arrays it allocates belong to the enclosing grid pass.
-        bool has_absolute_children = false;
-        {
-            GridNodeScratch nodes(lycon, grid_container, false);
-            for (int node_index = 0; node_index < nodes.count; node_index++) {
-                DomNode* ch = nodes.data[node_index];
-                if (ch->is_element()) {
-                    DomElement* ce = ch->as_element();
-                    if (ce->position &&
-                        (ce->positionp()->position == CSS_VALUE_ABSOLUTE ||
-                         ce->positionp()->position == CSS_VALUE_FIXED)) {
-                        // Styles were already resolved in resolve_grid_item_styles above
-                        // (init_grid_item_view was called for all children). Only call again
-                        // if for some reason gi was not populated yet (defensive guard).
-                        ViewBlock* ce_block = lam::view_as_block(ce);
-                        if (!grid_item_prop(ce_block)) {
-                            init_grid_item_view(lycon, ch);
-                        }
-                        has_absolute_children = true;
-                    }
-                }
-            }
-        }
+    if (!has_in_flow) {
         // CSS Grid §11: explicit tracks size an empty grid, even without
         // positioned children that consume its grid lines.
         layout_grid_container(lycon, grid_container);
-        if (has_absolute_children) {
-            layout_grid_absolute_children(lycon, grid_container);
-        }
+        layout_grid_absolute_children(lycon, grid_container);
         log_leave();
         return;
     }
@@ -248,71 +273,10 @@ void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container) {
     // PASS 2: Grid Algorithm Execution
     layout_grid_container(lycon, grid_container);
     // PASS 3: Final Content Layout
-    layout_final_grid_content(lycon, lycon->grid_container);
-    // Update row heights based on actual content heights from Pass 3.
-    // The intrinsic height measurement in Pass 2 may underestimate because it doesn't
-    // fully handle complex layouts (flex, margins, etc.). After content layout, items
-    // have accurate content_height values.
-    {
-        GridContainerLayout* gl = lycon->grid_container;
-        bool rows_changed = false;
-        LayoutAxis row_axis = layout_grid_track_axis(gl, false);
-        bool horizontal_rows = row_axis == LAYOUT_AXIS_X;
-        bool definite_rows = gl->has_explicit_height;
-        for (int r = 0; r < gl->computed_row_count; r++) {
-            const radiant::grid::EnhancedGridTrack& track = (*gl->computed_rows)[r];
-            // CSS Grid §11.5–§11.7: in a definite container content raises a row
-            // only as an item's minimum contribution (§6.6 automatic minimum, which
-            // a scroll container or min-height:0 zeroes); growth toward max-content
-            // just fills free space, which Pass 2 distributed. An fr row with a fixed
-            // minimum such as minmax(0, 1fr) never takes content. Without this an
-            // auto row grew to a scroll container's content and nothing scrolled.
-            bool flexed = definite_rows &&
-                track.max_track_sizing_function.type == radiant::grid::SizingFunctionType::Fr;
-            radiant::grid::SizingFunctionType min_type = track.min_track_sizing_function.type;
-            if (flexed && min_type != radiant::grid::SizingFunctionType::Auto &&
-                min_type != radiant::grid::SizingFunctionType::MinContent &&
-                min_type != radiant::grid::SizingFunctionType::MaxContent) continue;
-            float max_content_h = 0;
-            for (int i = 0; i < gl->item_count; i++) {
-                ViewBlock* item = gl->grid_items[i];
-                GridItemProp* gi = grid_item_prop(item);
-                if (!item || !gi) continue;
-                int rs = gi->computed_grid_row_start - 1;
-                int re = gi->computed_grid_row_end - 1;
-                if (rs != r || re != r + 1) continue; // only single-row-span items
-                float h = horizontal_rows ? item->content_width : item->content_height;
-                // CSS Grid: if item has max-height, its contribution to the row is capped
-                float maximum = layout_axis_given_max_size(item->blk, row_axis);
-                if (maximum >= 0.0f) {
-                    float bb_max = layout_css_size_to_border_box(
-                        item->bound, layout_box_sizing(item), maximum, horizontal_rows);
-                    if (layout_uses_border_box(item)) {
-                        bb_max = layout_floor_border_box_axis(item, bb_max, horizontal_rows);
-                    }
-                    if (h > bb_max) h = bb_max;
-                }
-                if (definite_rows) {
-                    bool scrolls = item->scroller && layout_overflow_establishes_scroll_container(
-                        horizontal_rows ? item->scroll()->overflow_x : item->scroll()->overflow_y);
-                    h = radiant::grid_adapter::grid_item_minimum_contribution(item, horizontal_rows, h, h, scrolls);
-                }
-                if (h > max_content_h) max_content_h = h;
-            }
-            radiant::grid::EnhancedGridTrack* row_track = &(*gl->computed_rows)[r];
-            if (max_content_h > row_track->base_size + 0.5f) {
-                // A finite max track size (for example minmax(auto, 50px))
-                // caps the row; overflowing items must not enlarge it afterward.
-                if (!radiant::grid::grid_track_allows_content_growth(*row_track)) {
-                    continue;
-                }
-                row_track->base_size = max_content_h;
-                rows_changed = true;
-            }
-        }
-        if (rows_changed) {
-            position_grid_items(gl, grid_container, &lycon->scratch);
-        }
+    GridContainerLayout* grid_layout = lycon->grid_container;
+    layout_final_grid_content(lycon, grid_layout);
+    if (grid_grow_rows_from_final_content(lycon, grid_layout)) {
+        position_grid_items(grid_layout, grid_container, &lycon->scratch);
     }
     // Re-align items after content is laid out (now items have final heights)
     // This is needed for align-items: center/end to work correctly
@@ -348,7 +312,6 @@ void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container) {
     }
 
     log_info("=== GRID PASS 3 COMPLETE ===");
-    GridContainerLayout* grid_layout = lycon->grid_container;
     layout_grid_resolve_container_size(grid_layout);
 
     for (int index = 0; grid_layout && index < grid_layout->item_count; index++) {
@@ -396,8 +359,7 @@ float measure_grid_height_at_width(LayoutContext* lycon, ViewBlock* container, f
     container->height = container->content_height = 0.0f;
     container->content_width = width;
     GridLayoutScope grid_scope(lycon, container);
-    if (!lycon->grid_container) return 0.0f;
-    resolve_grid_item_styles(lycon, container);
+    if (!lycon->grid_container || !prepare_grid_items(lycon, container)) return 0.0f;
     measure_grid_items(lycon, lycon->grid_container);
     layout_grid_container(lycon, container);
     return lycon->grid_container->content_height;
@@ -425,8 +387,7 @@ IntrinsicSizes measure_grid_intrinsic_widths(LayoutContext* lycon, ViewBlock* co
         container->content_width = 0.0f;
         if (resolve_style) dom_node_resolve_style(container, lycon);
         GridLayoutScope grid_scope(lycon, container);
-        if (!lycon->grid_container) return result;
-        resolve_grid_item_styles(lycon, container);
+        if (!lycon->grid_container || !prepare_grid_items(lycon, container)) return result;
         // both track queries use the same indefinite containing block. The first
         // stores each child's min/max pair on its GridItemProp; measuring again
         // for max-content doubles every descendant query at each nesting level.
@@ -444,7 +405,7 @@ IntrinsicSizes measure_grid_intrinsic_widths(LayoutContext* lycon, ViewBlock* co
 
 // Pass 0: Style Resolution and View Initialization
 
-int resolve_grid_item_styles(LayoutContext* lycon, ViewBlock* grid_container) {
+static bool prepare_grid_items(LayoutContext* lycon, ViewBlock* grid_container, bool* has_in_flow) {
     log_enter();
     // CSS Grid §11.4: percentage margins/paddings of grid items resolve against the
     // inline size of their grid area (their containing block for percentage purposes).
@@ -467,41 +428,52 @@ int resolve_grid_item_styles(LayoutContext* lycon, ViewBlock* grid_container) {
         lycon, container_content_width, container_content_height,
         container_content_height > 0.0f);
 
-    GridNodeScratch nodes(lycon, grid_container, true);
-    int item_count = 0;
-    for (int node_index = 0; node_index < nodes.count; node_index++) {
-        DomNode* child = nodes.data[node_index];
+    GridContainerLayout* grid = lycon->grid_container;
+    LayoutFlattenedItems& projected = grid->projected_items;
+    LayoutFlattenedItemPolicy policy = {};
+    policy.text = LayoutFlattenedText::Participating;
+    policy.initialize_contents = true;
+    if (!layout_collect_flattened_items(lycon, grid_container, policy, &projected)) {
+        log_error("layout_grid: unable to collect child boxes for %s", grid_container->source_loc());
+        log_leave();
+        return false;
+    }
+    if (projected.count > 0) {
+        // each projected node contributes at most one solver item.
+        grid->grid_items = lam::own_arr(static_cast<ViewBlock**>(scratch_calloc(&lycon->scratch,
+            (size_t)projected.count * sizeof(ViewBlock*))));
+        if (!grid->grid_items) {
+            log_error("layout_grid: unable to allocate item slots for %s", grid_container->source_loc());
+            log_leave();
+            return false;
+        }
+    }
+    bool has_in_flow_items = false;
+    for (int node_index = 0; node_index < projected.count; node_index++) {
+        DomNode* child = projected.nodes[node_index];
         if (child->is_text()) {
             set_view(lycon, RDT_VIEW_TEXT, child);
-            if (node_index == 0 || !nodes.data[node_index - 1]->is_text()) item_count++;
+            has_in_flow_items = true;
             continue;
         }
         if (child->is_element()) {
             DomElement* elem = child->as_element();
             // Always resolve styles first (position:absolute may not be known until after cascade)
             init_grid_item_view(lycon, child);
-            layout_reresolve_percentage_box(lam::view_as_block(elem), container_inline_size);
-            // Re-check absolute positioning AFTER style resolution
             ViewBlock* elem_block = lam::view_as_block(elem);
-            bool is_absolute = layout_view_is_abs_or_fixed(elem_block);
-
-            if (!is_absolute) {
-                // check display:none AFTER style resolution (display may be set via cascade)
-                if (!layout_element_is_display_none(elem)) {
-                    item_count++;
-                }
-            } else {
-                // Absolute item: gi was populated (for grid-placement containing block),
-                // but do not count as an in-flow grid item.
+            layout_reresolve_percentage_box(elem_block, container_inline_size);
+            if (!layout_view_is_abs_or_fixed(elem_block) && !layout_element_is_display_none(elem)) {
+                has_in_flow_items = true;
             }
         }
     }
 
+    if (has_in_flow) *has_in_flow = has_in_flow_items;
     log_leave();
-    return item_count;
+    return true;
 }
 
-void init_grid_item_view(LayoutContext* lycon, DomNode* child) {
+static void init_grid_item_view(LayoutContext* lycon, DomNode* child) {
     if (!child || !child->is_element()) return;
 
     // CSS Grid style resolution must not leak an item's inherited font into the
@@ -549,7 +521,7 @@ void init_grid_item_view(LayoutContext* lycon, DomNode* child) {
 }
 // Pass 1: Content Measurement
 
-void measure_grid_items(LayoutContext* lycon, GridContainerLayout* grid_layout,
+static void measure_grid_items(LayoutContext* lycon, GridContainerLayout* grid_layout,
                         bool intrinsic_width_contribution) {
     if (!grid_layout) return;
 
@@ -568,9 +540,9 @@ void measure_grid_items(LayoutContext* lycon, GridContainerLayout* grid_layout,
         lycon, container_content_width, container_content_height,
         container_content_height > 0.0f);
 
-    GridNodeScratch nodes(lycon, container, false);
-    for (int node_index = 0; node_index < nodes.count; node_index++) {
-        DomNode* child = nodes.data[node_index];
+    const LayoutFlattenedItems& projected = grid_layout->projected_items;
+    for (int node_index = 0; node_index < projected.count; node_index++) {
+        DomNode* child = projected.nodes[node_index];
         if (child->is_element()) {
             ViewBlock* item = lam::view_require_block(child);
             // Skip absolute positioned and display:none items
@@ -612,15 +584,14 @@ void measure_grid_items(LayoutContext* lycon, GridContainerLayout* grid_layout,
 
 // Pass 3: Final Content Layout
 
-void layout_final_grid_content(LayoutContext* lycon, GridContainerLayout* grid_layout) {
+static void layout_final_grid_content(LayoutContext* lycon, GridContainerLayout* grid_layout) {
     if (!grid_layout) return;
 
     log_enter();
     log_info("FINAL GRID CONTENT LAYOUT START");
     // Layout content within each grid item with their final sizes
     for (int i = 0; i < grid_layout->item_count; i++) {
-        ViewBlock* item = grid_layout->source_items
-            ? grid_layout->source_items[i] : grid_layout->grid_items[i];
+        ViewBlock* item = grid_layout->grid_items[grid_layout->order.position(i)];
         if (!item) continue;
 
         layout_grid_item_final_content_multipass(lycon, grid_layout, item);
@@ -966,12 +937,13 @@ static void layout_grid_abs_after_child(LayoutContext* lycon, ViewBlock* contain
     }
 }
 
-void layout_grid_absolute_children(LayoutContext* lycon, ViewBlock* container) {
+static void layout_grid_absolute_children(LayoutContext* lycon, ViewBlock* container) {
+    GridContainerLayout* grid = lycon->grid_container;
     AbsStaticContext ctx = {};
     ctx.kind = ABS_STATIC_GRID;
     ctx.containing_block = layout_containing_block_for_view(container);
-    ctx.grid = lycon ? lycon->grid_container : nullptr;
+    ctx.grid = lam::up(grid);
     ctx.prepare_child = layout_grid_abs_prepare_child;
     ctx.after_child = layout_grid_abs_after_child;
-    layout_absolute_children_in_context(lycon, container, &ctx);
+    layout_absolute_children_in_context(lycon, container, &ctx, grid->projected_items);
 }

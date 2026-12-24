@@ -1,8 +1,53 @@
 #include "layout.hpp"
 #include "render.hpp"
 
+#include "lib/mem_grow.hpp"
 #include "tagged.hpp"
 #include <cmath>
+#include <stdlib.h>
+
+template<class Item>
+bool LayoutItemOrder::sort(LayoutContext* lycon, Item** items, int count) {
+    positions = nullptr;
+    if (count < 2) return true;
+    int previous = layout_item_order(items[0]->as_element());
+    int i = 1;
+    for (; i < count; ++i) {
+        int current = layout_item_order(items[i]->as_element());
+        if (current < previous) break;
+        previous = current;
+    }
+    if (i == count) return true;
+
+    // keep only the inverse permutation after sorting. Source indices break ties
+    // so equal CSS orders are stable even with an unstable library sort.
+    positions = lam::own_arr(static_cast<int*>(scratch_alloc(&lycon->scratch,
+        (size_t)count * sizeof(int))));
+    struct Entry { Item* item; int order; int source; };
+    ScratchScope scope(&lycon->scratch);
+    Entry* entries = scope.array<Entry>(count);
+    if (!positions || !entries) {
+        positions = nullptr;
+        log_error("layout item order: cannot sort %d items", count);
+        return false;
+    }
+    for (int j = 0; j < count; ++j)
+        entries[j] = {items[j], layout_item_order(items[j]->as_element()), j};
+    qsort(entries, count, sizeof(Entry), [](const void* a, const void* b) {
+        const auto& x = *static_cast<const Entry*>(a);
+        const auto& y = *static_cast<const Entry*>(b);
+        if (x.order == y.order) return x.source - y.source;
+        return x.order < y.order ? -1 : 1;
+    });
+    for (int j = 0; j < count; ++j) {
+        items[j] = entries[j].item;
+        positions[entries[j].source] = j;
+    }
+    return true;
+}
+
+template bool LayoutItemOrder::sort(LayoutContext*, View**, int);
+template bool LayoutItemOrder::sort(LayoutContext*, ViewBlock**, int);
 
 bool layout_view_is_abs_or_fixed(ViewBlock* block) {
     return block && block->position &&
@@ -40,33 +85,50 @@ bool layout_element_has_direct_text_content(DomElement* element) {
     return false;
 }
 
-static int layout_collect_flattened_item_children(
-        LayoutContext* lycon, DomElement* container, DomElement* parent,
-        DomNode** nodes, int capacity, const LayoutFlattenedItemPolicy* policy,
-        bool allow_skipped_element) {
-    if (!container || !nodes || capacity <= 0) return 0;
+struct FlattenedItemCollector {
+    LayoutContext* lycon;
+    DomElement* container;
+    const LayoutFlattenedItemPolicy& policy;
+    ScratchScope* scope;
+    LayoutFlattenedItems items = {};
+    int capacity = 0;
+    bool has_text = false;
 
-    int count = 0;
-    // A slot contributes its projected boxes to the same item order used by paint.
+    bool append(DomNode* child);
+    bool collect(DomElement* parent);
+};
+
+bool FlattenedItemCollector::append(DomNode* child) {
+    if (items.count == capacity) {
+        int next_capacity;
+        size_t bytes;
+        if (capacity == INT_MAX || !lam::grow_capacity(capacity, capacity + 1, 8, &next_capacity) ||
+            !math_checked_mul((size_t)next_capacity, sizeof(DomNode*), &bytes)) return false;
+        DomNode** nodes = static_cast<DomNode**>(scope ? scope->alloc(bytes) : scratch_alloc(&lycon->scratch, bytes));
+        if (!nodes) return false;
+        if (items.count) memcpy(nodes, items.nodes.get(), (size_t)items.count * sizeof(DomNode*));
+        items.nodes = lam::own_arr(nodes);
+        capacity = next_capacity;
+    }
+    items.nodes[items.count++] = child;
+    return true;
+}
+
+bool FlattenedItemCollector::collect(DomElement* parent) {
+    // a slot contributes its projected boxes to the same item order used by paint.
     for (DomNode* child = layout_paint_first_child(parent); child; child = layout_paint_next(child)) {
         if (lycon->paged && !paged_format_item_active(lycon, container, child)) continue;
         if (child->is_text()) {
-            if (policy && policy->include_text &&
-                policy->include_text(child, container) &&
-                count < capacity) {
-                nodes[count++] = child;
-            } else if (policy && policy->include_text) {
-                layout_suppress_ignorable_container_text(child);
+            if (policy.text != LayoutFlattenedText::Ignore) {
+                if (!append(child)) return false;
+                has_text = true;
             }
             continue;
         }
         if (!child->is_element()) continue;
 
         DomElement* element = child->as_element();
-        if (allow_skipped_element && policy && element == policy->skipped_element) continue;
-        if (policy && policy->reset_styles_resolved) {
-            element->set_styles_resolved(false);
-        }
+        if (parent == container && element == policy.skipped_element) continue;
 
         DisplayValue display = layout_resolved_display(child);
         if (layout_display_is_none(display)) {
@@ -74,46 +136,38 @@ static int layout_collect_flattened_item_children(
             continue;
         }
         if (display.outer == CSS_VALUE_CONTENTS) {
-            if (policy && policy->initialize_contents) {
-                layout_init_display_contents_view(lycon, element);
-            }
-            int remaining = capacity - count;
-            if (remaining > 0) {
-                count += layout_collect_flattened_item_children(
-                    lycon, container, element, nodes + count,
-                    remaining, policy, false);
-            }
+            // deferred generated boxes can appear during this walk.
+            if (policy.initialize_contents) layout_init_display_contents_view(lycon, element);
+            if (!collect(element)) return false;
             continue;
         }
-        if (count < capacity) nodes[count++] = child;
+        if (!append(child)) return false;
     }
-    return count;
+    return true;
 }
 
-int layout_collect_flattened_item_nodes(LayoutContext* lycon,
-                                        DomElement* container,
-                                        DomNode** nodes, int capacity,
-                                        const LayoutFlattenedItemPolicy* policy) {
-    return layout_collect_flattened_item_children(
-        lycon, container, container, nodes, capacity, policy, true);
-}
-
-int layout_count_flattened_item_nodes(DomElement* container, bool include_text) {
-    int count = 0;
-    for (DomNode* child = layout_paint_first_child(container); child; child = layout_paint_next(child)) {
-        if (child->is_element()) {
-            DisplayValue display = layout_resolved_display(child);
-            if (display.outer == CSS_VALUE_CONTENTS) {
-                count += layout_count_flattened_item_nodes(child->as_element(), include_text);
-            } else {
-                count++;
+bool layout_collect_flattened_items(LayoutContext* lycon, DomElement* container,
+        const LayoutFlattenedItemPolicy& policy, LayoutFlattenedItems* result, ScratchScope* scope) {
+    FlattenedItemCollector collector = {lycon, container, policy, scope};
+    if (!collector.collect(container)) return false;
+    LayoutFlattenedItems& items = collector.items;
+    if (collector.has_text && policy.text == LayoutFlattenedText::Participating) {
+        // generated siblings must exist before deciding whether a text run is a separator.
+        ViewBlock* block = lam::view_as_block(container);
+        int retained = 0;
+        for (int i = 0; i < items.count; i++) {
+            DomNode* node = items.nodes[i];
+            if (node->is_text() && !layout_text_node_has_content(node) &&
+                !layout_contents_whitespace_is_text_separator(node, block)) {
+                layout_suppress_ignorable_container_text(node);
+                continue;
             }
-        } else if (include_text) {
-            // Flex separator text can become an anonymous item after flattening.
-            count++;
+            items.nodes[retained++] = node;
         }
+        items.count = retained;
     }
-    return count;
+    *result = items;
+    return true;
 }
 
 LayoutContainingBlock layout_containing_block_for_view(ViewBlock* block) {
@@ -580,10 +634,4 @@ bool layout_contents_whitespace_is_text_separator(DomNode* text,
         layout_text_node_has_content(text)) return false;
     return layout_adjacent_flattened_text(text, container, false) != nullptr &&
            layout_adjacent_flattened_text(text, container, true) != nullptr;
-}
-
-bool layout_collect_flattened_text_item(DomNode* text,
-                                             DomElement* container) {
-    return layout_text_node_has_content(text) ||
-        layout_contents_whitespace_is_text_separator(text, lam::view_as_block(container));
 }

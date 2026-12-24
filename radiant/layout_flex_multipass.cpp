@@ -528,53 +528,21 @@ static float flex_auto_item_extent(DomNode* child, LayoutAxis axis) {
     return cached_extent;
 }
 
-void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container);
-
-void layout_table_content(LayoutContext* lycon, DomNode* elmt, DisplayValue display);
-
-void layout_iframe(LayoutContext* lycon, ViewBlock* block, DisplayValue display);
-
-extern "C" void process_document_font_faces(UiContext* uicon, DomDocument* doc);
-
-static bool flex_final_content_is_layout_item(View* view) {
-    if (!layout_view_is_block_flow_box(view)) return false;
+static ViewBlock* flex_content_block(View* view) {
+    if (!layout_view_is_block_flow_box(view)) return nullptr;
     ViewBlock* block = lam::view_as_block(view);
-    return block && !flex_item_is_anonymous_text(lam::view_as_element(view)) &&
-        !layout_view_is_abs_or_fixed(block);
+    return block && !flex_item_is_anonymous_text(block) &&
+        !layout_view_is_abs_or_fixed(block) ? block : nullptr;
 }
 
-template <typename Fn>
-static void flex_for_each_final_content_item(ViewBlock* container,
-                                             FlexContainerLayout* flex, Fn fn,
-                                             bool source_order = false) {
-    if (!container) return;
-    if (flex && flex->flex_items && flex->item_count > 0) {
-        for (int i = 0; i < flex->item_count; i++) {
-            View* item = source_order && flex->source_items ? flex->source_items[i] : flex->flex_items[i];
-            if (flex_final_content_is_layout_item(item)) {
-                fn(lam::view_require_element(item));
-            }
-        }
-        return;
-    }
-    for (View* item = container->first_child; item; item = item->next()) {
-        if (!layout_view_is_block_flow_box(item)) continue;
-        ViewElement* elem = lam::view_require_element(item);
-        if (has_flex_item_prop(elem) || elem->form_control()) fn(elem);
-    }
-}
+// one slot per solved CSS position, including holes for anonymous text.
+struct FlexContentItem {
+    ViewBlock* block;
+    float assigned_height;
+    float content_height;
+};
 
-template <typename Fn>
-static void flex_for_each_original_height_item(
-    ViewBlock* container, FlexContainerLayout* flex,
-    const float* original_heights, int height_count, Fn fn) {
-    if (!container || !original_heights) return;
-    int index = 0;
-    // restore the same flattened, ordered items whose heights were captured.
-    flex_for_each_final_content_item(container, flex, [&](ViewElement* item) {
-        if (index < height_count) fn(item, original_heights[index++]);
-    });
-}
+static void layout_final_flex_content(LayoutContext* lycon, ViewBlock* flex_container);
 
 static void flex_adjust_column_content_item(ViewElement* item, float original_height,
                                              float* y_shift) {
@@ -792,15 +760,25 @@ static void layout_flex_abs_prepare_child(LayoutContext* lycon, ViewBlock* conta
 }
 
 static void layout_flex_absolute_children(LayoutContext* lycon, ViewBlock* container) {
+    if (lycon->run_mode == radiant::RunMode::MeasureFlow) return;
+    // positioned layout runs with the parent flex context after the solver's scratch mark is released.
+    ScratchScope scope(&lycon->scratch);
+    LayoutFlattenedItems projected = {};
+    LayoutFlattenedItemPolicy policy = {};
+    if (!layout_collect_flattened_items(lycon, container, policy, &projected, &scope)) {
+        log_error("layout_flex: unable to collect positioned child boxes");
+        return;
+    }
+
     AbsStaticContext ctx = {};
     ctx.kind = ABS_STATIC_FLEX;
     ctx.containing_block = layout_containing_block_for_view(container);
     ctx.flex = lam::up(container->embed && container->embedp()->flex
-        ? container->embedp()->flex : static_cast<FlexProp*>(lycon ? lycon->flex_container : nullptr));
+        ? container->embedp()->flex : static_cast<FlexProp*>(lycon->flex_container.get()));
     ctx.resolve_percent_against_content_box = true;
     ctx.prepare_child = layout_flex_abs_prepare_child;
     ctx.after_child = layout_flex_abs_after_child;
-    layout_absolute_children_in_context(lycon, container, &ctx);
+    layout_absolute_children_in_context(lycon, container, &ctx, projected);
 }
 
 static float flex_auto_container_content_extent(LayoutContext* lycon,
@@ -812,7 +790,9 @@ static float flex_auto_container_content_extent(LayoutContext* lycon,
     if (!container || !flex_layout) return 0.0f;
     float extent = 0.0f;
     // display:contents contributes its collected flex items, not a zero-size wrapper.
-    flex_for_each_final_content_item(container, flex_layout, [&](ViewElement* item) {
+    for (int i = 0; i < item_count; ++i) {
+        ViewBlock* item = flex_content_block(flex_layout->flex_items[i]);
+        if (!item) continue;
         float item_extent;
         if (axis == LAYOUT_AXIS_Y && sum_items) {
             item_extent = flex_column_item_content_extent(lycon, item, flex_layout) +
@@ -823,7 +803,7 @@ static float flex_auto_container_content_extent(LayoutContext* lycon,
         }
         if (sum_items) extent += item_extent;
         else extent = max(extent, item_extent);
-    });
+    }
     if (sum_items && item_count > 1) {
         extent += flex_gap_for_axis(flex_layout, flex_main_axis(flex_layout)) *
             (item_count - 1);
@@ -912,6 +892,11 @@ void layout_flex_container_with_nested_content(LayoutContext* lycon, ViewBlock* 
     FlexLayoutScope flex_scope(lycon, flex_container);
     // CRITICAL: Collect and prepare flex items with percentage re-resolution
     int item_count = collect_and_prepare_flex_items(lycon, lycon->flex_container, flex_container);
+    if (item_count < 0) {
+        lycon->flex_depth--;
+        log_leave();
+        return;
+    }
 
     FlexContainerLayout* flex_layout = lycon->flex_container;
 
@@ -1667,574 +1652,474 @@ static void layout_flex_item_content_pass(LayoutContext* lycon, ViewBlock* flex_
     log_leave();
 }
 
-void layout_final_flex_content(LayoutContext* lycon, ViewBlock* flex_container) {
-    log_enter();
-    // CSS Flexbox spec: Each contiguous run of text that is directly contained in a flex container
-    FlexContainerLayout* flex = lycon->flex_container;
+static void flex_layout_direct_text(LayoutContext* lycon, ViewBlock* flex_container,
+        FlexContainerLayout* flex) {
+    layout_setup_inline_direction(lycon, flex_container);
+    FlexProp* flex_prop = flex_container->embed ? flex_container->embedp()->flex : nullptr;
+    int align_items = flex_prop ? flex_prop->align_items : CSS_VALUE_STRETCH;
+    int justify_content = flex_prop ? flex_prop->justify : CSS_VALUE_FLEX_START;
+    bool is_row = is_main_axis_horizontal(flex);
+    LayoutAxis main_axis = is_row ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y;
 
-    bool has_text_content = false;
-    // A shadow host's text must use the collected runs so hidden light text never
-    // participates in the direct-source fast path.
-    DomNode* text_child = flex_container->shadow_root_element() ? nullptr : flex_container->first_child.get();
-    while (text_child && !has_text_content) {
-        has_text_content = layout_text_node_has_content(text_child);
-        text_child = text_child->next_sibling;
+    float flex_gap = is_row ? flex->column_gap : flex->row_gap;
+
+    LayoutContentBox container_content = layout_content_box(flex_container);
+    float container_content_x = container_content.offset_x;
+    float container_content_y = container_content.offset_y;
+    float container_content_width = container_content.width;
+    float container_content_height = container_content.height;
+
+    if (flex_container->font) {
+        setup_font(lycon->ui_context, &lycon->font, flex_container->font);
     }
+    // direct text uses the container's inherited line box, including its
+    // strut; stale parent metrics can otherwise enlarge an auto-sized flex.
+    setup_line_height(lycon, flex_container);
+    layout_setup_block_font_metrics(lycon);
 
-    if (has_text_content && flex) {
-        layout_setup_inline_direction(lycon, flex_container);
-        // Direct text is laid out against the flex container's resolved axes;
-        // the anonymous-item pass must not replace those physical rectangles.
-        flex->direct_text_geometry_handled = true;
-        FlexProp* flex_prop = flex_container->embed ? flex_container->embedp()->flex : nullptr;
-        int align_items = flex_prop ? flex_prop->align_items : CSS_VALUE_STRETCH;
-        int justify_content = flex_prop ? flex_prop->justify : CSS_VALUE_FLEX_START;
-        bool is_row = is_main_axis_horizontal(flex);
-        LayoutAxis main_axis = is_row ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y;
-
-        float flex_gap = is_row ? flex->column_gap : flex->row_gap;
-
-        LayoutContentBox container_content = layout_content_box(flex_container);
-        float container_content_x = container_content.offset_x;
-        float container_content_y = container_content.offset_y;
-        float container_content_width = container_content.width;
-        float container_content_height = container_content.height;
-
-        if (flex_container->font) {
-            setup_font(lycon->ui_context, &lycon->font, flex_container->font);
+    bool handled_direct_text_br_run = false;
+    bool only_direct_text_and_br = flex_container_has_only_direct_text_and_br(flex_container);
+    if (only_direct_text_and_br) {
+        // CSS Flexbox section 4: direct text runs in a flex container are wrapped in
+        if (flex_container->blk) {
+            lycon->block.text_align = flex_container->block()->text_align;
         }
-        // direct text uses the container's inherited line box, including its
-        // strut; stale parent metrics can otherwise enlarge an auto-sized flex.
-        setup_line_height(lycon, flex_container);
-        layout_setup_block_font_metrics(lycon);
+        lycon->block.advance_y = container_content_y;
+        lycon->block.max_width = 0.0f;
+        line_init(lycon, container_content_x, container_content_x + container_content_width);
 
-        bool handled_direct_text_br_run = false;
-        bool only_direct_text_and_br = flex_container_has_only_direct_text_and_br(flex_container);
-        if (only_direct_text_and_br) {
-            // CSS Flexbox section 4: direct text runs in a flex container are wrapped in
-            if (flex_container->blk) {
-                lycon->block.text_align = flex_container->block()->text_align;
+        layout_flow_children(lycon, flex_container->first_child, true);
+        flex_normalize_direct_br_boxes(flex_container);
+        flex_align_direct_text_lines(
+            flex_container, container_content_x, container_content_width,
+            lycon->block.text_align);
+
+        float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
+        if (flex_direct_text_br_bounds(flex_container, &min_x, &min_y, &max_x, &max_y)) {
+            float run_width = max_x - min_x;
+            float run_height = max_y - min_y;
+            LayoutAxis cross_axis = is_row ? LAYOUT_AXIS_Y : LAYOUT_AXIS_X;
+            LayoutAxisPair<float> run_origin = layout_axis_pair(min_x, min_y);
+            LayoutAxisPair<float> run_size = layout_axis_pair(run_width, run_height);
+            LayoutAxisPair<float> container_origin =
+                layout_axis_pair(container_content_x, container_content_y);
+            LayoutAxisPair<float> container_size =
+                layout_axis_pair(container_content_width, container_content_height);
+            LayoutAxisPair<float> target = run_origin;
+            bool keep_text_alignment_origin = is_row &&
+                (lycon->block.text_align == CSS_VALUE_CENTER ||
+                 lycon->block.text_align == CSS_VALUE_RIGHT);
+            if (!keep_text_alignment_origin) {
+                target[main_axis] = flex_direct_text_alignment_target(
+                    container_origin[main_axis], container_size[main_axis],
+                    run_size[main_axis], justify_content, true);
             }
-            lycon->block.advance_y = container_content_y;
-            lycon->block.max_width = 0.0f;
-            line_init(lycon, container_content_x, container_content_x + container_content_width);
+            target[cross_axis] = flex_direct_text_alignment_target(
+                container_origin[cross_axis], container_size[cross_axis],
+                run_size[cross_axis], align_items, false);
 
-            layout_flow_children(lycon, flex_container->first_child, true);
-            flex_normalize_direct_br_boxes(flex_container);
-            flex_align_direct_text_lines(
-                flex_container, container_content_x, container_content_width,
-                lycon->block.text_align);
+            flex_shift_direct_text_br_run(flex_container,
+                target.x - min_x, target.y - min_y);
+            lycon->block.max_width = fmaxf(lycon->block.max_width, run_width);
+            lycon->block.advance_y = target.y + run_height;
+        }
+        handled_direct_text_br_run = true;
+    }
+    // CSS Flexbox spec: Text nodes become anonymous flex items in document order
+    DomNode* text_child = flex_container->first_child;
+    while (!handled_direct_text_br_run && text_child) {
+        if (text_child->is_text()) {
+            size_t length;
+            const char* text = (const char*)text_child->text_data(&length);
+            if (!is_only_whitespace(text, length)) {
+                CssEnum ws = CSS_VALUE_NORMAL;
+                if (flex_container->blk && flex_container->block_mut()->white_space != 0) {
+                    ws = flex_container->block()->white_space;
+                }
+                bool collapse_ws = (ws == CSS_VALUE_NORMAL || ws == CSS_VALUE_NOWRAP ||
+                                    ws == CSS_VALUE_PRE_LINE || ws == 0);
+                bool nowrap = (ws == CSS_VALUE_NOWRAP || ws == CSS_VALUE_PRE);
 
-            float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
-            if (flex_direct_text_br_bounds(flex_container, &min_x, &min_y, &max_x, &max_y)) {
-                float run_width = max_x - min_x;
-                float run_height = max_y - min_y;
+                LayoutTextRun run = layout_prepare_text_run(
+                    text, length,
+                    collapse_ws ? LAYOUT_TEXT_RUN_COLLAPSE : LAYOUT_TEXT_RUN_RAW);
+                TextIntrinsicWidths widths = layout_measure_text_intrinsic_widths(
+                    lycon, run.text, run.length,
+                    layout_text_transform(flex_container), CSS_VALUE_NONE,
+                    CSS_VALUE_NORMAL, CSS_VALUE_NORMAL, CSS_VALUE_NORMAL);
+                float text_width = widths.max_content;
+                float text_height = lycon->block.line_height;
+
+                bool is_vertical_wm = flex_prop &&
+                    (flex_prop->writing_mode == WM_VERTICAL_LR || flex_prop->writing_mode == WM_VERTICAL_RL);
+                if (is_vertical_wm) {
+                    float tmp = text_width;
+                    text_width = text_height; // line box block extent
+                    text_height = tmp;         // text max_content becomes height
+                }
+                // CSS Flexbox: anonymous text items shrink (flex-shrink: 1 default).
+                float effective_text_width = text_width;
+                float effective_text_height = text_height;
+                if (!nowrap && text_width > container_content_width && container_content_width > 0) {
+                    effective_text_width = container_content_width;
+                    float min_word = widths.min_content;
+                    if (min_word > 0 && min_word <= container_content_width) {
+                        int groups_per_line = (int)(container_content_width / min_word); // INT_CAST_OK: integer count
+                        if (groups_per_line > 0) {
+                            float line_w = groups_per_line * min_word;
+                            int num_lines = (int)ceilf(text_width / line_w); // INT_CAST_OK: integer line count
+                            effective_text_height = num_lines * text_height;
+                        }
+                    } else {
+                        effective_text_height = text_height * ceilf(text_width / container_content_width);
+                    }
+                }
+
                 LayoutAxis cross_axis = is_row ? LAYOUT_AXIS_Y : LAYOUT_AXIS_X;
-                LayoutAxisPair<float> run_origin = layout_axis_pair(min_x, min_y);
-                LayoutAxisPair<float> run_size = layout_axis_pair(run_width, run_height);
+                LayoutAxisPair<float> text_size =
+                    layout_axis_pair(effective_text_width, effective_text_height);
                 LayoutAxisPair<float> container_origin =
                     layout_axis_pair(container_content_x, container_content_y);
                 LayoutAxisPair<float> container_size =
                     layout_axis_pair(container_content_width, container_content_height);
-                LayoutAxisPair<float> target = run_origin;
-                bool keep_text_alignment_origin = is_row &&
-                    (lycon->block.text_align == CSS_VALUE_CENTER ||
-                     lycon->block.text_align == CSS_VALUE_RIGHT);
-                if (!keep_text_alignment_origin) {
-                    target[main_axis] = flex_direct_text_alignment_target(
-                        container_origin[main_axis], container_size[main_axis],
-                        run_size[main_axis], justify_content, true);
+                LayoutAxisPair<float> text_position = container_origin;
+
+                View* prev_view = layout_previous_view_with_type(
+                    static_cast<View*>(text_child->prev_sibling));
+                while (prev_view && !prev_view->is_element()) {
+                    prev_view = layout_previous_view_with_type(
+                        static_cast<View*>(prev_view->prev_sibling));
                 }
-                target[cross_axis] = flex_direct_text_alignment_target(
-                    container_origin[cross_axis], container_size[cross_axis],
-                    run_size[cross_axis], align_items, false);
+                ViewElement* prev_elem = prev_view && prev_view->is_element()
+                    ? lam::view_require_element(prev_view) : nullptr;
 
-                flex_shift_direct_text_br_run(flex_container,
-                    target.x - min_x, target.y - min_y);
-                lycon->block.max_width = fmaxf(lycon->block.max_width, run_width);
-                lycon->block.advance_y = target.y + run_height;
-            }
-            handled_direct_text_br_run = true;
-        }
-        // CSS Flexbox spec: Text nodes become anonymous flex items in document order
-        text_child = flex_container->first_child;
-        while (!handled_direct_text_br_run && text_child) {
-            if (text_child->is_text()) {
-                size_t length;
-                const char* text = (const char*)text_child->text_data(&length);
-                if (!is_only_whitespace(text, length)) {
-                    CssEnum ws = CSS_VALUE_NORMAL;
-                    if (flex_container->blk && flex_container->block_mut()->white_space != 0) {
-                        ws = flex_container->block()->white_space;
-                    }
-                    bool collapse_ws = (ws == CSS_VALUE_NORMAL || ws == CSS_VALUE_NOWRAP ||
-                                        ws == CSS_VALUE_PRE_LINE || ws == 0);
-                    bool nowrap = (ws == CSS_VALUE_NOWRAP || ws == CSS_VALUE_PRE);
-
-                    LayoutTextRun run = layout_prepare_text_run(
-                        text, length,
-                        collapse_ws ? LAYOUT_TEXT_RUN_COLLAPSE : LAYOUT_TEXT_RUN_RAW);
-                    TextIntrinsicWidths widths = layout_measure_text_intrinsic_widths(
-                        lycon, run.text, run.length,
-                        layout_inherited_text_transform(flex_container), CSS_VALUE_NONE,
-                        CSS_VALUE_NORMAL, CSS_VALUE_NORMAL, CSS_VALUE_NORMAL);
-                    float text_width = widths.max_content;
-                    float text_height = lycon->block.line_height;
-
-                    bool is_vertical_wm = flex_prop &&
-                        (flex_prop->writing_mode == WM_VERTICAL_LR || flex_prop->writing_mode == WM_VERTICAL_RL);
-                    if (is_vertical_wm) {
-                        float tmp = text_width;
-                        text_width = text_height; // line box block extent
-                        text_height = tmp;         // text max_content becomes height
-                    }
-                    // CSS Flexbox: anonymous text items shrink (flex-shrink: 1 default).
-                    float effective_text_width = text_width;
-                    float effective_text_height = text_height;
-                    if (!nowrap && text_width > container_content_width && container_content_width > 0) {
-                        effective_text_width = container_content_width;
-                        float min_word = widths.min_content;
-                        if (min_word > 0 && min_word <= container_content_width) {
-                            int groups_per_line = (int)(container_content_width / min_word); // INT_CAST_OK: integer count
-                            if (groups_per_line > 0) {
-                                float line_w = groups_per_line * min_word;
-                                int num_lines = (int)ceilf(text_width / line_w); // INT_CAST_OK: integer line count
-                                effective_text_height = num_lines * text_height;
-                            }
-                        } else {
-                            effective_text_height = text_height * ceilf(text_width / container_content_width);
-                        }
-                    }
-
-                    LayoutAxis cross_axis = is_row ? LAYOUT_AXIS_Y : LAYOUT_AXIS_X;
-                    LayoutAxisPair<float> text_size =
-                        layout_axis_pair(effective_text_width, effective_text_height);
-                    LayoutAxisPair<float> container_origin =
-                        layout_axis_pair(container_content_x, container_content_y);
-                    LayoutAxisPair<float> container_size =
-                        layout_axis_pair(container_content_width, container_content_height);
-                    LayoutAxisPair<float> text_position = container_origin;
-
-                    View* prev_view = layout_previous_view_with_type(
-                        static_cast<View*>(text_child->prev_sibling));
-                    while (prev_view && !prev_view->is_element()) {
-                        prev_view = layout_previous_view_with_type(
-                            static_cast<View*>(prev_view->prev_sibling));
-                    }
-                    ViewElement* prev_elem = prev_view && prev_view->is_element()
-                        ? lam::view_require_element(prev_view) : nullptr;
-
-                    if (prev_elem) {
-                        text_position[main_axis] = layout_axis_pos(prev_elem, main_axis) +
-                            layout_axis_size(prev_elem, main_axis) +
-                            layout_axis_margin_end(prev_elem->bound, main_axis) + flex_gap;
-                    } else {
-                        text_position[main_axis] = flex_direct_text_alignment_target(
-                            container_origin[main_axis], container_size[main_axis],
-                            text_size[main_axis], justify_content, true);
-                    }
-
-                    text_position[cross_axis] = flex_direct_text_alignment_target(
-                        container_origin[cross_axis], container_size[cross_axis],
-                        text_size[cross_axis], align_items, false);
-                    float text_x = text_position.x;
-                    float text_y = text_position.y;
-
-                    lycon->block.advance_y = text_y;
-                    lycon->block.max_width = effective_text_width;
-                    // each anonymous item starts a new block context, even
-                    // when an earlier element item consumed the parent's line.
-                    layout_setup_text_indent(lycon, flex_container, effective_text_width);
-                    line_init(lycon, text_x, text_x + effective_text_width);
-                    ViewElement* text_item = flex_find_anonymous_text_item(flex, text_child->as_text());
-                    if (text_item) {
-                        text_item->fi->anonymous_text_origin_x = text_x;
-                        text_item->fi->anonymous_text_origin_y = text_y;
-                        text_item->fi->has_anonymous_text_origin = true;
-                    }
-
-                    layout_flow_node(lycon, text_child);
-
-                    if (is_vertical_wm && text_child->is_text()) {
-                        DomText* dt = lam::dom_require<DOM_NODE_TEXT>(text_child);
-                        if (dt->view_type == RDT_VIEW_TEXT) {
-                            ViewText* tv = lam::view_require<RDT_VIEW_TEXT>(dt);
-                            layout_set_view_geometry(tv, text_x, text_y,
-                                                     text_width, text_height);
-                        }
-                        if (dt->rect) {
-                            dt->rect->x = text_x;
-                            dt->rect->y = text_y;
-                            dt->rect->width = text_width;
-                            dt->rect->height = text_height;
-                            dt->rect->start_index = 0;
-                            dt->rect->length = (int)length; // INT_CAST_OK: source byte length
-                            dt->rect->next = nullptr;  // single rect for vertical text
-                        }
-                    }
-
-                    if (!lycon->line.is_line_start) {
-                        line_break(lycon, true);
-                    }
-                }
-            }
-            text_child = text_child->next_sibling;
-        }
-        // CRITICAL FIX: After positioning text nodes, we need to shift element flex items
-
-        float cumulative_text_offset = 0;
-        DomNode* child = flex_container->first_child;
-        while (!handled_direct_text_br_run && child) {
-            if (child->is_text()) {
-                size_t length;
-                const char* text = (const char*)child->text_data(&length);
-                if (!is_only_whitespace(text, length)) {
-
-                    LayoutTextRun run = layout_prepare_text_run(
-                        text, length, LAYOUT_TEXT_RUN_TRIM);
-                    if (run.length > 0) {
-                        bool text_is_anonymous_flex_item =
-                            flex_find_anonymous_text_item(flex, child->as_text()) != nullptr;
-                        if (!text_is_anonymous_flex_item) {
-                            TextIntrinsicWidths widths = layout_measure_text_intrinsic_widths(
-                                lycon, run.text, run.length,
-                                layout_inherited_text_transform(flex_container), CSS_VALUE_NONE,
-                                CSS_VALUE_NORMAL, CSS_VALUE_NORMAL, CSS_VALUE_NORMAL);
-                            float text_size = layout_axis_is_horizontal(main_axis) ? widths.max_content :
-                                (lycon->font.style ? lycon->font.style->font_size : 16.0f);
-                            cumulative_text_offset += text_size;
-                        }
-
-                        DomNode* next = child->next_sibling;
-                        while (next && !next->is_element()) {
-                            next = next->next_sibling;
-                        }
-                        if (!text_is_anonymous_flex_item && next && next->is_element()) {
-                            cumulative_text_offset += flex_gap;
-                        }
-
-                    }
-                }
-            } else if (child->is_element() && cumulative_text_offset > 0) {
-                ViewElement* elem = lam::view_require_element(child);
-                if (elem && elem->view_type != RDT_VIEW_NONE) {
-                    layout_axis_set_pos(elem,
-                        is_row ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y,
-                        layout_axis_pos(elem, is_row ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y) +
-                            cumulative_text_offset);
-                }
-            }
-            child = child->next_sibling;
-        }
-        // CSS Flexbox §4: Text nodes are anonymous flex items, they should
-        bool has_explicit_height = layout_axis_has_given_size(flex_container, false);
-        if (!has_explicit_height && flex_container->fi) {
-            DomNode* p = flex_container->parent;
-            if (p && p->is_element()) {
-                ViewElement* pe = lam::view_require_element(p);
-                if (pe->embed && pe->embedp()->flex) {
-                    CssEnum dir = layout_flex_direction(pe);
-                    if (dir == CSS_VALUE_COLUMN || dir == CSS_VALUE_COLUMN_REVERSE) {
-                        has_explicit_height = flex_container->fi->main_size_from_flex ||
-                            flex_container->fi->flex_grow > 0.0f;
-                    }
-                }
-            }
-        }
-        if (!has_explicit_height) {
-            float max_text_bottom = 0;
-            DomNode* scan = flex_container->first_child;
-            while (scan) {
-                if (scan->is_text() && scan->view_type == RDT_VIEW_TEXT) {
-                    ViewText* tv = lam::view_require<RDT_VIEW_TEXT>(scan);
-                    float bottom = tv->y + tv->height;
-                    if (bottom > max_text_bottom) max_text_bottom = bottom;
-                }
-                scan = scan->next_sibling;
-            }
-            float pad_border_h = 0;
-            pad_border_h += layout_axis_decoration_end(
-                flex_container->bound ? flex_container->boundary() : nullptr,
-                LAYOUT_AXIS_Y);
-            float text_total_height = max_text_bottom + pad_border_h;
-            if (text_total_height > flex_container->height) {
-                flex_container->height = text_total_height;
-            }
-        }
-    }
-
-    int original_height_count = 0;
-    flex_for_each_final_content_item(flex_container, flex,
-        [&](ViewElement*) { original_height_count++; });
-
-    ScratchScope heights_scope(&lycon->scratch);
-    float* original_heights = original_height_count > 0
-        ? heights_scope.array_zero<float>((size_t)original_height_count)
-        : nullptr;
-    if (original_height_count > 256) {
-        log_warn("[RAD_CAP_FLEX_ORIGINAL_HEIGHTS] tracking %d flex item heights beyond legacy cap 256 for %s",
-                 original_height_count, flex_container->node_name());
-    }
-    if (!original_heights && original_height_count > 0) {
-        log_error("[RAD_CAP_FLEX_ORIGINAL_HEIGHTS] unable to allocate %d flex item heights for %s",
-                  original_height_count, flex_container->node_name());
-        original_height_count = 0;
-    }
-    struct CompletedConstraint { ViewElement* item; float height; };
-    CompletedConstraint* completed = heights_scope.array_zero<CompletedConstraint>((size_t)original_height_count);
-    int completed_count = 0;
-    int item_index = 0;
-    flex_for_each_final_content_item(flex_container, flex,
-        [&](ViewElement* item) {
-            if (item_index < original_height_count) original_heights[item_index++] = item->height;
-        });
-
-    flex_for_each_final_content_item(flex_container, flex,
-        [&](ViewElement* item) {
-            if (layout_view_is_abs_or_fixed(lam::view_require_block(item))) return;
-            layout_flex_item_content(lycon, lam::view_require_block(item));
-            if (completed && completed_count < original_height_count)
-                completed[completed_count++] = {item, item->height};
-        }, true);
-
-    apply_anonymous_flex_text_geometry(flex);
-    // CRITICAL: Adjust positions of items after content layout for column flex
-    if (flex && !is_main_axis_horizontal(flex)) {
-        float y_shift = 0;
-        int adj_index = 0;
-        flex_for_each_final_content_item(flex_container, flex,
-            [&](ViewElement* item) {
-                if (adj_index < original_height_count) {
-                    flex_adjust_column_content_item(item, original_heights[adj_index], &y_shift);
-                    adj_index++;
-                }
-            });
-
-        if (fabsf(y_shift) > FLEX_CONTENT_EPSILON) {
-            // Late child flow can refine an auto column. A parent-assigned
-            // ratio height remains authoritative through the same final pass.
-            bool has_fixed_height = layout_axis_has_given_size(flex_container, false) ||
-                (!flex->block_size_is_provisional &&
-                 flex_container_axis_is_fixed(flex, flex_container, LAYOUT_AXIS_Y));
-            if (!has_fixed_height) {
-                float recomputed_content_height = 0.0f;
-                int recomputed_count = 0;
-                auto add_extent = [&](float extent) {
-                    if (recomputed_count++ > 0 && flex) {
-                        recomputed_content_height += flex->row_gap;
-                    }
-                    recomputed_content_height += extent;
-                };
-                if (flex && flex->flex_items && flex->item_count > 0 && !has_text_content) {
-                    flex_for_each_final_content_item(flex_container, flex,
-                        [&](ViewElement* item) {
-                            add_extent(flex_outer_axis_size_used(
-                                item, lycon, LAYOUT_AXIS_Y, false));
-                        });
+                if (prev_elem) {
+                    text_position[main_axis] = layout_axis_pos(prev_elem, main_axis) +
+                        layout_axis_size(prev_elem, main_axis) +
+                        layout_axis_margin_end(prev_elem->bound, main_axis) + flex_gap;
                 } else {
-                    View* scan_item = flex_container->first_child;
-                    while (scan_item) {
-                        float outer_height = 0.0f;
-                        bool contributes = false;
-                        if (layout_view_is_block_flow_box(scan_item)) {
-                            ViewElement* scan_elem = lam::view_require_element(scan_item);
-                            if (has_flex_item_prop(scan_elem) ||
-                                (scan_elem->form_control())) {
-                                outer_height = flex_outer_axis_size_used(
-                                    scan_elem, lycon, LAYOUT_AXIS_Y, false);
-                                contributes = true;
-                            }
-                        } else if (scan_item->view_type == RDT_VIEW_TEXT) {
-                            ViewText* scan_text = lam::view_require<RDT_VIEW_TEXT>(scan_item);
-                            if (scan_text && scan_text->height > 0.0f) {
-                                outer_height = scan_text->height;
-                                contributes = true;
-                            }
-                        }
-                        if (contributes) {
-                            add_extent(outer_height);
-                        }
-                        scan_item = scan_item->next();
+                    text_position[main_axis] = flex_direct_text_alignment_target(
+                        container_origin[main_axis], container_size[main_axis],
+                        text_size[main_axis], justify_content, true);
+                }
+
+                text_position[cross_axis] = flex_direct_text_alignment_target(
+                    container_origin[cross_axis], container_size[cross_axis],
+                    text_size[cross_axis], align_items, false);
+                float text_x = text_position.x;
+                float text_y = text_position.y;
+
+                lycon->block.advance_y = text_y;
+                lycon->block.max_width = effective_text_width;
+                // each anonymous item starts a new block context, even
+                // when an earlier element item consumed the parent's line.
+                layout_setup_text_indent(lycon, flex_container, effective_text_width);
+                line_init(lycon, text_x, text_x + effective_text_width);
+                ViewElement* text_item = flex_find_anonymous_text_item(flex, text_child->as_text());
+                if (text_item) {
+                    text_item->fi->anonymous_text_origin_x = text_x;
+                    text_item->fi->anonymous_text_origin_y = text_y;
+                    text_item->fi->has_anonymous_text_origin = true;
+                }
+
+                layout_flow_node(lycon, text_child);
+
+                if (is_vertical_wm && text_child->is_text()) {
+                    DomText* dt = lam::dom_require<DOM_NODE_TEXT>(text_child);
+                    if (dt->view_type == RDT_VIEW_TEXT) {
+                        ViewText* tv = lam::view_require<RDT_VIEW_TEXT>(dt);
+                        layout_set_view_geometry(tv, text_x, text_y,
+                                                 text_width, text_height);
+                    }
+                    if (dt->rect) {
+                        dt->rect->x = text_x;
+                        dt->rect->y = text_y;
+                        dt->rect->width = text_width;
+                        dt->rect->height = text_height;
+                        dt->rect->start_index = 0;
+                        dt->rect->length = (int)length; // INT_CAST_OK: source byte length
+                        dt->rect->next = nullptr;  // single rect for vertical text
                     }
                 }
 
-                float new_height = recomputed_count > 0
-                    ? layout_axis_border_box_extent(
-                        flex_container, LAYOUT_AXIS_Y, recomputed_content_height)
-                    : flex_container->height + y_shift;
-                if (flex->block_size_is_provisional) new_height = max(new_height, flex_container->height);
-                new_height = layout_apply_min_max_axis(flex_container, new_height, false, true);
+                if (!lycon->line.is_line_start) {
+                    line_break(lycon, true);
+                }
+            }
+        }
+        text_child = text_child->next_sibling;
+    }
+    // CRITICAL FIX: After positioning text nodes, we need to shift element flex items
+
+    float cumulative_text_offset = 0;
+    DomNode* child = flex_container->first_child;
+    while (!handled_direct_text_br_run && child) {
+        if (child->is_text()) {
+            size_t length;
+            const char* text = (const char*)child->text_data(&length);
+            if (!is_only_whitespace(text, length)) {
+
+                LayoutTextRun run = layout_prepare_text_run(
+                    text, length, LAYOUT_TEXT_RUN_TRIM);
+                if (run.length > 0) {
+                    bool text_is_anonymous_flex_item =
+                        flex_find_anonymous_text_item(flex, child->as_text()) != nullptr;
+                    if (!text_is_anonymous_flex_item) {
+                        TextIntrinsicWidths widths = layout_measure_text_intrinsic_widths(
+                            lycon, run.text, run.length,
+                            layout_text_transform(flex_container), CSS_VALUE_NONE,
+                            CSS_VALUE_NORMAL, CSS_VALUE_NORMAL, CSS_VALUE_NORMAL);
+                        float text_size = layout_axis_is_horizontal(main_axis) ? widths.max_content :
+                            (lycon->font.style ? lycon->font.style->font_size : 16.0f);
+                        cumulative_text_offset += text_size;
+                    }
+
+                    DomNode* next = child->next_sibling;
+                    while (next && !next->is_element()) {
+                        next = next->next_sibling;
+                    }
+                    if (!text_is_anonymous_flex_item && next && next->is_element()) {
+                        cumulative_text_offset += flex_gap;
+                    }
+
+                }
+            }
+        } else if (child->is_element() && cumulative_text_offset > 0) {
+            ViewElement* elem = lam::view_require_element(child);
+            if (elem && elem->view_type != RDT_VIEW_NONE) {
+                layout_axis_set_pos(elem,
+                    is_row ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y,
+                    layout_axis_pos(elem, is_row ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y) +
+                        cumulative_text_offset);
+            }
+        }
+        child = child->next_sibling;
+    }
+    // CSS Flexbox §4: Text nodes are anonymous flex items, they should
+    bool has_explicit_height = layout_axis_has_given_size(flex_container, false);
+    if (!has_explicit_height && flex_container->fi) {
+        DomNode* p = flex_container->parent;
+        if (p && p->is_element()) {
+            ViewElement* pe = lam::view_require_element(p);
+            if (pe->embed && pe->embedp()->flex) {
+                CssEnum dir = layout_flex_direction(pe);
+                if (dir == CSS_VALUE_COLUMN || dir == CSS_VALUE_COLUMN_REVERSE) {
+                    has_explicit_height = flex_container->fi->main_size_from_flex ||
+                        flex_container->fi->flex_grow > 0.0f;
+                }
+            }
+        }
+    }
+    if (!has_explicit_height) {
+        float max_text_bottom = 0;
+        DomNode* scan = flex_container->first_child;
+        while (scan) {
+            if (scan->is_text() && scan->view_type == RDT_VIEW_TEXT) {
+                ViewText* tv = lam::view_require<RDT_VIEW_TEXT>(scan);
+                float bottom = tv->y + tv->height;
+                if (bottom > max_text_bottom) max_text_bottom = bottom;
+            }
+            scan = scan->next_sibling;
+        }
+        float pad_border_h = 0;
+        pad_border_h += layout_axis_decoration_end(
+            flex_container->bound ? flex_container->boundary() : nullptr,
+            LAYOUT_AXIS_Y);
+        float text_total_height = max_text_bottom + pad_border_h;
+        if (text_total_height > flex_container->height) {
+            flex_container->height = text_total_height;
+        }
+    }
+}
+
+static void flex_finalize_column(LayoutContext* lycon, ViewBlock* container,
+        FlexContainerLayout* flex, FlexContentItem* content, bool direct_text) {
+    float shift = 0.0f;
+    for (int i = 0; i < flex->item_count; ++i) {
+        const auto& entry = content[i];
+        if (entry.block) flex_adjust_column_content_item(entry.block, entry.assigned_height, &shift);
+    }
+    if (fabsf(shift) <= FLEX_CONTENT_EPSILON) return;
+
+    // a late child flow can refine an auto column. Parent-assigned heights stay fixed.
+    bool fixed = layout_axis_has_given_size(container, false) ||
+        (!flex->block_size_is_provisional && flex_container_axis_is_fixed(flex, container, LAYOUT_AXIS_Y));
+    if (!fixed) {
+        float extent = 0.0f;
+        int count = 0;
+        auto add_extent = [&](float size) {
+            if (count++) extent += flex->row_gap;
+            extent += size;
+        };
+        for (int i = 0; i < flex->item_count; ++i) {
+            if (ViewBlock* item = content[i].block) {
+                add_extent(flex_outer_axis_size_used(item, lycon, LAYOUT_AXIS_Y, false));
+            } else if (direct_text) {
+                // direct text owns its published line boxes. Use the collected runs so
+                // contents wrappers and out-of-flow siblings cannot add phantom gaps.
+                auto* text_item = lam::view_as_element(flex->flex_items[i]);
+                if (!flex_item_is_anonymous_text(text_item)) continue;
+                for (auto* run = text_item->fi->anonymous_text_runs; run; run = run->next) {
+                    if (run->text && run->text->parent == container && run->text->height > 0.0f)
+                        add_extent(run->text->height);
+                }
+            }
+        }
+        float height = count ? layout_axis_border_box_extent(container, LAYOUT_AXIS_Y, extent)
+            : container->height + shift;
+        if (flex->block_size_is_provisional) height = max(height, container->height);
+        container->height = layout_apply_min_max_axis(container, height, false, true);
+        flex->main_axis_size = layout_content_size_from_border_box(container, container->height, false);
+    }
+    for (int i = 0; i < flex->line_count; ++i) align_items_main_axis(flex, &flex->lines[i]);
+}
+
+static void flex_finalize_row(LayoutContext* lycon, ViewBlock* flex_container,
+        FlexContainerLayout* flex, FlexContentItem* content) {
+    bool has_explicit_height = layout_axis_has_given_size(flex_container, false);
+    if (!has_explicit_height && (!flex->has_definite_cross_size || flex->block_size_is_provisional)) {
+        float actual_cross_height = flex_measured_cross_extent(flex, lycon, false);
+        if (actual_cross_height > 0.0f) {
+            float actual_border_height = layout_axis_border_box_extent(
+                flex_container, LAYOUT_AXIS_Y, actual_cross_height);
+            actual_border_height = layout_apply_min_max_axis(
+                flex_container, actual_border_height, false, true);
+            if (actual_border_height > flex_container->height + FLEX_CONTENT_EPSILON) {
+                flex_container->height = actual_border_height;
+                flex->cross_axis_size = layout_content_size_from_border_box(flex_container, actual_border_height, false);
+            }
+        }
+    }
+
+    // ratio and definite stretch assignments constrain the used box even if its content overflows.
+    bool any_height_changed = false;
+    for (int i = 0; i < flex->item_count; ++i) {
+        ViewBlock* item = content[i].block;
+        if (!item) continue;
+        float assigned = content[i].assigned_height;
+        if (item->height == assigned) continue;
+        bool ratio = item->fi && item->fi->aspect_ratio > 0.0f;
+        bool stretched = item->fi && flex->line_count > 0 && flex->has_definite_cross_size &&
+            !flex->block_size_is_provisional && flex_item_will_stretch_cross_axis(item, flex);
+        if (assigned > 0.5f && (ratio || stretched)) {
+            item->height = assigned;
+        } else if (!any_height_changed && flex->line_count > 0 &&
+                   fabsf(item->height - assigned) > FLEX_CONTENT_EPSILON &&
+                   !layout_has_cyclic_percentage_ratio_descendant(lycon, item->as_element())) {
+            any_height_changed = true;
+        }
+    }
+    if (any_height_changed) {
+        // grid and flex assignments constrain this pass even when the authored size is auto.
+        bool has_explicit_cross = flex_container_axis_is_fixed(
+            flex, flex_container, LAYOUT_AXIS_Y);
+        if (!has_explicit_cross) {
+            for (int li = 0; li < flex->line_count; li++) {
+                FlexLineInfo* line = &flex->lines[li];
+                // CSS Flexbox §9.4 uses each item's outer box, not glyph
+                // ink that overflows its explicit line-height.
+                float recomputed_line_cross = flex_line_measured_cross_extent(
+                    line, lycon, false);
+                if (recomputed_line_cross > 0 && fabsf(recomputed_line_cross - line->cross_size) > FLEX_CONTENT_EPSILON) {
+                    line->cross_size = recomputed_line_cross;
+                }
+            }
+            FlexLineCrossExtents extents = flex_line_cross_extents(flex);
+            float new_cross_axis_size = ((flex->wrap != WRAP_NOWRAP) &&
+                (flex->line_count > 1)) ? extents.total : extents.maximum;
+            if (flex->block_size_is_provisional) {
+                // the allocated line can come from a taller sibling; content may enlarge it, not shrink it.
+                new_cross_axis_size = max(new_cross_axis_size, flex->cross_axis_size);
+            }
+            float new_height = layout_axis_border_box_extent(
+                flex_container, LAYOUT_AXIS_Y, new_cross_axis_size);
+            float constrained_height = layout_apply_min_max_axis(flex_container, new_height, false, true);
+            if (fabsf(constrained_height - new_height) > FLEX_CONTENT_EPSILON) {
+                new_height = constrained_height;
+                new_cross_axis_size = layout_content_size_from_border_box(flex_container, new_height, false);
+            }
+            if (fabsf(new_cross_axis_size - flex->cross_axis_size) > FLEX_CONTENT_EPSILON) {
+                flex->cross_axis_size = new_cross_axis_size;
+            }
+            if (fabsf(new_height - flex_container->height) > FLEX_CONTENT_EPSILON) {
                 flex_container->height = new_height;
-                if (flex) {
-                    flex->main_axis_size = layout_content_size_from_border_box(flex_container, new_height, false);
-                }
             }
-
-            if (flex && flex->lines && flex->line_count > 0) {
-                for (int line_idx = 0; line_idx < flex->line_count; line_idx++) {
-                    align_items_main_axis(flex, &flex->lines[line_idx]);
-                }
-            }
+        }
+        align_content(flex);
+        for (int i = 0; i < flex->line_count; i++) {
+            align_items_cross_axis(flex, &flex->lines[i]);
         }
     }
 
-    if (flex && is_main_axis_horizontal(flex)) {
-        bool has_explicit_height = layout_axis_has_given_size(flex_container, false);
-        if (!has_explicit_height && (!flex->has_definite_cross_size || flex->block_size_is_provisional)) {
-            float actual_cross_height = flex_measured_cross_extent(flex, lycon, false);
-            if (actual_cross_height > 0.0f) {
-                float actual_border_height = layout_axis_border_box_extent(
-                    flex_container, LAYOUT_AXIS_Y, actual_cross_height);
-                actual_border_height = layout_apply_min_max_axis(
-                    flex_container, actual_border_height, false, true);
-                if (actual_border_height > flex_container->height + FLEX_CONTENT_EPSILON) {
-                    flex_container->height = actual_border_height;
-                    flex->cross_axis_size = layout_content_size_from_border_box(flex_container, actual_border_height, false);
-                }
-            }
-        }
+    bool constrained = has_explicit_height ||
+        flex_height_is_parent_constrained(lycon, flex_container, true, true);
+    if (constrained || (lycon->natural_flex_height_root != flex_container &&
+            flex_container->fi && get_item_flex_grow(flex_container) > 0.0f)) return;
+    if (flex->wrap != WRAP_NOWRAP && flex->line_count > 1) {
+        flex_apply_auto_height_extent(flex_container, flex, flex_line_cross_extents(flex).total, true);
+        return;
     }
-    // Per CSS Sizing Level 4 §7.2: aspect-ratio fixes box dimensions; content overflows
-    if (flex && is_main_axis_horizontal(flex)) {
-        flex_for_each_original_height_item(
-            flex_container, flex, original_heights, original_height_count,
-            [&](ViewElement* flex_item, float original_height) {
-                if (flex_item->fi && flex_item->fi->aspect_ratio > 0.0f &&
-                    original_height > 0.5f && flex_item->height != original_height) {
-                    flex_item->height = original_height;
-                }
-            });
+    float maximum = 0.0f;
+    for (int i = 0; i < flex->item_count; ++i) {
+        if (ViewBlock* item = content[i].block)
+            maximum = max(maximum, flex_outer_axis_size_used(item, lycon, LAYOUT_AXIS_Y, false));
     }
-    // Per CSS Flexbox §9.4: the cross size should be determined by performing layout
-    if (flex && is_main_axis_horizontal(flex) && flex->lines && flex->line_count > 0) {
-        bool any_height_changed = false;
-        flex_for_each_original_height_item(
-            flex_container, flex, original_heights, original_height_count,
-            [&](ViewElement* fi, float orig) {
-                bool is_definite_stretched = fi->fi &&
-                    flex->has_definite_cross_size && !flex->block_size_is_provisional &&
-                    flex_item_will_stretch_cross_axis(fi, flex);
-                if (is_definite_stretched && fi->height != orig && orig > 0.5f) {
-                    fi->height = orig;
-                } else if (fabsf(fi->height - orig) > FLEX_CONTENT_EPSILON) {
-                    bool cyclic_ratio_overflow = fi->is_element() &&
-                        layout_has_cyclic_percentage_ratio_descendant(
-                            lycon, fi->as_element());
-                    if (!cyclic_ratio_overflow) any_height_changed = true;
-                }
-            });
-        if (any_height_changed) {
-            // grid and flex assignments constrain this pass even when the authored size is auto.
-            bool has_explicit_cross = flex_container_axis_is_fixed(
-                flex, flex_container, LAYOUT_AXIS_Y);
-            if (!has_explicit_cross) {
-                for (int li = 0; li < flex->line_count; li++) {
-                    FlexLineInfo* line = &flex->lines[li];
-                    // CSS Flexbox §9.4 uses each item's outer box, not glyph
-                    // ink that overflows its explicit line-height.
-                    float recomputed_line_cross = flex_line_measured_cross_extent(
-                        line, lycon, false);
-                    if (recomputed_line_cross > 0 && fabsf(recomputed_line_cross - line->cross_size) > FLEX_CONTENT_EPSILON) {
-                        line->cross_size = recomputed_line_cross;
-                    }
-                }
-                FlexLineCrossExtents extents = flex_line_cross_extents(flex);
-                float new_cross_axis_size = ((flex->wrap != WRAP_NOWRAP) &&
-                    (flex->line_count > 1)) ? extents.total : extents.maximum;
-                if (flex->block_size_is_provisional) {
-                    // the allocated line can come from a taller sibling; content may enlarge it, not shrink it.
-                    new_cross_axis_size = max(new_cross_axis_size, flex->cross_axis_size);
-                }
-                float new_height = layout_axis_border_box_extent(
-                    flex_container, LAYOUT_AXIS_Y, new_cross_axis_size);
-                float constrained_height = layout_apply_min_max_axis(flex_container, new_height, false, true);
-                if (fabsf(constrained_height - new_height) > FLEX_CONTENT_EPSILON) {
-                    new_height = constrained_height;
-                    new_cross_axis_size = layout_content_size_from_border_box(flex_container, new_height, false);
-                }
-                if (fabsf(new_cross_axis_size - flex->cross_axis_size) > FLEX_CONTENT_EPSILON) {
-                    flex->cross_axis_size = new_cross_axis_size;
-                }
-                if (fabsf(new_height - flex_container->height) > FLEX_CONTENT_EPSILON) {
-                    flex_container->height = new_height;
-                }
-            }
-            // for each line must be recomputed so subsequent lines are positioned
-            align_content(flex);
-            for (int i = 0; i < flex->line_count; i++) {
-                align_items_cross_axis(flex, &flex->lines[i]);
-            }
-        }
+    if (maximum <= 0.0f) return;
+    flex_apply_auto_height_extent(flex_container, flex, maximum, false);
+    for (int i = 0; i < flex->item_count; ++i) {
+        ViewBlock* item = content[i].block;
+        if (!item || !flex_item_will_stretch_cross_axis(item, flex)) continue;
+        float margins = layout_axis_margin_start(item->bound, LAYOUT_AXIS_Y) +
+            layout_axis_margin_end(item->bound, LAYOUT_AXIS_Y);
+        item->height = max(maximum - margins, 0.0f);
     }
-    // CRITICAL FIX: For row flex containers with auto height, recalculate container
-    if (flex && is_main_axis_horizontal(flex)) {
-        bool has_explicit_height = layout_axis_has_given_size(flex_container, false) ||
-            flex_height_is_parent_constrained(lycon, flex_container, true, true);
-        if (!has_explicit_height && lycon->natural_flex_height_root != flex_container && flex_container->fi) {
-            float fg = get_item_flex_grow(flex_container);
-            if (fg > 0) {
-                has_explicit_height = true;
-            }
-        }
+}
 
-        if (!has_explicit_height) {
-            bool is_wrapping = flex && flex->wrap != WRAP_NOWRAP && flex->line_count > 1;
-            if (is_wrapping) {
-                float total_line_cross = flex_line_cross_extents(flex).total;
-                flex_apply_auto_height_extent(flex_container, flex, total_line_cross, true);
-            } else {
-                float max_item_height = 0;
-                flex_for_each_final_content_item(flex_container, flex,
-                    [&](ViewElement* item) {
-                        max_item_height = max(max_item_height,
-                            flex_outer_axis_size_used(item, lycon, LAYOUT_AXIS_Y, false));
-                    });
+static void layout_final_flex_content(LayoutContext* lycon, ViewBlock* flex_container) {
+    FlexContainerLayout* flex = lycon->flex_container;
+    // shadow hosts use the projected runs, so hidden light text never participates.
+    bool direct_text = !flex_container->shadow_root_element() &&
+        layout_element_has_direct_text_content(flex_container);
+    if (direct_text) flex_layout_direct_text(lycon, flex_container, flex);
 
-                if (max_item_height > 0) {
-                    flex_apply_auto_height_extent(
-                        flex_container, flex, max_item_height, false);
-                    // CSS Flexbox §9.4: an auto-height single line still stretches
-                    // every auto cross-size item to the resolved line cross size.
-                    flex_for_each_final_content_item(flex_container, flex,
-                        [&](ViewElement* item) {
-                            // final line stretch uses the same authored-axis and margin policy as initial alignment.
-                            if (!flex_item_will_stretch_cross_axis(item, flex)) return;
-                            float margins = layout_axis_margin_start(
-                                item->bound, LAYOUT_AXIS_Y) +
-                                layout_axis_margin_end(item->bound, LAYOUT_AXIS_Y);
-                            item->height = max(max_item_height - margins, 0.0f);
-                        });
-                }
-            }
-        }
+    ScratchScope scope(&lycon->scratch);
+    auto* content = scope.array<FlexContentItem>(flex->item_count);
+    if (!content && flex->item_count) {
+        log_error("flex final content: cannot allocate %d item records", flex->item_count);
+        return;
     }
+    for (int i = 0; i < flex->item_count; ++i) {
+        ViewBlock* item = flex_content_block(flex->flex_items[i]);
+        content[i] = {item, item ? item->height : 0.0f, 0.0f};
+    }
+    // descendant layout and its counter effects follow source order. Corrections use CSS order.
+    for (int i = 0; i < flex->item_count; ++i) {
+        auto& entry = content[flex->order.position(i)];
+        if (!entry.block) continue;
+        layout_flex_item_content(lycon, entry.block);
+        entry.content_height = entry.block->height;
+    }
+    apply_anonymous_flex_text_geometry(flex);
+    if (is_main_axis_horizontal(flex)) flex_finalize_row(lycon, flex_container, flex, content);
+    else flex_finalize_column(lycon, flex_container, flex, content, direct_text);
 
-    for (int index = 0; index < completed_count; index++) {
-        ViewElement* item = completed[index].item;
-        if (fabsf(item->height - completed[index].height) <= FLEX_CONTENT_EPSILON ||
+    // replay only when the new block constraint can affect the completed flow.
+    for (int i = 0; i < flex->item_count; ++i) {
+        const auto& entry = content[flex->order.position(i)];
+        ViewBlock* item = entry.block;
+        if (!item || fabsf(item->height - entry.content_height) <= FLEX_CONTENT_EPSILON ||
             !flex_content_reads_block_constraint(item, 0)) continue;
-        // final line stretch is a new constraint only for content that actually reads block size.
-        float allocated_height = item->height;
-        layout_flex_item_content(lycon, lam::view_require_block(item));
-        item->height = allocated_height;
+        float allocated = item->height;
+        layout_flex_item_content(lycon, item);
+        item->height = allocated;
     }
-
-    // flex stretch can replace a content-sized item's height after its abspos
-    // children were laid out; publish that final percentage-height basis.
-    flex_for_each_final_content_item(flex_container, flex,
-        [&](ViewElement* item) {
-            ViewBlock* block = lam::view_require_block(item);
-            if (!layout_view_is_abs_or_fixed(block)) {
-                re_resolve_abs_children_vertical(lycon, block);
-                // cross-axis stretch can restore a smaller viewport after content measured its overflow.
-                flex_update_item_scroller(block);
-            }
-        });
-
+    for (int i = 0; i < flex->item_count; ++i) {
+        ViewBlock* item = content[i].block;
+        if (!item) continue;
+        re_resolve_abs_children_vertical(lycon, item);
+        flex_update_item_scroller(item);
+    }
     flex_normalize_break_item_boxes(lycon, flex_container);
-
-    heights_scope.end();
-    log_leave();
 }
 
 float measure_flex_height_at_width(LayoutContext* lycon, ViewBlock* container, float width,
@@ -2248,7 +2133,7 @@ float measure_flex_height_at_width(LayoutContext* lycon, ViewBlock* container, f
         return -1.0f;
     radiant::LayoutFlowResult* selected = radiant::layout_flow_result_capture(lycon, container);
     if (!selected) return -1.0f;
-    radiant::LayoutMeasureScope measure_scope(lycon, container, true);
+    radiant::LayoutMeasureScope measure_scope(lycon, container, radiant::MeasureViews::PreserveFragments);
     LayoutViewScope view_scope(lycon);
     lycon->view = lam::up(static_cast<View*>(container));
     lycon->elmt = lam::up(static_cast<DomNode*>(container));
@@ -2275,16 +2160,19 @@ float measure_flex_height_at_width(LayoutContext* lycon, ViewBlock* container, f
         container->block_mut()->set_ext(layout_prop_pool(lycon), &BlockPropExt::aspect_ratio_auto_height, true);
     }
     alloc_flex_prop(lycon, container);
+    float height = -1.0f;
     {
         FlexLayoutScope flex_scope(lycon, container);
         int item_count = collect_and_prepare_flex_items(lycon, lycon->flex_container, container);
-        // an auto column needs its natural main-axis budget before distributing free space.
-        flex_prepare_auto_container_height(lycon, container, item_count);
-        // the sizing stages solve widths and cross sizes; final descendant
-        // flow would repeat speculative layout and consume the traversal budget.
-        layout_flex_container(lycon, container);
+        if (item_count >= 0) {
+            // an auto column needs its natural main-axis budget before distributing free space.
+            flex_prepare_auto_container_height(lycon, container, item_count);
+            // the sizing stages solve widths and cross sizes; final descendant
+            // flow would repeat speculative layout and consume the traversal budget.
+            layout_flex_container(lycon, container);
+            height = layout_content_size_from_border_box(container, container->height, false);
+        }
     }
-    float height = layout_content_size_from_border_box(container, container->height, false);
     lycon->natural_flex_height_root = lam::up(previous_natural_root);
     // trial flex flow owns text fragments too; scalar box rollback cannot
     // prevent measured runs from leaking into the selected paint result.
