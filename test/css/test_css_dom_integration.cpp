@@ -1909,6 +1909,19 @@ TEST_F(DomIntegrationTest, ShadowPropsPreserveDeclarativeRootAndRetireWithNode) 
     ASSERT_TRUE(root->remove_child(style));
     EXPECT_TRUE(radiant_sync_inline_stylesheet(style));
     EXPECT_EQ(style_state->inline_stylesheet.get(), nullptr);
+    EXPECT_EQ(sheet->owner_element, nullptr);
+    EXPECT_EQ(radiant_shadow_stylesheet(style), nullptr);
+
+    // an unchanged private sheet can be reused after reconnection.
+    ASSERT_TRUE(root->append_child(style));
+    ASSERT_TRUE(radiant_sync_inline_stylesheet(style));
+    EXPECT_EQ(radiant_shadow_stylesheet(style), sheet);
+    EXPECT_EQ(sheet->owner_element, style);
+    EXPECT_EQ(doc->stylesheet_count, 0);
+    ASSERT_TRUE(root->remove_child(style));
+    ASSERT_TRUE(radiant_sync_inline_stylesheet(style));
+    EXPECT_EQ(style_state->inline_stylesheet.get(), nullptr);
+    EXPECT_EQ(sheet->owner_element, nullptr);
     EXPECT_GT(dom_retire_sweep(doc), 0u);
     EXPECT_EQ(dom_node_ref_validate(doc, style_ref), nullptr);
     EXPECT_FALSE(pool_owns(storage, style_state));
@@ -1988,6 +2001,7 @@ TEST_F(DomIntegrationTest, ModalAndPopoverSelectorsUseElementState) {
 
     ASSERT_TRUE(dialog->set_attribute("open", ""));
     dialog->set_dialog_modal(true);
+    ASSERT_TRUE(dom_top_layer_add(dialog, nullptr));
     ASSERT_TRUE(popover->set_attribute("popover", "auto"));
     popover->set_popover_open(true);
     EXPECT_TRUE(selector_matcher_matches(matcher, modal->selectors[0], dialog, nullptr));
@@ -1995,10 +2009,14 @@ TEST_F(DomIntegrationTest, ModalAndPopoverSelectorsUseElementState) {
     EXPECT_EQ(selector_matcher_calculate_specificity(matcher,
         modal->selectors[0]).classes, 1);
 
-    dialog->remove_attribute("open");
+    ASSERT_TRUE(dialog->remove_attribute("open"));
+    EXPECT_FALSE(dialog->is_dialog_modal());
+    EXPECT_FALSE(dialog->is_in_top_layer());
     popover->set_popover_open(false);
     EXPECT_FALSE(selector_matcher_matches(matcher, modal->selectors[0], dialog, nullptr));
     EXPECT_FALSE(selector_matcher_matches(matcher, open->selectors[0], popover, nullptr));
+    ASSERT_TRUE(dialog->set_attribute("open", ""));
+    EXPECT_FALSE(selector_matcher_matches(matcher, modal->selectors[0], dialog, nullptr));
 }
 
 TEST_F(DomIntegrationTest, PopoverPropsSurviveViewResetAndRetireWithNode) {

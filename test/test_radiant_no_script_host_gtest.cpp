@@ -4,18 +4,7 @@
 #include "radiant/radiant.hpp"
 #include "lambda/input/input.hpp"
 #include "lambda/input/css/dom_element.hpp"
-#include "lib/file.h"
-#include "lib/url.h"
-#include "lib/mem.h"
-
-static char* write_test_document_url(const char* path, const char* source) {
-    if (file_ensure_dir("temp") != 0 || write_text_file_atomic(path, source) != 0) return nullptr;
-    char* absolute_path = file_realpath(path);
-    if (!absolute_path) return nullptr;
-    char* url = url_from_local_path(absolute_path);
-    mem_free(absolute_path);
-    return url;
-}
+#include "radiant_test_fixture.hpp"
 
 TEST(RadiantNoScriptHostTest, EmbeddedMarkdownRejectsAndReleasesBorrowedUrl) {
     // A fresh process has no script provider; the failed loader returns its URL to its caller.
