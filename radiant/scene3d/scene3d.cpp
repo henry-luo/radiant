@@ -11408,9 +11408,11 @@ static bool scene3d_prepare_wide_morph(Scene3dEntry* entry, Scene3dMesh* mesh) {
                              geometry->wide_morph_vertices, geometry->vertex_stride,
                              geometry->offsets[8], geometry->offsets[10]))
         return scene3d_fail(entry, "invalid wide morph blend");
-    if (!native_gl_buffer_update(entry->graphics, geometry->vertices, geometry->wide_morph_vertices,
-                                 (size_t)geometry->vertex_stride * geometry->vertex_count))
+    const size_t upload_bytes = (size_t)geometry->vertex_stride * geometry->vertex_count;
+    if (!native_gl_buffer_update(entry->graphics, geometry->vertices, geometry->wide_morph_vertices, upload_bytes))
         return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+    entry->stats.pose_morph_uploads++;
+    entry->stats.pose_morph_upload_bytes += upload_bytes;
     memcpy(geometry->wide_morph_last_weights, mesh->wide_morph_weights, bytes);
     geometry->wide_morph_uploaded = true;
     return true;

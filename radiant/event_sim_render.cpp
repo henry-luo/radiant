@@ -244,6 +244,7 @@ static bool read_metrics(EventSimContext* context, UiContext* ui, MapReader& arg
         METRIC(projection_bytes); METRIC(projection_reserved_bytes); METRIC(snapshot_bytes);
         METRIC(pose_world_compositions); METRIC(pose_draw_transforms);
         METRIC(pose_material_samples); METRIC(pose_instance_uploads);
+        METRIC(pose_morph_uploads); METRIC(pose_morph_upload_bytes);
         METRIC(meshes); METRIC(geometries); METRIC(textures); METRIC(environment_builds); METRIC(shadow_passes);
         METRIC(shader_links); METRIC(material_links); METRIC(shader_programs); METRIC(simulation_steps); METRIC(transmission_captures); METRIC(postprocess_passes);
         METRIC(visibility_tests); METRIC(culled_draws); METRIC(lod_skips);
@@ -532,6 +533,26 @@ static StrBuf* artifact_path(MapReader& args) {
     return path;
 }
 
+static bool write_metrics(StrBuf* path, const RenderMetrics& metrics, bool snapshot) {
+    if (!path || !metrics.valid) return false;
+    StrBuf* json = strbuf_new();
+    if (!json) return false;
+    strbuf_append_char(json, '{');
+    bool first = true, valid = true;
+    for (const auto& item : metrics.values) {
+        // the animation pointer is useful for in-process identity checks only.
+        if (snapshot && !strcmp(item.name, "animation_id")) continue;
+        if (!isfinite(item.value)) { valid = false; break; }
+        if (!first) strbuf_append_char(json, ',');
+        strbuf_append_format(json, snapshot ? "\"%s\":%.17g" : "\"%s\":%.9g", item.name, item.value);
+        first = false;
+    }
+    strbuf_append_str(json, "}\n");
+    bool written = valid && write_text_file_atomic(path->str, json->str) == 0;
+    strbuf_free(json);
+    return written;
+}
+
 static bool capture_surface(EventSimContext* context, UiContext* ui, MapReader& args) {
     auto* image = read_surface(context, ui, args);
     StrBuf* path = artifact_path(args);
@@ -620,6 +641,8 @@ static bool measure_frames(EventSimContext* context, UiContext* ui, MapReader& a
             metrics.put("snapshot_growth", (double)scene_after.snapshot_generation - scene_before.snapshot_generation);
             metrics.put("environment_builds_growth", (double)scene_after.environment_builds - scene_before.environment_builds);
             metrics.put("shadow_passes_growth", (double)scene_after.shadow_passes - scene_before.shadow_passes);
+            metrics.put("pose_morph_uploads_growth", (double)scene_after.pose_morph_uploads - scene_before.pose_morph_uploads);
+            metrics.put("pose_morph_upload_bytes_growth", (double)scene_after.pose_morph_upload_bytes - scene_before.pose_morph_upload_bytes);
             metrics.put("material_links_growth", (double)scene_after.material_links - scene_before.material_links);
             metrics.put("transmission_captures_growth", (double)scene_after.transmission_captures - scene_before.transmission_captures);
             metrics.put("visibility_tests_growth", (double)scene_after.visibility_tests - scene_before.visibility_tests);
@@ -634,12 +657,7 @@ static bool measure_frames(EventSimContext* context, UiContext* ui, MapReader& a
             metrics.put("postprocess_passes_growth", (double)scene_after.postprocess_passes - scene_before.postprocess_passes);
         }
         if (args.has("fields")) passed &= compare_metrics(context, args, metrics);
-        StrBuf* json = strbuf_new(); strbuf_append_char(json, '{');
-        for (size_t i = 0; i < metrics.values.size(); i++)
-            strbuf_append_format(json, "%s\"%s\":%.9g", i ? "," : "", metrics.values[i].name, metrics.values[i].value);
-        strbuf_append_str(json, "}\n");
-        passed &= metrics.valid && write_text_file_atomic(path->str, json->str) == 0;
-        strbuf_free(json);
+        passed &= write_metrics(path, metrics, false);
     }
     mem_free(durations); strbuf_free(path);
     return passed;
@@ -679,6 +697,11 @@ bool event_sim_render_execute(EventSimContext* context, UiContext* ui, SimEvent*
         if (passed && !strcmp(name, "snapshot_render_stats")) {
             auto* entry = checkpoint(context, text(args, "name"), true);
             passed = entry != nullptr; if (passed) passed = entry->metrics.assign(metrics);
+            if (passed && args.has("file")) {
+                StrBuf* path = !strcmp(text(args, "source", "scene"), "scene") ? artifact_path(args) : nullptr;
+                passed = write_metrics(path, metrics, true);
+                strbuf_free(path);
+            }
         } else if (passed) passed = compare_metrics(context, args, metrics);
     } else if (!strcmp(name, "animation_tick")) {
         auto* scheduler = ui->document->state ? ui->document->state->animation_scheduler : nullptr;
