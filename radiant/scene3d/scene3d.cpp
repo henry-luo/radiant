@@ -53,6 +53,7 @@ static constexpr unsigned SCENE_DRAWABLE_SHIFT = SCENE_MAP_COUNT - SCENE_MAP_CLE
 static constexpr unsigned SCENE_GPU_PARTICLE_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 3);
 static constexpr unsigned SCENE_CPU_PARTICLE_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 4);
 static constexpr unsigned SCENE_PARTICLE_TRAIL_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 5);
+static constexpr unsigned SCENE_RELIEF_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 6);
 // bones per skeleton: the palette is a data texture, so the cap is a resource
 // bound rather than the vertex-uniform space GL 4.1 guarantees (64 mat4)
 static constexpr unsigned SCENE_BONE_LIMIT = SCENE3D_GEOMETRY_BONE_LIMIT;
@@ -179,6 +180,7 @@ struct Scene3dMaterial {
     float mtoon_colors[SCENE_TOON_COLOR_COUNT][3], mtoon_values[SCENE_TOON_VALUE_COUNT];
     float mtoon_uv_motion[3];
     float pbr[2];                // standard materials: metalness, roughness
+    float relief_depth, relief_targets[6], relief_axis[3], relief_tint[3];
     float skin_diffusion[4];     // RGB scatter widths in world units, strength
     float iris_centers[4], cornea[4]; // two UV centres and radius, depth, refractive index, mix
     // standard materials' maps (metalness in B and roughness in G; occlusion in R) and their strengths
@@ -2940,6 +2942,27 @@ static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene
                 !isfinite(*value) || !scene3d_range_valid(spec.range, *value, true))
                 return scene3d_fail(entry, "invalid MToon shading factors");
         }
+    }
+    // Optional signed height channels in the linear occlusion texture. Each
+    // channel blends two morph weights across an authored axis in UV0.
+    material->relief_depth = 0;
+    if (scene3d_present(node, "morph-relief") || scene3d_present(node, "relief-targets") ||
+        scene3d_present(node, "relief-axis") || scene3d_present(node, "relief-tint")) {
+        bool present = false;
+        if (!material->standard || material->mtoon ||
+            !scene3d_number(node, "morph-relief", 0, &material->relief_depth) ||
+            !isfinite(material->relief_depth) || material->relief_depth < 0 ||
+            !scene3d_components(node, "relief-targets", material->relief_targets, 6, &present) || !present ||
+            !scene3d_components(node, "relief-axis", material->relief_axis, 3, &present) || !present ||
+            !scene3d_components(node, "relief-tint", material->relief_tint, 3, &present) || !present ||
+            !scene3d_present(node, "occlusion-texture"))
+            return scene3d_fail(entry, "invalid morph relief profile");
+        for (float id : material->relief_targets)
+            if (!isfinite(id) || id < 0 || floorf(id) != id)
+                return scene3d_fail(entry, "relief targets must be nonnegative integer indices");
+        for (unsigned i = 0; i < 3; ++i)
+            if (!isfinite(material->relief_axis[i]) || !(material->relief_tint[i] >= 0 && material->relief_tint[i] <= 1))
+                return scene3d_fail(entry, "invalid relief axis or tint");
     }
     // optional direct-diffuse skin profile. A missing or zero strength leaves standard PBR intact.
     memset(material->skin_diffusion, 0, sizeof(material->skin_diffusion));
@@ -7434,6 +7457,7 @@ static void scene3d_append_uv_source(StrBuf* source, unsigned mapped = 0) {
         if (present)
             strbuf_append_format(source, "uniform sampler2D %s;\n", sampler);
     }
+    if (mapped & SCENE_RELIEF_FEATURE) strbuf_append_str(source, "#define MORPH_RELIEF\n");
     strbuf_append_str(source, scene3d_uv_animation);
     strbuf_append_str(source, scene3d_uv_fragment);
 }
@@ -7748,6 +7772,32 @@ float skin_channel(float mu, float spread) {
     vec2 delta=textureLod(light_data,uv,0.0).ba;
     return max(0.0,max(0.0,mu)+(mu>=0.0?delta.x:delta.y));
 }
+#ifdef MORPH_RELIEF
+uniform vec3 relief_axis, relief_tint;
+uniform vec4 relief_weights_a, relief_weights_b;
+vec3 relief_sample(vec2 uv, vec2 dx, vec2 dy) {
+    // 128 is exactly flat. Ignore half a code after filtering.
+    vec3 h = textureGrad(occlusion,uv,dx,dy).gba * 255.0 - 128.0;
+    return sign(h)*max(abs(h)-0.5,vec3(0.0))/126.5;
+}
+void morph_relief(inout vec3 base, inout vec3 n, vec3 smooth_n) {
+    float t = smoothstep(0.0,1.0,dot(relief_axis,vec3(texture_uv,1.0)));
+    vec3 w = mix(relief_weights_b.xyz,relief_weights_a.xyz,t);
+    vec2 uv = map_uv(UV_occlusion), dx = dFdx(uv), dy = dFdy(uv);
+    vec3 x = dFdx(world_position), y = dFdy(world_position);
+    // The two half-pixel samples use the same mip footprint on each side.
+    // Never differentiate a filtered height across a UV cut or material edge.
+    vec3 a = cross(y,smooth_n), b = cross(smooth_n,x);
+    float det = dot(x,a);
+    if (dot(w,w)==0.0 || abs(det)<1e-12) return;
+    float h = dot(w,relief_sample(uv,dx,dy));
+    float hx = dot(w,relief_sample(uv+0.5*dx,dx,dy)-relief_sample(uv-0.5*dx,dx,dy));
+    float hy = dot(w,relief_sample(uv+0.5*dy,dx,dy)-relief_sample(uv-0.5*dy,dx,dy));
+    vec3 slope = (hx*a+hy*b)*(relief_weights_a.w/det);
+    if (dot(slope,slope)>0.0) n = normalize(n-slope/max(1.0,length(slope)/0.62));
+    base *= 1.0 + relief_tint*clamp(h,-1.0,0.0);
+}
+#endif
 vec3 standard_light(vec3 base,vec3 emission) {
     float face = gl_FrontFacing ? 1.0 : -1.0;
     vec3 n = normalize(world_normal) * face;
@@ -7765,6 +7815,9 @@ vec3 standard_light(vec3 base,vec3 emission) {
     vec3 view_normal = normalize(mat3(view) * world_normal) * face;
     vec3 dxy = max(abs(dFdx(view_normal)), abs(dFdy(view_normal)));
     if(maps.x>0.5) n=mapped_normal(normal_map,UV_normal_map,maps.y,n,face,maps.w>0.5);
+#ifdef MORPH_RELIEF
+    morph_relief(base,n,smooth_n);
+#endif
     n=outdoor_normal(n,world_position);
     float geometry_roughness=max(max(dxy.x,dxy.y),dxy.z);
     vec4 texel = texture(metal_rough, map_uv(UV_metal_rough));
@@ -11207,6 +11260,7 @@ static NativeGlResource scene3d_mesh_program(Scene3dEntry* entry, const Scene3dP
         for (unsigned slot = SCENE_MAP_CLEARCOAT; slot < SCENE_MAP_COUNT; slot++)
             if (material->maps[slot].id)
                 mapped |= 1u << (slot - SCENE_MAP_CLEARCOAT);
+    if (material->relief_depth > 0) mapped |= SCENE_RELIEF_FEATURE;
     if (material->transmission)
         mapped |= SCENE_TRANSMISSION_FEATURE;
     mapped |= (unsigned)mesh->geometry->topology << SCENE_DRAWABLE_SHIFT;
@@ -11372,6 +11426,26 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
     // can change these uniforms when another mesh uses the same material.
     if (material->cornea[3] > 0 && !scene3d_tangent_compatible(mesh, SCENE_MAP_BASE))
         return scene3d_fail(entry, "corneal refraction needs tangents and unscaled UV0");
+    if (material->relief_depth > 0) {
+        // These belong to the current mesh even when several draws share a
+        // material. Wide morphs expose their original weights before blending.
+        if (!material->maps[SCENE_MAP_OCCLUSION].id || mesh->geometry->topology != SCENE_TRIANGLES)
+            return scene3d_fail(entry, "morph relief requires a triangle mesh and an occlusion texture");
+        const float* weights = mesh->wide_morph_weights ? mesh->wide_morph_weights : mesh->morph_weights;
+        float pairs[2][4] = {};
+        for (unsigned i = 0; i < 6; ++i) {
+            float target = material->relief_targets[i];
+            if (!(target < mesh->geometry->morph_count))
+                return scene3d_fail(entry, "relief target outside morph weight vector");
+            pairs[i%2][i/2] = fminf(fmaxf(weights[(unsigned)target], 0), 1);
+        }
+        pairs[0][3] = material->relief_depth;
+        if (!scene3d_uniform(entry, program, "relief_weights_a", pairs[0], 4) ||
+            !scene3d_uniform(entry, program, "relief_weights_b", pairs[1], 4) ||
+            !scene3d_uniform(entry, program, "relief_axis", material->relief_axis, 3) ||
+            !scene3d_uniform(entry, program, "relief_tint", material->relief_tint, 3))
+            return false;
+    }
     bool normal_tangent = scene3d_tangent_compatible(mesh, SCENE_MAP_NORMAL);
     bool coat_tangent = material->physical && scene3d_tangent_compatible(mesh, SCENE_MAP_CLEARCOAT_NORMAL);
     if (state->material != material || state->normal_tangent != normal_tangent || state->coat_tangent != coat_tangent) {
@@ -11498,6 +11572,12 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     add(m->emissive, sizeof(m->emissive));
     add(m->fresnel_rim, sizeof(m->fresnel_rim));
     add(m->pbr, sizeof(m->pbr));
+    if (m->relief_depth > 0) {
+        add(&m->relief_depth, sizeof(m->relief_depth));
+        add(m->relief_targets, sizeof(m->relief_targets));
+        add(m->relief_axis, sizeof(m->relief_axis));
+        add(m->relief_tint, sizeof(m->relief_tint));
+    }
     add(m->skin_diffusion, sizeof(m->skin_diffusion));
     add(m->iris_centers, sizeof(m->iris_centers));
     add(m->cornea, sizeof(m->cornea));
