@@ -180,6 +180,7 @@ struct Scene3dMaterial {
     float mtoon_uv_motion[3];
     float pbr[2];                // standard materials: metalness, roughness
     float skin_diffusion[4];     // RGB scatter widths in world units, strength
+    float iris_centers[4], cornea[4]; // two UV centres and radius, depth, refractive index, mix
     // standard materials' maps (metalness in B and roughness in G; occlusion in R) and their strengths
     NativeGlResource maps[SCENE_MAP_COUNT];
     Scene3dInlineTexture inline_texture;
@@ -2952,6 +2953,26 @@ static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene
         for (unsigned i = 0; present && i < 3; i++)
             if (!isfinite(skin[i]) || skin[i] <= 0)
                 return scene3d_fail(entry, "skin radii must be positive world distances");
+    }
+    // an opaque eye can carry a pair of circular, front-registered iris images in one atlas.
+    memset(material->cornea, 0, sizeof(material->cornea));
+    memset(material->iris_centers, 0, sizeof(material->iris_centers));
+    if (scene3d_present(node, "cornea") || scene3d_present(node, "iris-centers")) {
+        float* lens = material->cornea;
+        float* centers = material->iris_centers;
+        bool present = false;
+        if (!material->physical || !scene3d_components(node, "cornea", lens, 4, &present) || !present ||
+            !scene3d_components(node, "iris-centers", centers, 4, &present) || !present ||
+            !(lens[0] > 0 && lens[0] <= 1 && lens[1] > 0 && lens[1] < lens[0] &&
+              lens[2] >= 1 && isfinite(lens[2]) && lens[3] >= 0 && lens[3] <= 1))
+            return scene3d_fail(entry, "invalid corneal refraction profile");
+        for (unsigned i = 0; i < 4; i++)
+            if (!(centers[i] >= 0 && centers[i] <= 1))
+                return scene3d_fail(entry, "invalid iris centre");
+        float x = centers[0] - centers[2], y = centers[1] - centers[3];
+        float width2 = lens[1] * (2 * lens[0] - lens[1]);
+        if ((x || y) && x*x + y*y < 4 * width2)
+            return scene3d_fail(entry, "overlapping corneal apertures");
     }
     if (scene3d_present(node, "fresnel-rim") && !material->physical)
         return scene3d_fail(entry, "fresnel rim requires a physical material");
@@ -7427,6 +7448,7 @@ uniform float alpha_cutoff; // fragments of a masked material below it are cut o
 uniform vec3 ambient, emissive;
 #ifdef PHYSICAL
 uniform vec3 fresnel_rim;
+uniform vec4 iris_centers, cornea;
 #endif
 uniform sampler2D light_data;
 vec4 light_texel(int i, int field) { return texelFetch(light_data, ivec2((i % 4)*4+field, 16+i/4), 0); }
@@ -7604,6 +7626,38 @@ mat3 tangent_frame(vec3 position, vec3 normal, vec2 uv) {
     float scale = det == 0.0 ? 0.0 : inversesqrt(det);
     return mat3(T*scale, B*scale, normal);
 }
+#ifdef PHYSICAL
+// trace into the spherical cap in its own UV frame. Only pigment moves beneath the wet surface.
+vec2 iris_uv(vec2 uv) {
+    vec2 a=uv-iris_centers.xy, b=uv-iris_centers.zw;
+    vec2 p=(dot(a,a)<dot(b,b)?a:b)/cornea.x;
+    // the imported atlas can have the opposite V origin to the authored normal map frame.
+    vec3 normal=normalize(world_normal);
+    mat3 chart=tangent_frame(world_position,normal,uv);
+    float handedness=sign(dot(cross(chart[0],chart[1]),normal));
+    float depth=cornea.y/cornea.x, r2=dot(p,p);
+    if(r2>=depth*(2.0-depth) || !gl_FrontFacing) return uv;
+    vec3 n=vec3(p,sqrt(max(0.0,1.0-r2)));
+    vec3 u=normalize(vec3(n.z,0.0,-n.x));
+    mat3 cap=mat3(u,cross(n,u),n);
+    vec3 t=world_tangent-normal*dot(normal,world_tangent);
+    if(handedness==0.0 || dot(t,t)<0.000001) return uv;
+    t=normalize(t);
+    vec3 bit=cross(normal,t)*handedness;
+    vec3 v=eye.w>0.5?normalize(eye.xyz-world_position):normalize(eye.xyz);
+    vec3 toward=cap*(v*mat3(t,bit,normal));
+    float eta=1.0/cornea.z;
+    vec3 ray=refract(-toward,n,eta);
+    if(ray.z>=0.0) return uv;
+    // the texture already includes the frontal magnification. Undo its radial scale at this height.
+    float height=n.z+depth-1.0;
+    float bend=sqrt(max(0.0,1.0-eta*eta*r2))-eta*n.z;
+    float frontal=1.0-height*bend/(eta+n.z*bend);
+    vec2 iris=(p-height*ray.xy/ray.z)/frontal;
+    float weight=cornea.w*smoothstep(0.0,0.2,-ray.z);
+    return uv+(iris-p)*(weight*cornea.x);
+}
+#endif
 // both normal layers use the coordinates of their own map, including mirrored frames.
 vec3 mapped_normal(sampler2D map,int slot,float scale,vec3 n,float face,bool authored) {
     mat3 tbn=authored?mat3(normalize(world_tangent),normalize(world_bitangent),n):tangent_frame(world_position,n,map_uv(slot));
@@ -7862,7 +7916,14 @@ void main() {
     vec2 point=point_coord-0.5;if(dot(point,point)>0.25) discard;
 #endif
     vec4 base = material * vertex_color;
-    if (textured > 0.5) base *= texture(image,map_uv(UV_image));
+    if (textured > 0.5) {
+        vec2 uv=map_uv(UV_image);
+        vec4 texel=texture(image,uv);
+#ifdef PHYSICAL
+        if(cornea.w>0.0) texel.rgb=texture(image,iris_uv(uv)).rgb;
+#endif
+        base*=texel;
+    }
 #ifdef MASK
     if (base.a < alpha_cutoff) discard;
 #endif
@@ -11189,7 +11250,9 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
         return false;
     if (!material->physical)
         return true;
-    if (!scene3d_uniform(entry, program, "fresnel_rim", material->fresnel_rim, 3))
+    if (!scene3d_uniform(entry, program, "iris_centers", material->iris_centers, 4) ||
+        !scene3d_uniform(entry, program, "cornea", material->cornea, 4) ||
+        !scene3d_uniform(entry, program, "fresnel_rim", material->fresnel_rim, 3))
         return false;
     const float* values = material->physical_values;
     float layers[] = {values[SCENE_COAT_FACTOR], values[SCENE_COAT_ROUGHNESS], values[SCENE_SHEEN_FACTOR],
@@ -11307,6 +11370,8 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
     }
     // the pose pass freezes materials for this pass. Only tangent availability
     // can change these uniforms when another mesh uses the same material.
+    if (material->cornea[3] > 0 && !scene3d_tangent_compatible(mesh, SCENE_MAP_BASE))
+        return scene3d_fail(entry, "corneal refraction needs tangents and unscaled UV0");
     bool normal_tangent = scene3d_tangent_compatible(mesh, SCENE_MAP_NORMAL);
     bool coat_tangent = material->physical && scene3d_tangent_compatible(mesh, SCENE_MAP_CLEARCOAT_NORMAL);
     if (state->material != material || state->normal_tangent != normal_tangent || state->coat_tangent != coat_tangent) {
@@ -11434,6 +11499,8 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     add(m->fresnel_rim, sizeof(m->fresnel_rim));
     add(m->pbr, sizeof(m->pbr));
     add(m->skin_diffusion, sizeof(m->skin_diffusion));
+    add(m->iris_centers, sizeof(m->iris_centers));
+    add(m->cornea, sizeof(m->cornea));
     add(m->mtoon_colors, sizeof(m->mtoon_colors));
     add(m->mtoon_values, sizeof(m->mtoon_values));
     add(m->mtoon_uv_motion, sizeof(m->mtoon_uv_motion));
