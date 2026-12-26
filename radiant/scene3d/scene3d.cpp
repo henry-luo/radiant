@@ -1941,7 +1941,7 @@ static Scene3dVertex scene3d_source_vertex(const Scene3dGeometrySource* source, 
         memcpy(vertex.skin_indices, source->deformation[0] + index * 4, sizeof(vertex.skin_indices));
         memcpy(vertex.skin_weights, source->deformation[1] + index * 4, sizeof(vertex.skin_weights));
     }
-    for (unsigned t = 0; t < source->morph_count && t < 2; t++)
+    for (unsigned t = 0; source->morph_count <= 2 && t < source->morph_count; t++)
         for (unsigned c = 0; c < 3; c++) {
             unsigned offset = t * source->vertex_count * 3 + index * 3 + c;
             vertex.morph_positions[t][c] = source->deformation[2][offset];
@@ -2059,6 +2059,12 @@ static bool scene3d_expand_drawable(Scene3dBuild* build, const Scene3dGeometrySo
     }
     return true;
 }
+// wide targets blend to one position/normal pair per vertex, contiguous after the static records.
+static constexpr unsigned SCENE_MORPH_STRIDE = 6 * sizeof(float);
+static size_t scene3d_vertex_bytes(const Scene3dGeometry& geometry) {
+    unsigned extra = geometry.morph_count > 2 ? SCENE_MORPH_STRIDE : 0;
+    return (size_t)geometry.vertex_count * (geometry.vertex_stride + extra);
+}
 static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySource* source,
                                   Scene3dTopology topology, Scene3dGeometry* geometry,
                                   Scene3dVertex*& vertices, uint32_t*& indices) {
@@ -2122,8 +2128,9 @@ static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySour
                       (geometry->has_uv1 ? 1u << 5 : 0);
     if (geometry->bone_index_count || topology == SCENE_LINE || topology == SCENE_SEGMENTS)
         geometry->lanes |= (1u << 6) | (1u << 7);
-    for (unsigned t = 0; t < geometry->morph_count && t < 2; t++)
-        geometry->lanes |= (1u << (8 + t)) | (1u << (10 + t));
+    if (geometry->morph_count <= 2)
+        for (unsigned t = 0; t < geometry->morph_count; t++)
+            geometry->lanes |= (1u << (8 + t)) | (1u << (10 + t));
     for (unsigned lane = 0; lane < SCENE_LANE_COUNT; lane++)
         if (geometry->lanes & (1u << lane)) {
             geometry->offsets[lane] = geometry->vertex_stride;
@@ -2146,7 +2153,7 @@ static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySour
     // built-in lanes compact in place; attribute lanes can widen a vertex past the scratch layout
     char* packed = (char*)vertices;
     if (geometry->attribute_count) {
-        packed = (char*)pool_alloc(pool, (size_t)geometry->vertex_stride * geometry->vertex_count);
+        packed = (char*)pool_alloc(pool, scene3d_vertex_bytes(*geometry));
         if (!packed)
             return false;
     }
@@ -2168,7 +2175,14 @@ static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySour
         pool_free(pool, vertices);
         vertices = (Scene3dVertex*)packed;
     }
-    geometry->vertex_hash = hashmap_xxhash3(vertices, geometry->vertex_stride * geometry->vertex_count,
+    if (geometry->morph_count > 2) {
+        // offsets are absolute within the single vertex buffer. only the tail changes at pose time.
+        geometry->lanes |= (1u << 8) | (1u << 10);
+        geometry->offsets[8] = geometry->vertex_stride * geometry->vertex_count;
+        geometry->offsets[10] = geometry->offsets[8] + 3 * sizeof(float);
+        memset(packed + geometry->offsets[8], 0, (size_t)geometry->vertex_count * SCENE_MORPH_STRIDE);
+    }
+    geometry->vertex_hash = hashmap_xxhash3(vertices, scene3d_vertex_bytes(*geometry),
                                             geometry->vertex_stride, geometry->vertex_count);
     if (source->morph_count > 2) {
         size_t bytes = (size_t)source->morph_count * source->vertex_count * 3 * sizeof(float);
@@ -2305,8 +2319,8 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
     uint32_t* indices;
     if (!scene3d_pack_geometry(build, source, topology, geometry, vertices, indices))
         return nullptr;
-    geometry->vertices =
-        native_gl_buffer(build->entry->graphics, vertices, geometry->vertex_stride * geometry->vertex_count, false);
+    geometry->vertices = native_gl_buffer(build->entry->graphics, vertices, scene3d_vertex_bytes(*geometry), false);
+    pool_free(pool, vertices);
     if (geometry->morph_count > 2) {
         // Geometry may outlive the definition pool when it is shared across branches.
         auto* retained = (Scene3dGeometrySource*)pool_calloc(pool, sizeof(Scene3dGeometrySource));
@@ -2325,14 +2339,14 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
         memcpy(retained->deformation[2], source->deformation[2], delta_bytes);
         if (source->deformation[3]) memcpy(retained->deformation[3], source->deformation[3], delta_bytes);
         geometry->wide_morph_source = retained;
-        geometry->wide_morph_vertices = vertices;
+        geometry->wide_morph_vertices = pool_alloc(pool, (size_t)geometry->vertex_count * SCENE_MORPH_STRIDE);
         geometry->wide_morph_last_weights = (float*)pool_alloc(pool, geometry->morph_count * sizeof(float));
-        if (!geometry->wide_morph_last_weights) {
+        if (!geometry->wide_morph_vertices || !geometry->wide_morph_last_weights) {
             if (geometry->vertices.id) native_gl_release(build->entry->graphics, geometry->vertices);
             scene3d_fail(build->entry, "morph staging allocation failed");
             return nullptr;
         }
-    } else pool_free(pool, vertices);
+    }
     const bool named_shared = p->branches && !geometry->branch_local &&
                               (definition->resident || definition->id[0]);
     if (!scene3d_resource(build, geometry->vertices, false, named_shared ? &geometry->vertex_owner : nullptr))
@@ -4667,9 +4681,10 @@ static NativeGlResource scene3d_mesh_vertices(NativeGlContext* graphics, const S
     for (unsigned lane = 0; lane < SCENE_LANE_COUNT; lane++)
         if (geometry.lanes & (1u << lane)) {
             const auto& field = scene3d_lanes[lane];
+            unsigned stride = geometry.morph_count > 2 && lane >= 8 ? SCENE_MORPH_STRIDE : geometry.vertex_stride;
             attributes[count++] = {geometry.vertices, field.location,
                                    lane == 3 && !geometry.rgba ? 3 : field.components,
-                                   geometry.vertex_stride, geometry.offsets[lane], 0};
+                                   stride, geometry.offsets[lane], 0};
         }
     // SH3: a mesh without instance matrices reads the identity as constant columns. A one-matrix buffer
     // stepped once over all instances (a divisor above 1) sends the draw down macOS GL's CPU vertex path (RI-325).
@@ -11405,11 +11420,11 @@ static bool scene3d_prepare_wide_morph(Scene3dEntry* entry, Scene3dMesh* mesh) {
         !memcmp(geometry->wide_morph_last_weights, mesh->wide_morph_weights, bytes)) return true;
     // The shared buffer is refreshed per consumer, so meshes may pose one geometry independently.
     if (!scene3d_blend_morph(geometry->wide_morph_source, mesh->wide_morph_weights, geometry->morph_count,
-                             geometry->wide_morph_vertices, geometry->vertex_stride,
-                             geometry->offsets[8], geometry->offsets[10]))
+                             geometry->wide_morph_vertices, SCENE_MORPH_STRIDE, 0, 3 * sizeof(float)))
         return scene3d_fail(entry, "invalid wide morph blend");
-    const size_t upload_bytes = (size_t)geometry->vertex_stride * geometry->vertex_count;
-    if (!native_gl_buffer_update(entry->graphics, geometry->vertices, geometry->wide_morph_vertices, upload_bytes))
+    const size_t upload_bytes = (size_t)SCENE_MORPH_STRIDE * geometry->vertex_count;
+    if (!native_gl_buffer_update(entry->graphics, geometry->vertices, geometry->wide_morph_vertices, upload_bytes,
+                                 geometry->offsets[8]))
         return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
     entry->stats.pose_morph_uploads++;
     entry->stats.pose_morph_upload_bytes += upload_bytes;
