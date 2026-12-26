@@ -179,6 +179,7 @@ struct Scene3dMaterial {
     float mtoon_colors[SCENE_TOON_COLOR_COUNT][3], mtoon_values[SCENE_TOON_VALUE_COUNT];
     float mtoon_uv_motion[3];
     float pbr[2];                // standard materials: metalness, roughness
+    float skin_diffusion[4];     // RGB scatter widths in world units, strength
     // standard materials' maps (metalness in B and roughness in G; occlusion in R) and their strengths
     NativeGlResource maps[SCENE_MAP_COUNT];
     Scene3dInlineTexture inline_texture;
@@ -2938,6 +2939,19 @@ static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene
                 !isfinite(*value) || !scene3d_range_valid(spec.range, *value, true))
                 return scene3d_fail(entry, "invalid MToon shading factors");
         }
+    }
+    // optional direct-diffuse skin profile. A missing or zero strength leaves standard PBR intact.
+    memset(material->skin_diffusion, 0, sizeof(material->skin_diffusion));
+    if (scene3d_present(node, "skin-diffusion") || scene3d_present(node, "skin-radius")) {
+        bool present = false;
+        float* skin = material->skin_diffusion;
+        if (!material->standard || material->mtoon ||
+            !scene3d_number(node, "skin-diffusion", 0, &skin[3]) || !(skin[3] >= 0 && skin[3] <= 1) ||
+            !scene3d_components(node, "skin-radius", skin, 3, &present) || (!present && skin[3] > 0))
+            return scene3d_fail(entry, "invalid skin diffusion profile");
+        for (unsigned i = 0; present && i < 3; i++)
+            if (!isfinite(skin[i]) || skin[i] <= 0)
+                return scene3d_fail(entry, "skin radii must be positive world distances");
     }
     if (scene3d_present(node, "fresnel-rim") && !material->physical)
         return scene3d_fail(entry, "fresnel rim requires a physical material");
@@ -7567,6 +7581,7 @@ float light_falloff(int i, out vec3 l) {
 uniform vec4 eye;   // the camera position (w 1), or for orthographic cameras the direction toward it (w 0)
 uniform mat4 view;  // world to camera: Three.js measures geometry roughness on view-space normals
 uniform vec2 pbr;   // metalness, roughness
+uniform vec4 skin_diffusion;
 uniform float mtoon;
 uniform vec3 mtoon_shade;
 uniform vec3 mtoon_shading; // shift, toony boundary and shift-map scale
@@ -7662,9 +7677,29 @@ float V_GGX_SmithCorrelated(float alpha, float dotNL, float dotNV) {
     return 0.5/max(gv+gl,1e-6);
 }
 vec3 F_Schlick(vec3 f0, float dotVH) { float fresnel = exp2((-5.55473*dotVH-6.98316)*dotVH); return f0*(1.0-fresnel)+fresnel; }
+// signed mean curvature from the deformed smooth surface, before the detail normal.
+// the screen derivatives may not be orthogonal and scale differently near a silhouette.
+float convex_curvature(vec3 n) {
+    vec3 x=dFdx(world_position), y=dFdy(world_position), nx=dFdx(n), ny=dFdy(n);
+    float e=dot(x,x), f=dot(x,y), g=dot(y,y);
+    float det=e*g-f*f;
+    if(det<=1e-6*e*g) return 0.0;
+    return max(0.0,0.5*(g*dot(x,nx)+e*dot(y,ny)-f*(dot(x,ny)+dot(y,nx)))/det);
+}
+float skin_channel(float mu, float spread) {
+    // BA hold the residual above and below the light terminator. Square spacing
+    // in mu improves accuracy where the narrowest profile turns through zero.
+    vec2 cell=vec2(sqrt(min(abs(mu),1.0)),min(spread/0.7,1.0))*15.0+0.5;
+    vec2 uv=cell/vec2(textureSize(light_data,0));
+    vec2 delta=textureLod(light_data,uv,0.0).ba;
+    return max(0.0,max(0.0,mu)+(mu>=0.0?delta.x:delta.y));
+}
 vec3 standard_light(vec3 base,vec3 emission) {
     float face = gl_FrontFacing ? 1.0 : -1.0;
     vec3 n = normalize(world_normal) * face;
+    vec3 smooth_n=n;
+    vec3 spread=vec3(0.0);
+    if(skin_diffusion.w>0.0) spread=skin_diffusion.rgb*convex_curvature(smooth_n);
 #ifdef PHYSICAL
     vec3 coat_n=n;
 #if HAS_coat_normal_map
@@ -7758,16 +7793,28 @@ vec3 standard_light(vec3 base,vec3 emission) {
         float dotNL = clamp(dot(n,l),0.0,1.0), dotNH = clamp(dot(n,h),0.0,1.0), dotVH = clamp(dot(v,h),0.0,1.0);
         float visibility=light_shadow(i);
         vec3 irradiance=light_texel(i,1).xyz*falloff*dotNL*visibility;
+        float diffuse_weight=1.0;
 #ifdef PHYSICAL
         float coat_dotNL=clamp(dot(coat_n,l),0.0,1.0),coat_dotNH=clamp(dot(coat_n,h),0.0,1.0);
         coat_direct+=light_texel(i,1).xyz*falloff*coat_dotNL*visibility*PI*F_Schlick(vec3(0.04),dotVH)*
             V_GGX_SmithCorrelated(coat_alpha,coat_dotNL,coat_dotNV)*D_GGX(coat_alpha,coat_dotNH);
         sheen_direct+=irradiance*PI*sheen*sheen_brdf(sheen_roughness,dotNH,dotNV,dotNL);
-        irradiance*=1.0-sheen_max*max(sheen_nv,sheen_albedo(dotNL,sheen_roughness));
+        diffuse_weight=1.0-sheen_max*max(sheen_nv,sheen_albedo(dotNL,sheen_roughness));
+        irradiance*=diffuse_weight;
 #endif
         vec3 specular = PI*F_Schlick(f0,dotVH)*(V_GGX_SmithCorrelated(alpha,dotNL,dotNV)*D_GGX(alpha,dotNH))*compensation;
         vec3 direct_diffuse=diffuse*(1.0-F_Schlick(dielectric,dotVH));
         color += irradiance*(direct_diffuse + specular);
+        if(skin_diffusion.w>0.0) {
+            float mu=dot(smooth_n,l);
+            vec3 scattered=vec3(skin_channel(mu,spread.r),skin_channel(mu,spread.g),skin_channel(mu,spread.b));
+            vec3 change=skin_diffusion.w*light_texel(i,1).xyz*falloff*visibility*diffuse_weight*
+                        (scattered-vec3(dotNL))*direct_diffuse;
+            color+=change;
+#ifdef TRANSMISSION
+            outgoing_diffuse+=change;
+#endif
+        }
         if(foliage_params.x>0.0) color+=base*foliage_color*foliage_params.x*exp(-foliage_params.y)*
             light_texel(i,1).xyz*falloff*max(-dot(n,l),0.0)*visibility;
 #ifdef TRANSMISSION
@@ -8008,6 +8055,30 @@ void main() {
 // centre over 4096 Hammersley samples; scale in R, bias in G. Standard materials
 // read it for their multiple-scattering energy terms (and environment light, later).
 static const unsigned SCENE_DFG_SIZE = 16;
+// average clamped incidence over Gaussian-weighted rings on a convex sphere.
+// spread is sigma / radius. Integrate azimuth exactly and normalize by surface area.
+// the back-facing response follows from max(x,0) - max(-x,0) = x.
+static void scene3d_diffuse_ring(double mu, double spread, float* residual) {
+    if (spread == 0) {
+        residual[0] = residual[1] = 0;
+        return;
+    }
+    double total = 0, positive = 0, negative = 0;
+    constexpr unsigned rings = 96;
+    for (unsigned i = 0; i < rings; i++) {
+        double r = (i + .5) * (5.0 / rings), theta = spread * r;
+        if (theta >= M_PI) break;
+        double sine = sin(theta), a = mu * cos(theta), b = sqrt(1.0 - mu * mu) * sine;
+        double weight = exp(-.5 * r * r) * sine;
+        double average = a >= b ? a : a <= -b ? 0 : (a * acos(-a / b) + sqrt(b * b - a * a)) / M_PI;
+        positive += weight * average;
+        negative += weight * (average - a);
+        total += weight;
+    }
+    residual[0] = (float)(positive / total - mu);
+    residual[1] = (float)(negative / total);
+}
+
 static void scene3d_fill_dfg_table(float* table) {
     constexpr unsigned samples = 4096;
     struct Direction { double azimuth, radical; } directions[samples];
@@ -8046,8 +8117,9 @@ static void scene3d_fill_dfg_table(float* table) {
             float* texel = table + (row * SCENE_DFG_SIZE + col) * 4;
             texel[0] = (float)(scale / samples);
             texel[1] = (float)(bias / samples);
-            texel[2] = 0;
-            texel[3] = 1;
+            // keep the GGX channels and the sampler layout unchanged.
+            double u = (double)col / (SCENE_DFG_SIZE - 1);
+            scene3d_diffuse_ring(u * u, .7 * row / (SCENE_DFG_SIZE - 1), texel + 2);
         }
     }
 }
@@ -11101,6 +11173,7 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
         !scene3d_uniform(entry, program, "opaque", &opaque, 1) ||
         !scene3d_uniform(entry, program, "emissive", material->emissive, 3) ||
         !scene3d_uniform(entry, program, "pbr", material->pbr, 2) ||
+        !scene3d_uniform(entry, program, "skin_diffusion", material->skin_diffusion, 4) ||
         !scene3d_uniform(entry, program, "mtoon", &toon, 1) ||
         !scene3d_uniform(entry, program, "mtoon_shade", material->mtoon_colors[SCENE_TOON_SHADE], 3) ||
         !scene3d_uniform(entry, program, "mtoon_shading", material->mtoon_values, 3) ||
@@ -11360,6 +11433,7 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     add(m->emissive, sizeof(m->emissive));
     add(m->fresnel_rim, sizeof(m->fresnel_rim));
     add(m->pbr, sizeof(m->pbr));
+    add(m->skin_diffusion, sizeof(m->skin_diffusion));
     add(m->mtoon_colors, sizeof(m->mtoon_colors));
     add(m->mtoon_values, sizeof(m->mtoon_values));
     add(m->mtoon_uv_motion, sizeof(m->mtoon_uv_motion));
