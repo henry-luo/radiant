@@ -54,6 +54,7 @@ static constexpr unsigned SCENE_GPU_PARTICLE_FEATURE = 1u << (SCENE_DRAWABLE_SHI
 static constexpr unsigned SCENE_CPU_PARTICLE_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 4);
 static constexpr unsigned SCENE_PARTICLE_TRAIL_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 5);
 static constexpr unsigned SCENE_RELIEF_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 6);
+static constexpr unsigned SCENE_FIBER_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 7);
 // bones per skeleton: the palette is a data texture, so the cap is a resource
 // bound rather than the vertex-uniform space GL 4.1 guarantees (64 mat4)
 static constexpr unsigned SCENE_BONE_LIMIT = SCENE3D_GEOMETRY_BONE_LIMIT;
@@ -181,6 +182,7 @@ struct Scene3dMaterial {
     float mtoon_uv_motion[3];
     float pbr[2];                // standard materials: metalness, roughness
     float relief_depth, relief_targets[6], relief_axis[3], relief_tint[3];
+    float fiber[2];              // anisotropy and packed flow flag
     float skin_diffusion[4];     // RGB scatter widths in world units, strength
     float iris_centers[4], cornea[4]; // two UV centres and radius, depth, refractive index, mix
     // standard materials' maps (metalness in B and roughness in G; occlusion in R) and their strengths
@@ -2963,6 +2965,19 @@ static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene
         for (unsigned i = 0; i < 3; ++i)
             if (!isfinite(material->relief_axis[i]) || !(material->relief_tint[i] >= 0 && material->relief_tint[i] <= 1))
                 return scene3d_fail(entry, "invalid relief axis or tint");
+    }
+    // fibers run along increasing V on ribbons. A packed flow field uses
+    // the two spare channels of a linear occlusion texture on a dense surface.
+    memset(material->fiber, 0, sizeof(material->fiber));
+    if (scene3d_present(node, "fiber-anisotropy") || scene3d_present(node, "fiber-flow")) {
+        bool flow = false;
+        if (!material->standard || material->mtoon ||
+            !scene3d_number(node, "fiber-anisotropy", 0, &material->fiber[0]) ||
+            !(material->fiber[0] >= 0 && material->fiber[0] <= 1) ||
+            !scene3d_flag(node, "fiber-flow", false, &flow) ||
+            (flow && (material->relief_depth > 0 || !scene3d_present(node, "occlusion-texture"))))
+            return scene3d_fail(entry, "invalid fiber anisotropy or packed flow texture");
+        material->fiber[1] = flow ? 1.f : 0.f;
     }
     // optional direct-diffuse skin profile. A missing or zero strength leaves standard PBR intact.
     memset(material->skin_diffusion, 0, sizeof(material->skin_diffusion));
@@ -7458,6 +7473,7 @@ static void scene3d_append_uv_source(StrBuf* source, unsigned mapped = 0) {
             strbuf_append_format(source, "uniform sampler2D %s;\n", sampler);
     }
     if (mapped & SCENE_RELIEF_FEATURE) strbuf_append_str(source, "#define MORPH_RELIEF\n");
+    if (mapped & SCENE_FIBER_FEATURE) strbuf_append_str(source, "#define FIBER_BRDF\n");
     strbuf_append_str(source, scene3d_uv_animation);
     strbuf_append_str(source, scene3d_uv_fragment);
 }
@@ -7754,6 +7770,42 @@ float V_GGX_SmithCorrelated(float alpha, float dotNL, float dotNV) {
     float gv = dotNL*sqrt(a2+(1.0-a2)*dotNV*dotNV); float gl = dotNV*sqrt(a2+(1.0-a2)*dotNL*dotNL);
     return 0.5/max(gv+gl,1e-6);
 }
+#ifdef FIBER_BRDF
+uniform vec2 fiber;
+// narrower slopes along each fiber than across it. The axial map stores
+// cos(2 theta),sin(2 theta) so that mip filtering respects 180-degree symmetry.
+vec3 fiber_axis(vec3 n, out float strength) {
+    strength=fiber.x;
+    vec3 axis;
+    if(fiber.y>0.5) {
+        vec2 flow=texture(occlusion,map_uv(UV_occlusion)).gb*2.0-1.0;
+        float coherence=length(flow);
+        strength*=clamp(coherence,0.0,1.0);
+        float angle=coherence>1e-5?0.5*atan(flow.y,flow.x):0.0;
+        axis=cos(angle)*world_tangent+sin(angle)*world_bitangent;
+    } else {
+        // follow the actual ribbon, even if the vertex normals are smoothed across a clump.
+        vec2 st=map_uv(UV_image);
+        axis=dFdx(world_position)*dFdy(st.x)-dFdy(world_position)*dFdx(st.x);
+    }
+    axis-=n*dot(axis,n);
+    if(dot(axis,axis)<1e-24) {
+        strength=0.0;
+        axis=cross(n,abs(n.z)<0.9?vec3(0,0,1):vec3(1,0,0));
+    }
+    return normalize(axis);
+}
+// anisotropic GGX with height-correlated Smith visibility in the fiber frame.
+float fiber_specular(mat3 frame, vec2 width, vec3 h, vec3 l, vec3 v, float nl, float nv) {
+    vec3 half_axis=h*frame;
+    vec3 slopes=vec3(half_axis.xy/width,half_axis.z);
+    float d=max(dot(slopes,slopes),1.0);
+    float distribution=1.0/(PI*width.x*width.y*d*d);
+    float gv=nl*length(vec3(width*(v*frame).xy,nv));
+    float gl=nv*length(vec3(width*(l*frame).xy,nl));
+    return distribution*0.5/max(gv+gl,1e-6);
+}
+#endif
 vec3 F_Schlick(vec3 f0, float dotVH) { float fresnel = exp2((-5.55473*dotVH-6.98316)*dotVH); return f0*(1.0-fresnel)+fresnel; }
 // signed mean curvature from the deformed smooth surface, before the detail normal.
 // the screen derivatives may not be orthogonal and scale differently near a silhouette.
@@ -7824,6 +7876,12 @@ vec3 standard_light(vec3 base,vec3 emission) {
     float metalness = pbr.x*texel.b;
     float roughness = min(max(pbr.y*texel.g,0.0525) + geometry_roughness, 1.0);
     float alpha = roughness*roughness;
+#ifdef FIBER_BRDF
+    float stretch;
+    vec3 strand=fiber_axis(n,stretch);
+    mat3 frame=mat3(strand,cross(n,strand),n);
+    vec2 width=vec2(alpha,mix(alpha,1.0,stretch*stretch));
+#endif
     // the dielectric reflectance (0.04) and the metal-blended one the specular lobe uses
     vec3 diffuse = base*(1.0-metalness);
 #ifdef PHYSICAL
@@ -7870,6 +7928,16 @@ vec3 standard_light(vec3 base,vec3 emission) {
     // the reflection, weighted by the dielectric and metallic split-sum terms
     vec3 irradiance = textureCubeUV(environment, n, 1.0).rgb*environment_intensity;
     vec3 reflected = normalize(mix(reflect(-v,n), n, pow(roughness,4.0)));
+#ifdef FIBER_BRDF
+    // approximate the broad transverse lobe in the prefiltered environment
+    // by bending the normal toward the view projected across the strand.
+    vec3 across=v-strand*dot(v,strand);
+    if(dot(across,across)>1e-8 && dotNV>0.0) {
+        float bend=1.0-pow(1.0-stretch*(1.0-roughness),4.0);
+        vec3 bent=normalize(mix(n,normalize(across),bend));
+        reflected=normalize(mix(reflect(-v,bent),n,pow(roughness,4.0)));
+    }
+#endif
     vec3 radiance = textureCubeUV(environment, reflected, roughness).rgb*environment_intensity;
     vec3 single_metal = base*fab.x + fab.y, average_metal = base + (1.0-base)*0.047619;
     vec3 multiple_metal = single_metal*average_metal/(1.0-lost*average_metal)*lost;
@@ -7909,7 +7977,11 @@ vec3 standard_light(vec3 base,vec3 emission) {
         diffuse_weight=1.0-sheen_max*max(sheen_nv,sheen_albedo(dotNL,sheen_roughness));
         irradiance*=diffuse_weight;
 #endif
+#ifdef FIBER_BRDF
+        vec3 specular=PI*F_Schlick(f0,dotVH)*fiber_specular(frame,width,h,l,v,dotNL,dotNV)*compensation;
+#else
         vec3 specular = PI*F_Schlick(f0,dotVH)*(V_GGX_SmithCorrelated(alpha,dotNL,dotNV)*D_GGX(alpha,dotNH))*compensation;
+#endif
         vec3 direct_diffuse=diffuse*(1.0-F_Schlick(dielectric,dotVH));
         color += irradiance*(direct_diffuse + specular);
         if(skin_diffusion.w>0.0) {
@@ -11260,6 +11332,7 @@ static NativeGlResource scene3d_mesh_program(Scene3dEntry* entry, const Scene3dP
         for (unsigned slot = SCENE_MAP_CLEARCOAT; slot < SCENE_MAP_COUNT; slot++)
             if (material->maps[slot].id)
                 mapped |= 1u << (slot - SCENE_MAP_CLEARCOAT);
+    if (material->fiber[0] > 0) mapped |= SCENE_FIBER_FEATURE;
     if (material->relief_depth > 0) mapped |= SCENE_RELIEF_FEATURE;
     if (material->transmission)
         mapped |= SCENE_TRANSMISSION_FEATURE;
@@ -11424,6 +11497,14 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
     }
     // the pose pass freezes materials for this pass. Only tangent availability
     // can change these uniforms when another mesh uses the same material.
+    if (material->fiber[0] > 0) {
+        if (mesh->geometry->topology != SCENE_TRIANGLES ||
+            (material->fiber[1] > 0 && (!material->maps[SCENE_MAP_OCCLUSION].id ||
+                                        !scene3d_tangent_compatible(mesh, SCENE_MAP_OCCLUSION))))
+            return scene3d_fail(entry, "fibers need triangles and packed flow needs tangents and unscaled UV0");
+        if (!scene3d_uniform(entry, program, "fiber", material->fiber, 2))
+            return false;
+    }
     if (material->cornea[3] > 0 && !scene3d_tangent_compatible(mesh, SCENE_MAP_BASE))
         return scene3d_fail(entry, "corneal refraction needs tangents and unscaled UV0");
     if (material->relief_depth > 0) {
@@ -11578,6 +11659,7 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
         add(m->relief_axis, sizeof(m->relief_axis));
         add(m->relief_tint, sizeof(m->relief_tint));
     }
+    if (m->fiber[0] > 0) add(m->fiber, sizeof(m->fiber));
     add(m->skin_diffusion, sizeof(m->skin_diffusion));
     add(m->iris_centers, sizeof(m->iris_centers));
     add(m->cornea, sizeof(m->cornea));
