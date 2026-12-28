@@ -1797,6 +1797,7 @@ typedef struct PaintGlyphRun {
     lam::Up<FontBox> font;
     FontBox captured_font; // records the selected style without borrowing a mutable paint context
     bool has_captured_font; // a captured empty font box still differs from an absent box
+    bool alpha_mask; // shadow layers use coverage even for color glyphs
     Color color;
     lam::Up<const char> text;       // optional native text payload; UTF-8, borrowed, or owned_text
     int text_len;            // bytes; 0 means empty, negative means strlen(text)
@@ -1829,8 +1830,10 @@ inline const FontBox* paint_glyph_run_font(const PaintGlyphRun* run) {
 
 // caller owns the outline; all targets share the selected glyph IDs and offsets.
 RdtPath* render_path_create_glyph_run(const PaintGlyphRun* run);
-RdtPath* render_path_create_text_run(const PaintGlyphRun* run, FontContext* font_context);
-RdtPath* render_path_create_paint_glyph_run(const PaintGlyphRun* run, FontContext* font_context);
+RdtPath* render_path_create_text_run(const PaintGlyphRun* run, FontContext* font_context,
+                                     bool* bitmap_only = nullptr);
+RdtPath* render_path_create_paint_glyph_run(const PaintGlyphRun* run, FontContext* font_context,
+                                            bool* bitmap_only = nullptr);
 
 // selected faces are borrowed only during each synchronous visitor call (D5.5.1).
 typedef bool (*RenderTextRunGlyphFn)(void* context, uint32_t codepoint,
@@ -2047,6 +2050,7 @@ void paint_begin_effect_group(PaintList* pl, const PaintEffectGroup* group);
 void paint_end_effect_group(PaintList* pl);
 void paint_svg_subscene(PaintList* pl, const PaintSvgSubscene* subscene);
 void paint_glyph_run(PaintList* pl, const PaintGlyphRun* glyph_run);
+bool paint_owned_glyph_run(PaintList* paint, PaintGlyphRun* run, lam::Temp<char>& text);
 // the recording owner must outlive synchronous lowering, as for borrowed glyph/image payloads.
 void paint_begin_semantic_group(PaintList* pl, const RenderSemanticGroup* group);
 void paint_end_semantic_group(PaintList* pl);
@@ -2528,7 +2532,7 @@ struct RenderBackend {
                         FontBox* font, Color color);
 
     // ── Image rendering ────────────────────────────────────────────────
-    // loaded image/canvas content or a nonempty missing-image alternative.
+    // replaced content, including image alternatives and textarea values.
     void (*render_image)(RenderContext* ctx, ViewBlock* block, float abs_x, float abs_y,
                          const FontBox* font, Color color);
 
@@ -4744,6 +4748,8 @@ void render_media_image_content(RasterRenderContext* rdcon, ViewBlock* view);
 void render_media_selection_overlay(RasterRenderContext* rdcon, ViewBlock* view);
 bool render_media_paint_image_content(PaintList* paint, UiContext* ui, ViewBlock* view,
                                      const Rect* content_rect, const FontBox* font, Color color);
+bool render_paint_textarea_content(PaintList* paint, UiContext* ui, ViewBlock* block,
+                                   Rect content);
 Rect render_media_image_rect(ViewBlock* view, ImageSurface* image, Rect content_rect, float raster_scale);
 Rect render_media_object_rect(const EmbedStyle* embed, ImageSurface* image, Rect content_rect, float raster_scale);
 Rect render_media_positioned_rect(const EmbedStyle* embed, Rect viewport, float width, float height, float raster_scale);

@@ -12,9 +12,9 @@ void dl_replay_draw_glyph(ImageSurface* surface, const DlDrawGlyph* glyph) {
     ClipShape* shape_ptrs[RDT_MAX_CLIP_SHAPES];
     int clip_depth = dl_restore_clip_shapes(glyph->clip_shapes, shapes, shape_ptrs);
 
-    if (glyph->has_transform && !glyph->is_color_emoji) {
-        glyph_draw_transformed_coverage_bitmap(surface, bitmap, x, y, clip, color,
-            &glyph->transform, 0.0f, (float)surface->tile_offset_y, shape_ptrs, clip_depth);
+    if (glyph->has_transform) {
+        glyph_draw_transformed_bitmap(surface, bitmap, x, y, clip, color,
+            glyph->is_color_emoji, &glyph->transform, 0.0f, (float)surface->tile_offset_y, shape_ptrs, clip_depth);
         return;
     }
 
@@ -34,11 +34,11 @@ void dl_replay_draw_glyph_at_offset(ImageSurface* surface, const DlDrawGlyph* gl
     ClipShape shapes[RDT_MAX_CLIP_SHAPES];
     ClipShape* shape_ptrs[RDT_MAX_CLIP_SHAPES];
 
-    if (glyph->has_transform && !glyph->is_color_emoji) {
+    if (glyph->has_transform) {
         // transformed glyphs sample in page coordinates, so their shapes stay unshifted
         int clip_depth = dl_restore_clip_shapes(glyph->clip_shapes, shapes, shape_ptrs);
-        glyph_draw_transformed_coverage_bitmap(surface, bitmap, glyph->x, glyph->y,
-            &glyph->clip, color, &glyph->transform, offset_x, offset_y, shape_ptrs, clip_depth);
+        glyph_draw_transformed_bitmap(surface, bitmap, glyph->x, glyph->y,
+            &glyph->clip, color, glyph->is_color_emoji, &glyph->transform, offset_x, offset_y, shape_ptrs, clip_depth);
         return;
     }
 

@@ -161,27 +161,16 @@ static uint32_t editing_geometry_line_offset_for_x(UiContext* uicon,
     return line_start + line_len;
 }
 
-// Keep hit testing and selection on the same soft-wrapped lines as textarea paint.
-struct TextareaLineIterator {
-    const char* value;
-    uint32_t length;
-    uint32_t next;
-    float width;
-    float scale;
-    FontHandle* font;
-    FontProp* prop;
-    bool finished;
-};
-
-static TextareaLineIterator editing_geometry_textarea_lines(UiContext* uicon,
-        ViewBlock* block, const char* value, uint32_t length, float width) {
-    FontBox box = {0};
-    if (uicon && block && block->font) setup_font(uicon, &box, block->font);
+TextareaLineIterator editing_geometry_textarea_lines(UiContext* uicon, FontProp* prop,
+        const char* value, uint32_t length, float width, FontBox* font) {
+    FontBox box = {};
+    if (!font) font = &box;
+    if (uicon && prop) setup_font(uicon, font, prop);
     return {value ? value : "", length, 0, width, uicon ? ui_context_raster_scale(uicon) : 1.0f,
-            font_box_handle(&box), block ? block->font : nullptr, false};
+            font_box_handle(font), prop, false};
 }
 
-static bool editing_geometry_next_textarea_line(TextareaLineIterator* it,
+bool editing_geometry_next_textarea_line(TextareaLineIterator* it,
         uint32_t* start, uint32_t* end, bool* newline) {
     if (it->finished) return false;
     *start = it->next;
@@ -210,10 +199,25 @@ static bool editing_geometry_next_textarea_line(TextareaLineIterator* it,
     return true;
 }
 
+static bool textarea_line_contains_caret(const TextareaLineIterator& lines,
+        FormControlProp* form, uint32_t end, bool newline, uint32_t offset) {
+    // IME previews and other temporary strings have their own line breaks.
+    bool upstream = end && lines.value == form->current_value && form->caret_wrap_end == end;
+    return offset < end || (offset == end && (newline || lines.finished || upstream));
+}
+
+static void textarea_stage_affinity(FormControlProp* form, uint32_t offset, uint32_t end) {
+    // a geometry query alone must never move the active caret.
+    form->pending_wrap_end = offset == end && end < form->current_value_len &&
+        form->current_value[end] != '\n' ? end : 0;
+}
+
 bool editing_geometry_textarea_line_destination(UiContext* uicon, DomElement* elem,
         uint32_t offset, const char* operation, uint32_t* destination) {
     if (!uicon || !elem || !elem->form_storage() || !operation || !destination ||
         !form_control_is_textarea(elem->form_storage())) return false;
+    FormControlProp* form = elem->form_storage();
+    form->pending_wrap_end = 0;
     bool backward = strcmp(operation, "moveLineBackward") == 0;
     bool forward = strcmp(operation, "moveLineForward") == 0;
     bool start_op = strcmp(operation, "moveLineStart") == 0;
@@ -227,17 +231,18 @@ bool editing_geometry_textarea_line_destination(UiContext* uicon, DomElement* el
     if (!value) value = "";
     if (offset > length) offset = length;
     float width = editing_geometry_text_control_metrics(elem, block).content_width;
-    TextareaLineIterator lines = editing_geometry_textarea_lines(uicon, block, value, length, width);
+    TextareaLineIterator lines = editing_geometry_textarea_lines(uicon, block->font, value, length, width);
     uint32_t start = 0, end = 0, previous_start = 0, previous_end = 0;
     bool newline = false, has_previous = false;
     while (editing_geometry_next_textarea_line(&lines, &start, &end, &newline)) {
-        if (offset < end || (offset == end && (newline || lines.finished))) break;
+        if (textarea_line_contains_caret(lines, form, end, newline, offset)) break;
         previous_start = start;
         previous_end = end;
         has_previous = true;
     }
     if (start_op || end_op) {
         *destination = start_op ? start : end;
+        textarea_stage_affinity(form, *destination, end);
         return true;
     }
     float x = 0.0f;
@@ -245,11 +250,13 @@ bool editing_geometry_textarea_line_destination(UiContext* uicon, DomElement* el
     if (backward && has_previous) {
         *destination = editing_geometry_line_offset_for_x(uicon, block, value,
             previous_start, previous_end - previous_start, x);
+        end = previous_end;
     } else if (forward && editing_geometry_next_textarea_line(&lines, &start, &end, &newline)) {
         *destination = editing_geometry_line_offset_for_x(uicon, block, value, start, end - start, x);
     } else {
         *destination = offset;
     }
+    textarea_stage_affinity(form, *destination, end);
     return true;
 }
 
@@ -389,7 +396,7 @@ bool editing_geometry_text_control_offset_for_point(UiContext* uicon,
         if (rel_y < 0.0f) rel_y = 0.0f;
         uint32_t line_start = 0, line_end = 0, line_number = 0;
         bool newline = false;
-        TextareaLineIterator lines = editing_geometry_textarea_lines(uicon, block, value, value_len, content_w);
+        TextareaLineIterator lines = editing_geometry_textarea_lines(uicon, block->font, value, value_len, content_w);
         while (editing_geometry_next_textarea_line(&lines, &line_start, &line_end, &newline)) {
             if ((float)(line_number + 1) * line_height > rel_y || lines.finished) break;
             line_number++;
@@ -403,6 +410,7 @@ bool editing_geometry_text_control_offset_for_point(UiContext* uicon,
         *out_offset = editing_geometry_line_offset_for_x(uicon, block, value,
                                                          line_start, line_len,
                                                          rel_x);
+        textarea_stage_affinity(elem->form_storage(), *out_offset, line_end);
         return true;
     }
 
@@ -645,11 +653,11 @@ bool editing_geometry_text_control_caret_rect_for_value(UiContext* uicon,
         ? font_size * 1.4f : font_size;
     float line_y = 0.0f;
     if (form_control_is_textarea(elem->form_storage()) && value) {
-        TextareaLineIterator lines = editing_geometry_textarea_lines(uicon, block, value, value_len, content_w);
+        TextareaLineIterator lines = editing_geometry_textarea_lines(uicon, block->font, value, value_len, content_w);
         uint32_t line_end = 0;
         bool newline = false;
         while (editing_geometry_next_textarea_line(&lines, &line_start, &line_end, &newline)) {
-            if (offset < line_end || (offset == line_end && (newline || lines.finished))) break;
+            if (textarea_line_contains_caret(lines, elem->form_storage(), line_end, newline, offset)) break;
             line_y += line_height;
         }
         line_len = line_end - line_start;
@@ -727,7 +735,7 @@ bool editing_geometry_text_control_for_each_selection_rect_for_value(UiContext* 
     float line_height = font_size * 1.4f;
     uint32_t line_off = 0, line_end_off = 0, line_num = 0;
     bool newline = false;
-    TextareaLineIterator lines = editing_geometry_textarea_lines(uicon, block, value, value_len, content_w);
+    TextareaLineIterator lines = editing_geometry_textarea_lines(uicon, block->font, value, value_len, content_w);
     while (editing_geometry_next_textarea_line(&lines, &line_off, &line_end_off, &newline)) {
         uint32_t line_range_end = line_end_off + (newline ? 1 : 0);
         if (start_offset < line_range_end && end_offset > line_off) {

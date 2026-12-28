@@ -1660,7 +1660,9 @@ static bool text_control_set_selection_from_byte_offsets(DocState* state,
         direction = 2;
     }
 
-    tc_set_selection_range(elem, start_u16, end_u16, direction);
+    uint32_t wrap_end = focus_byte > 0 && (uint32_t)focus_byte == form->pending_wrap_end
+        ? form->pending_wrap_end : 0;
+    tc_set_selection_range(elem, start_u16, end_u16, direction, wrap_end);
     log_debug("%s: text-control canonical selection anchor=%d focus=%d start=%u end=%u dir=%u",
         source ? source : "text_control_set_selection_from_byte_offsets",
         anchor_byte, focus_byte, start_u16, end_u16, direction);
@@ -4002,6 +4004,7 @@ static bool form_view_state_replace_text_value(ViewState* view_state,
         mem_free(view_state->data.form.current_value);
     }
     view_state->data.form.current_value = copy;
+    view_state->data.form.caret_wrap_end = 0;
     view_state->data.form.current_value_len = value_len;
     view_state->data.form.current_value_u16_len = value_u16_len;
     view_state->data.form.has_current_value = 1;
@@ -4044,6 +4047,15 @@ static void form_control_clear_text_value_cache(View* view, ViewState* view_stat
     form_control_bind_text_value_cache(elem->form_storage(), NULL);
 }
 
+static void form_view_state_store_selection(ViewState* view_state,
+                                            FormControlProp* form) {
+    if (!view_state || !form) return;
+    view_state->data.form.selection_start = form->selection_start;
+    view_state->data.form.selection_end = form->selection_end;
+    view_state->data.form.selection_direction = form->selection_direction;
+    view_state->data.form.caret_wrap_end = form->caret_wrap_end;
+}
+
 static ViewState* form_view_state_get_or_create(DocState* state, View* view, FormControlProp* form) {
     if (!state || !view || !form) return NULL;
     ViewState* view_state = form_view_state_get(state, view);
@@ -4064,9 +4076,7 @@ static ViewState* form_view_state_get_or_create(DocState* state, View* view, For
         view_state->data.form.selected_index = form_default_selected_index_from_tree(view);
         view_state->data.form.hover_index = -1;
         view_state->data.form.range_value = form_default_range_value(view, form);
-        view_state->data.form.selection_start = form->selection_start;
-        view_state->data.form.selection_end = form->selection_end;
-        view_state->data.form.selection_direction = form->selection_direction;
+        form_view_state_store_selection(view_state, form);
     }
     return view_state;
 }
@@ -5116,6 +5126,7 @@ bool form_control_store_text_value(DocState* state, View* view,
     // The prop is rebuilt during relayout; it only borrows the StateStore's
     // durable allocation so text never needs a restore copy.
     form_control_bind_text_value_cache(form, view_state);
+    form->pending_wrap_end = form->caret_wrap_end = 0;
     form->caret_scroll_pending = 1;
     return true;
 }
@@ -5149,6 +5160,9 @@ bool form_control_restore_text_control_state(DocState* state, View* view) {
         form->selection_end = form->selection_start;
     }
     form->selection_direction = restore_direction;
+    // only a rebuilt prop needs the saved affinity. Selection publication also
+    // calls tc_ensure_init, with the new visual destination already staged.
+    if (!form->tc_initialized) form->caret_wrap_end = view_state->data.form.caret_wrap_end;
     if (form->selection_direction > 2) form->selection_direction = 0;
     form->tc_initialized = 1;
     form->state_ref = state;
@@ -5196,14 +5210,6 @@ void form_control_peek_selection(DocState* state, View* view,
     if (out_start) *out_start = form->selection_start;
     if (out_end) *out_end = form->selection_end;
     if (out_direction) *out_direction = form->selection_direction;
-}
-
-static void form_view_state_store_selection(ViewState* view_state,
-                                            FormControlProp* form) {
-    if (!view_state || !form) return;
-    view_state->data.form.selection_start = form->selection_start;
-    view_state->data.form.selection_end = form->selection_end;
-    view_state->data.form.selection_direction = form->selection_direction;
 }
 
 void form_control_get_selection(DocState* state, View* view,

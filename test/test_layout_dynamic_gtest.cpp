@@ -23,6 +23,9 @@
 #include "lib/strbuf.h"
 #include "lib/host_paths.h"
 #include "lib/url.h"
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 TEST(BlockPropertyStorageTest, DefaultsAndListWritesKeepRareStorageLazy) {
     Pool* pool = pool_create();
@@ -2127,6 +2130,8 @@ TEST_F(DynamicLayoutTest, TextareaCaretAndHitTestingFollowSoftWrap) {
          "<textarea id='control'>abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ</textarea>");
     DomElement* control = element("control");
     ASSERT_NE(control, nullptr);
+    DocState* state = radiant_document_ensure_state(document, "test textarea affinity");
+    ASSERT_NE(state, nullptr);
     tc_ensure_init(control);
     EditingCaretRect first = {};
     ASSERT_TRUE(editing_geometry_text_control_caret_rect(&ui, control, 0, &first));
@@ -2164,6 +2169,48 @@ TEST_F(DynamicLayoutTest, TextareaCaretAndHitTestingFollowSoftWrap) {
         record_textarea_selection_rect, &rects));
     EXPECT_GE(rects.count, 2u);
     EXPECT_GT(rects.last_y, rects.first_y);
+
+    // End and the beginning of the following line share one logical offset.
+    uint32_t end = 0;
+    ASSERT_TRUE(editing_geometry_textarea_line_destination(&ui, control, second_line,
+        "moveLineEnd", &end));
+    ASSERT_GT(end, second_line);
+    state_store_caret_collapse_to_view_offset(state, control, end);
+    tc_sync_selection_to_form(control, state);
+    EditingCaretRect edge = {};
+    ASSERT_TRUE(editing_geometry_text_control_caret_rect(&ui, control, end, &edge));
+    EXPECT_FLOAT_EQ(edge.y, caret.y);
+    EXPECT_GT(edge.x, caret.x);
+    radiant_recascade_document(document);
+    layout_html_doc(&ui, document, true);
+    ASSERT_TRUE(editing_geometry_textarea_line_destination(&ui, control, end,
+        "moveLineEnd", &next));
+    EXPECT_EQ(next, end);
+    ASSERT_TRUE(editing_geometry_textarea_line_destination(&ui, control, end,
+        "moveLineStart", &previous));
+    EXPECT_EQ(previous, second_line - 1);
+
+    float next_y = caret.y + (caret.y - first.y);
+    ASSERT_TRUE(editing_geometry_text_control_offset_for_point(&ui, control,
+        first.x, next_y + 2.0f, &hit));
+    ASSERT_EQ(hit, end);
+    EditingCaretRect current = {};
+    ASSERT_TRUE(editing_geometry_text_control_caret_rect(&ui, control, end, &current));
+    EXPECT_FLOAT_EQ(current.y, caret.y);
+    state_store_caret_collapse_to_view_offset(state, control, hit);
+    ASSERT_TRUE(editing_geometry_text_control_caret_rect(&ui, control, hit, &current));
+    EXPECT_FLOAT_EQ(current.y, next_y);
+    EXPECT_FLOAT_EQ(current.x, first.x);
+    ASSERT_TRUE(editing_geometry_text_control_offset_for_point(&ui, control,
+        edge.x, edge.y + 2.0f, &hit));
+    ASSERT_EQ(hit, end);
+    state_store_selection_start_pointer(state, control, hit);
+    ASSERT_TRUE(editing_geometry_text_control_caret_rect(&ui, control, hit, &current));
+    EXPECT_FLOAT_EQ(current.y, caret.y);
+    EXPECT_EQ(control->form_storage()->selection_start, end);
+    tc_set_selection_range(control, end, end, 0);
+    ASSERT_TRUE(editing_geometry_text_control_caret_rect(&ui, control, end, &current));
+    EXPECT_FLOAT_EQ(current.y, next_y);
 }
 
 TEST_F(DynamicLayoutTest, BoxlessElementsDoNotModifyCounters) {
@@ -3278,6 +3325,29 @@ TEST_F(DynamicLayoutTest, IntrinsicImageCssOverrideDoesNotRestoreHtmlWidthHint) 
         }
     }
 }
+
+#ifdef __APPLE__
+TEST(UiSessionTest, OnlyWindowThreadCanOptInToHiddenGlfw) {
+    const char* setting = "LAMBDA_HEADLESS_GLFW_WINDOW";
+    bool inherited = getenv(setting) != nullptr;
+    if (!inherited) ASSERT_EQ(setenv(setting, "1", 0), 0);
+    bool windowless = false;
+    auto measure = [](void* result) -> void* {
+        UiContext ui = {};
+        if (ui_context_init(&ui, true, 1.0f) == 0) {
+            *(bool*)result = ui.headless && !ui.window;
+            ui_context_cleanup(&ui);
+        }
+        return nullptr;
+    };
+    pthread_t worker;
+    int error = pthread_create(&worker, nullptr, measure, &windowless);
+    if (!error) error = pthread_join(worker, nullptr);
+    if (!inherited) unsetenv(setting);
+    ASSERT_EQ(error, 0);
+    EXPECT_TRUE(windowless);
+}
+#endif
 
 TEST(UiSessionTest, OwnedEphemeralBrowsingSessionEndsWithUi) {
     UiContext ui = {};

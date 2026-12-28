@@ -20,7 +20,7 @@ static inline void render_glyph_run_bitmap_raster_lower(const PaintGlyphRun* run
     float bitmap_scale = render_font_pixel_to_css(font_handle, &bitmap);
     int glyph_x = (int)lroundf(x + (float)bitmap.bearing_x * bitmap_scale); // INT_CAST_OK: glyph bitmap destination is an integer pixel coordinate.
     int glyph_y = (int)lroundf(baseline_y - (float)bitmap.bearing_y * bitmap_scale); // INT_CAST_OK: glyph bitmap destination is an integer pixel coordinate.
-    bool color = bitmap.pixel_mode == GLYPH_PIXEL_BGRA;
+    bool color = bitmap.pixel_mode == GLYPH_PIXEL_BGRA && !run->alpha_mask;
     RdtMatrix placement;
     const RdtMatrix* transform = run->has_transform ? &run->transform : nullptr;
     if (color) bitmap.bitmap_scale = bitmap_scale;

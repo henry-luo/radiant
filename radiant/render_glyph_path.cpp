@@ -187,6 +187,7 @@ bool render_visit_text_run_glyphs(const PaintGlyphRun* run, FontContext* font_co
 struct RenderTextOutlineContext {
     RdtPath* path;
     Arena* scratch;
+    bool* bitmap_only;
 };
 
 struct RenderOrientedUnit {
@@ -347,18 +348,23 @@ static bool render_text_outline_glyph(void* pointer, uint32_t codepoint,
     bool color_bitmap = false;
     bool ok = render_path_append_font_glyph(context->path, face, codepoint,
         x, baseline_y, 1.0f, context->scratch, &color_bitmap);
+    if (color_bitmap && context->bitmap_only) *context->bitmap_only = true;
     arena_reset(context->scratch);
     return ok && !color_bitmap;
 }
 
-RdtPath* render_path_create_text_run(const PaintGlyphRun* run, FontContext* font_context) {
+RdtPath* render_path_create_text_run(const PaintGlyphRun* run, FontContext* font_context, bool* bitmap_only) {
+    if (bitmap_only) *bitmap_only = false;
     RdtPath* path = rdt_path_new();
     Arena* scratch = mem_arena_create(mem_context_process(MEM_ROLE_RENDER), MEM_ROLE_RENDER, "render.text_run.outline");
-    RenderTextOutlineContext context = {path, scratch};
+    RenderTextOutlineContext context = {path, scratch, bitmap_only};
     auto oriented = [](void* pointer, FontHandle* face, uint32_t glyph, const RdtMatrix* matrix) {
         RenderTextOutlineContext* context = (RenderTextOutlineContext*)pointer;
         RenderGlyphPathWriter writer = {context->path, 0.0f, 0.0f, 1.0f, matrix};
         bool ok = font_visit_glyph_index_path(face, glyph, render_font_path_command, &writer, context->scratch);
+        // bitmap-only faces have ink but no outline for the shaped glyph index.
+        if (!ok && context->bitmap_only)
+            *context->bitmap_only = font_render_glyph_index(face, glyph, GLYPH_RENDER_NORMAL) != nullptr;
         arena_reset(context->scratch);
         return ok;
     };
@@ -430,8 +436,9 @@ void render_text_emphasis_place(const RenderTextEmphasis* emphasis,
     *mark_baseline = baseline_y + emphasis->baseline_offset;
 }
 
-RdtPath* render_path_create_paint_glyph_run(const PaintGlyphRun* run, FontContext* fonts) {
+RdtPath* render_path_create_paint_glyph_run(const PaintGlyphRun* run, FontContext* fonts, bool* bitmap_only) {
+    if (bitmap_only) *bitmap_only = false;
     if (!run) return nullptr;
     return run->glyph_ids && run->count > 0 ? render_path_create_glyph_run(run)
-        : render_path_create_text_run(run, fonts);
+        : render_path_create_text_run(run, fonts, bitmap_only);
 }

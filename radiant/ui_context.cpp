@@ -333,7 +333,9 @@ int UiContext::init(bool next_headless, float requested_device_scale) {
         // hidden-window path can block in LaunchServices before the test runner
         // ever reaches document loading.  Webview/native integration tests that
         // truly need a parent window can opt into the old behavior.
-        bool create_hidden_window = getenv("LAMBDA_HEADLESS_GLFW_WINDOW") != NULL;
+        // worker-side measurements inherit the host environment but own no platform window.
+        bool create_hidden_window = getenv("LAMBDA_HEADLESS_GLFW_WINDOW") != NULL &&
+            radiant_platform_is_window_thread();
         if (create_hidden_window) {
             if (!ui_context_enable_native_graphics(this)) return EXIT_FAILURE;
         } else {

@@ -1496,6 +1496,88 @@ static void textarea_offset_to_line_col(const char* text, int byte_offset, int* 
     *out_col = col;
 }
 
+struct TextareaPaint {
+    lam::Temp<char> initial_value;
+    lam::Temp<char> preedit;
+    TextControlDisplayText display;
+    FontBox font;
+    TextareaLineIterator lines;
+    Color color;
+    float line_height;
+    float baseline;
+};
+
+static void prepare_textarea_paint(TextareaPaint* out, UiContext* ui, DocState* state,
+        ViewBlock* block, float width) {
+    FormControlProp* form = block->form_storage();
+    uint32_t length = 0;
+    const char* value = form_control_get_value(state, block, &length);
+    if (!value) {
+        // before first focus only, the textarea's children supply the value.
+        out->initial_value.reset(tc_copy_initial_value(block->as_element(), &length));
+        value = out->initial_value.get();
+    }
+    TextControlDisplayText& display = out->display;
+    resolve_text_control_display_text(form, state, block, value, length, true, &display);
+    out->preedit.reset(display.preedit_display);
+    FontProp* prop = form_render_font(block, form, display.is_placeholder);
+    out->color = form_text_color(block, form, display.is_placeholder);
+    out->lines = editing_geometry_textarea_lines(ui, prop, display.text,
+        (uint32_t)display.text_len, width, &out->font);
+    out->line_height = (prop ? prop->font_size : 13.333f) * 1.4f;
+    const FontMetrics* metrics = out->lines.font ? font_get_metrics(out->lines.font) : nullptr;
+    float ascent = metrics ? metrics->hhea_ascender : 12.0f;
+    float descent = metrics ? -metrics->hhea_descender : 4.0f;
+    out->baseline = ascent + 0.5f * max(0.0f, out->line_height - ascent - descent);
+}
+
+bool render_paint_textarea_content(PaintList* paint, UiContext* ui, ViewBlock* block, Rect content) {
+    if (!block->bound) {
+        Rect local = editing_geometry_text_control_content_box(block);
+        content = {content.x + local.x, content.y + local.y, local.width, local.height};
+    }
+    if (content.width <= 0 || content.height <= 0) return true;
+    TextareaPaint field = {};
+    DocState* state = ui && ui->document ? (DocState*)ui->document->state : nullptr;
+    prepare_textarea_paint(&field, ui, state, block, content.width);
+    if (!field.lines.length) return true;
+    if (!field.lines.font) return false;
+
+    size_t mark = paint->size();
+    RdtPath* clip = render_path_create_rounded_rect(content, nullptr);
+    if (!clip) return false;
+    paint_push_clip(paint, clip, nullptr);
+    rdt_path_free(clip);
+    if (paint->size() == mark) return false;
+
+    FormControlProp* form = block->form_storage();
+    float top = content.y - form->scroll_y;
+    uint32_t start, end;
+    bool newline;
+    while (top < content.y + content.height &&
+            editing_geometry_next_textarea_line(&field.lines, &start, &end, &newline)) {
+        if (start != end && top + field.line_height > content.y) {
+            lam::Temp<char> line(mem_dup_n(field.lines.value + start, end - start, MEM_CAT_RENDER));
+            PaintGlyphRun run = {};
+            if (!render_text_init_glyph_run(&run, &field.font, field.color, line.get())) {
+                paint->rewind(mark);
+                return false;
+            }
+            run.x = content.x - form->scroll_x;
+            run.baseline_y = top + field.baseline;
+            run.direction = layout_text_used_direction(block) == CSS_VALUE_RTL
+                ? FONT_TEXT_RTL_PARAGRAPH : FONT_TEXT_LTR_PARAGRAPH;
+            if (!paint_owned_glyph_run(paint, &run, line)) {
+                paint->rewind(mark);
+                return false;
+            }
+        }
+        top += field.line_height;
+    }
+    paint_pop_clip(paint);
+    return true;
+}
+
 /**
  * Render a textarea control with multi-line text, caret, and placeholder.
  */
@@ -1508,39 +1590,24 @@ static void render_textarea(RasterRenderContext* rdcon, ViewBlock* block, FormCo
 
     paint_default_text_control_box(rdcon, block, &fc);
 
-    // Determine text content or placeholder. Only enter placeholder mode
-    // when an actual placeholder string is present — otherwise an empty
-    // textarea would be flagged as a placeholder and the caret-render
-    // path (guarded by !is_placeholder) would skip drawing the caret.
     DocState* state = fc.state;
-    uint32_t value_len;
-    const char* value_text = form_control_get_value(state, static_cast<View*>(block), &value_len);
-    lam::Temp<char> initial_value;
-    if (!value_text) {
-        // An unfocused textarea can paint before its live value is materialized.
-        initial_value.reset(tc_copy_initial_value(block->as_element(), &value_len));
-        value_text = initial_value.get();
-    }
-    TextControlDisplayText display;
-    resolve_text_control_display_text(form, state, static_cast<View*>(block),
-                                      value_text, value_len, true, &display);
+    Rect content = editing_geometry_text_control_content_box(block);
+    TextareaPaint field = {};
+    prepare_textarea_paint(&field, rdcon->ui_context, state, block, content.width);
+    TextControlDisplayText& display = field.display;
     const char* text = display.text;
     uint32_t preedit_start = display.preedit_start;
     uint32_t preedit_end = display.preedit_end;
     uint32_t preedit_caret_byte = display.preedit_caret_byte;
-    lam::Temp<char> preedit_display(display.preedit_display);
     bool has_preedit = display.has_preedit;
     bool is_placeholder = display.is_placeholder;
-    FontProp* render_font = form_render_font(block, form, is_placeholder);
-
-    // Compute internal metrics
-    Rect content = editing_geometry_text_control_content_box(block);
+    FontProp* render_font = field.lines.prop;
     float content_x = x + content.x * s;
     float content_y = y + content.y * s;
     float content_w = content.width * s;
     float content_h = content.height * s;
     float font_size_scaled = render_font ? render_font->font_size * s : 13.333f * s;
-    float line_height = font_size_scaled * 1.4f;
+    float line_height = field.line_height * s;
     if (content_w <= 0.0f || content_h <= 0.0f) return;
 
     // text, selection, IME and caret share the control's own transformed content clip.
@@ -1602,93 +1669,66 @@ static void render_textarea(RasterRenderContext* rdcon, ViewBlock* block, FormCo
     }
 
     // Render text lines
-    if (text && display.text_len && render_font) {
-        Color text_color = form_text_color(block, form, is_placeholder);
+    if (text && display.text_len && field.lines.font) {
+        Color text_color = field.color;
         Color selected_text_color = make_color(255, 255, 255);
         if (block->in_line && block->inl()->has_selection_color) {
             selected_text_color = block->inl()->selection_color;
         }
 
-        // Setup font
-        FontBox fbox = {0};
-        setup_font(rdcon->ui_context, &fbox, render_font);
-        if (font_box_handle(&fbox)) {
-            const FontMetrics* fm = font_get_metrics(font_box_handle(&fbox));
-            float font_raster_scale = ui_context_raster_scale(rdcon->ui_context);
-            float ascender = fm ? (fm->hhea_ascender * font_raster_scale) : 12.0f;
-            float descender = fm ? (-(fm->hhea_descender) * font_raster_scale) : 4.0f;
-            float text_lead_y = line_height - (ascender + descender);
-            if (text_lead_y < 0.0f) text_lead_y = 0.0f;
-            text_lead_y *= 0.5f;
+        Color saved_color = rdcon->color;
+        rdcon->color = text_color;
 
-            Color saved_color = rdcon->color;
-            rdcon->color = text_color;
-
-            float scroll_x_px = form ? form->scroll_x * s : 0.0f;
-            float scroll_y_px = form ? form->scroll_y * s : 0.0f;
-            float pen_y = content_y - scroll_y_px;
-            const char* line_start = text;
-            const char* text_end = text + display.text_len;
-
-            while (line_start < text_end && pen_y <= y + h) {
-                // find end of this logical line
-                const char* line_end = (const char*)memchr(line_start, '\n', text_end - line_start);
-                if (!line_end) line_end = text_end;
-                size_t line_byte_len = (size_t)(line_end - line_start);
-
-                // render this line's characters
-                float pen_x = content_x - scroll_x_px;
-                FormGlyphRun glyph_run;
-                form_glyph_run_init(&glyph_run, font_box_handle(&fbox), render_font,
-                                    line_start, line_byte_len, true);
-                FormGlyphStep glyph_step;
-                while (form_glyph_run_next(&glyph_run, &glyph_step)) {
-                    LoadedGlyph* glyph = glyph_step.glyph;
-                    if (!glyph) {
-                        pen_x += font_size_scaled * 0.5f;
-                        continue;
-                    }
-
-                    // soft wrap: if glyph exceeds content width, wrap to next visual line
-                    if (pen_x + glyph->advance_x > content_x + content_w && pen_x > content_x) {
-                        pen_y += line_height;
-                        pen_x = content_x - scroll_x_px;
-                        if (pen_y + line_height > y + h) break;
-                    }
-
-                    if (pen_y + line_height >= y && pen_x + glyph->advance_x >= content_x &&
-                        pen_x <= content_x + content_w) {
-                        ptrdiff_t glyph_byte_off = glyph_step.start - (const unsigned char*)text;
-                        bool selected_glyph = has_active_selection &&
-                            glyph_byte_off >= active_sel_start &&
-                            glyph_byte_off < active_sel_end;
-                        rdcon->color = selected_glyph ? selected_text_color : text_color;
-                        draw_glyph(rdcon, &glyph->bitmap,
-                                   lroundf(pen_x + glyph->bitmap.bearing_x),
-                                   lroundf(pen_y + text_lead_y + ascender -
-                                           glyph->bitmap.bearing_y));
-                    }
-                    pen_x += glyph->advance_x;
+        float scroll_x_px = form ? form->scroll_x * s : 0.0f;
+        float scroll_y_px = form ? form->scroll_y * s : 0.0f;
+        float pen_y = content_y - scroll_y_px;
+        uint32_t start, end;
+        bool newline;
+        while (pen_y <= y + h &&
+                editing_geometry_next_textarea_line(&field.lines, &start, &end, &newline)) {
+            // render this line's characters
+            float pen_x = content_x - scroll_x_px;
+            FormGlyphRun glyph_run;
+            form_glyph_run_init(&glyph_run, field.lines.font, render_font,
+                                text + start, end - start, true);
+            FormGlyphStep glyph_step;
+            while (form_glyph_run_next(&glyph_run, &glyph_step)) {
+                LoadedGlyph* glyph = glyph_step.glyph;
+                if (!glyph) {
+                    pen_x += font_size_scaled * 0.5f;
+                    continue;
                 }
 
-                pen_y += line_height;
-                // advance past the '\n'
-                line_start = line_end < text_end ? line_end + 1 : line_end;
+                if (pen_y + line_height >= y && pen_x + glyph->advance_x >= content_x &&
+                    pen_x <= content_x + content_w) {
+                    ptrdiff_t glyph_byte_off = glyph_step.start - (const unsigned char*)text;
+                    bool selected_glyph = has_active_selection &&
+                        glyph_byte_off >= active_sel_start &&
+                        glyph_byte_off < active_sel_end;
+                    rdcon->color = selected_glyph ? selected_text_color : text_color;
+                    draw_glyph(rdcon, &glyph->bitmap,
+                               lroundf(pen_x + glyph->bitmap.bearing_x),
+                               lroundf(pen_y + field.baseline * s -
+                                       glyph->bitmap.bearing_y));
+                }
+                pen_x += glyph->advance_x;
             }
 
-            rdcon->color = saved_color;
+            pen_y += line_height;
         }
+
+        rdcon->color = saved_color;
     }
 
     // The preedit can cross soft wraps, so underline each visual segment.
-    if (has_preedit && preedit_display && block->font && preedit_end > preedit_start) {
+    if (has_preedit && field.preedit && block->font && preedit_end > preedit_start) {
         Color underline = make_color(0x33, 0x33, 0x33, 0xCC);
         TextControlSelectionPaint paint = text_control_selection_paint(rdcon, block,
             underline, s, form ? form->scroll_x * s : 0.0f, form ? form->scroll_y * s : 0.0f);
         paint.underline = true;
         paint.underline_offset = block->fontp()->font_size - 2.0f;
         editing_geometry_text_control_for_each_selection_rect_for_value(rdcon->ui_context,
-            block, preedit_display.get(), (uint32_t)display.text_len, preedit_start,
+            block, field.preedit.get(), (uint32_t)display.text_len, preedit_start,
             preedit_end, paint_text_control_selection_rect, &paint);
     }
 

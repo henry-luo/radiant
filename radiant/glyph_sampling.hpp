@@ -45,7 +45,8 @@ static inline uint32_t glyph_sample_coverage_bilinear(const GlyphBitmap* bitmap,
         return glyph_sample_coverage_pixel(bitmap,
             (int)floorf(src_y + 0.5f), (int)floorf(src_x + 0.5f));
     }
-    if (bitmap->pixel_mode != GLYPH_PIXEL_GRAY && bitmap->pixel_mode != GLYPH_PIXEL_LCD) return 0;
+    if (bitmap->pixel_mode != GLYPH_PIXEL_GRAY && bitmap->pixel_mode != GLYPH_PIXEL_LCD &&
+            bitmap->pixel_mode != GLYPH_PIXEL_BGRA) return 0;
 
     int sx0 = (int)floorf(src_x);
     int sy0 = (int)floorf(src_y);
@@ -112,14 +113,17 @@ static inline void glyph_draw_coverage_bitmap(ImageSurface* surface, const Glyph
     }
 }
 
-static inline void glyph_draw_transformed_coverage_bitmap(ImageSurface* surface,
-                                                          const GlyphBitmap* bitmap,
-                                                          int x, int y, const Bound* clip,
-                                                          Color color, const RdtMatrix* transform,
-                                                          float surface_origin_x,
-                                                          float surface_origin_y,
-                                                          ClipShape** clip_shapes = nullptr,
-                                                          int clip_depth = 0) {
+static inline void glyph_blend_bgra_sample(uint8_t* dst, const GlyphBitmap* bitmap, float x, float y) {
+    GlyphColorSample sample = glyph_sample_bgra_bilinear(bitmap, x, y);
+    Color ink = {};
+    ink.r = sample.r; ink.g = sample.g; ink.b = sample.b; ink.a = sample.a;
+    glyph_blend_coverage_pixel(dst, ink, 255);
+}
+
+static inline void glyph_draw_transformed_bitmap(ImageSurface* surface,
+        const GlyphBitmap* bitmap, int x, int y, const Bound* clip, Color color,
+        bool color_glyph, const RdtMatrix* transform, float surface_origin_x,
+        float surface_origin_y, ClipShape** clip_shapes = nullptr, int clip_depth = 0) {
     if (!surface || !bitmap || !clip || !transform || color.a == 0) return;
 
     // CSS 3D planes paint with projective matrices: bound the glyph after the homogeneous divide,
@@ -172,6 +176,16 @@ static inline void glyph_draw_transformed_coverage_bitmap(ImageSurface* surface,
             }
             float local_src_x = src_abs_x - (float)x - 0.5f;
             float local_src_y = src_abs_y - (float)y - 0.5f;
+            if (bitmap->pixel_mode == GLYPH_PIXEL_BGRA &&
+                (local_src_x < -0.5f || local_src_y < -0.5f ||
+                 local_src_x >= bitmap->width - 0.5f || local_src_y >= bitmap->height - 0.5f)) continue;
+            int local_x = (int)((float)dst_x - surface_origin_x); // INT_CAST_OK: destination pixel index
+            uint8_t* p = row_pixels + local_x * 4;
+            // oriented color glyphs carry their entire placement in the transform.
+            if (color_glyph) {
+                glyph_blend_bgra_sample(p, bitmap, local_src_x, local_src_y);
+                continue;
+            }
             uint32_t intensity;
             if (minifying) {
                 // a destination pixel covers the whole source footprint, including transparent edges.
@@ -187,8 +201,6 @@ static inline void glyph_draw_transformed_coverage_bitmap(ImageSurface* surface,
             } else intensity = glyph_sample_coverage_bilinear(bitmap, local_src_y, local_src_x);
             if (intensity == 0) continue;
 
-            int local_x = (int)((float)dst_x - surface_origin_x);
-            uint8_t* p = row_pixels + local_x * 4;
             glyph_blend_coverage_pixel(p, color, intensity);
         }
     }
@@ -221,23 +233,7 @@ static inline void glyph_draw_color_bgra_bitmap(ImageSurface* surface, const Gly
 
         for (int dx = row_left - x; dx < row_right - x; dx++) {
             float src_x = dx * inv_scale;
-            GlyphColorSample sample = glyph_sample_bgra_bilinear(bitmap, src_x, src_y);
-
-            if (sample.a > 0) {
-                uint8_t* dst = (uint8_t*)(row_pixels + (x + dx) * 4);
-                if (sample.a == 255) {
-                    dst[0] = sample.r;
-                    dst[1] = sample.g;
-                    dst[2] = sample.b;
-                    dst[3] = 255;
-                } else {
-                    uint32_t inv_alpha = 255 - sample.a;
-                    dst[0] = (dst[0] * inv_alpha + sample.r * sample.a) / 255;
-                    dst[1] = (dst[1] * inv_alpha + sample.g * sample.a) / 255;
-                    dst[2] = (dst[2] * inv_alpha + sample.b * sample.a) / 255;
-                    dst[3] = 255;
-                }
-            }
+            glyph_blend_bgra_sample(row_pixels + (x + dx) * 4, bitmap, src_x, src_y);
         }
     }
 }

@@ -246,8 +246,14 @@ static bool render_walk_block_paint_self(RenderPaintBlockDriver* ctx, ViewBlock*
         return false;
     }
 
-    if ((render_media_image_surface(block) || render_media_image_alternative(block)) && backend->render_image) {
+    bool textarea = form_control_is_textarea(block->form_storage());
+    if ((textarea || render_media_image_surface(block) || render_media_image_alternative(block)) && backend->render_image) {
         backend->render_image(backend->ctx, block, state->x, state->y, &state->font, state->color);
+        if (textarea) {
+            // the child text is only the initial value, even when the live value is empty.
+            p->stop_after_self = true;
+            return false;
+        }
     }
 
     if (block->embed && block->embedp()->webview &&

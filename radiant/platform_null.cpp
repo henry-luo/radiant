@@ -12,6 +12,7 @@
 #include "platform.hpp"
 #include <stddef.h>
 
+bool radiant_platform_is_window_thread() { return false; }
 bool radiant_platform_init(bool) { return false; }
 double radiant_platform_time(void) { return 0.0; }
 void radiant_platform_poll_events(void) {}

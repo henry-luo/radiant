@@ -409,7 +409,7 @@ void tc_set_value(DomElement* elem, const char* new_val, size_t new_len) {
 
 void tc_set_selection_range(DomElement* elem,
                             uint32_t start, uint32_t end,
-                            uint8_t dir) {
+                            uint8_t dir, uint32_t wrap_end) {
     tc_ensure_init(elem);
     FormControlProp* f = tc_get_or_create_form(elem);
     DocState* state = f->state_ref ? f->state_ref : (elem && elem->doc ? (DocState*)elem->doc->state : nullptr);
@@ -423,6 +423,13 @@ void tc_set_selection_range(DomElement* elem,
     f->selection_start = start;
     f->selection_end = end;
     f->selection_direction = dir;
+    f->pending_wrap_end = 0;
+    if (f->caret_wrap_end != wrap_end) {
+        // crossing a wrap may change only the visual caret, without selectionchange.
+        f->caret_wrap_end = wrap_end;
+        f->caret_scroll_pending = 1;
+        doc_state_request_repaint(state);
+    }
     // single publish — see tc_set_value (ESO22)
     if (state) {
         state_store_set_text_control_selection(state, elem,

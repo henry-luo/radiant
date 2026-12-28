@@ -2228,13 +2228,15 @@ bool render_paint_text_shadows(PaintList* paint, UiContext* ui,
         colored.owned_text = nullptr; colored.color = shadow->color;
         colored.x += shadow->offset_x; colored.baseline_y += shadow->offset_y;
         bool bitmap_glyphs = shadow->blur_radius > 0.0f;
+        // a sharp shadow still needs the shaped alpha mask when a face has no vector ink.
+        RdtPath* path = bitmap_glyphs ? nullptr :
+            render_path_create_paint_glyph_run(&colored, ui ? ui->font_ctx.get() : nullptr, &bitmap_glyphs);
+        if (!bitmap_glyphs && !path) { success = false; return; }
+        colored.alpha_mask = true;
         const FontBox* source_font = paint_glyph_run_font(run);
         bool has_emphasis = source_font && source_font->style && source_font->style->text_emphasis_enabled;
         bool capture = bitmap_glyphs || ((decoration || has_emphasis) && shadow->color.a != 255);
         if (capture) colored.color.a = 255;
-        RdtPath* path = bitmap_glyphs ? nullptr :
-            render_path_create_paint_glyph_run(&colored, ui ? ui->font_ctx.get() : nullptr);
-        if (!bitmap_glyphs && !path) { success = false; return; }
         auto record_layer = [&]() {
         auto geometry = [&](PaintList* list) {
             auto lines = [&](bool before) {

@@ -262,19 +262,15 @@ bool render_media_paint_svg_image(PaintList* paint, ImageSurface* image, Rect re
 
 bool render_media_paint_image_content(PaintList* paint, UiContext* ui, ViewBlock* view,
                                      const Rect* content_rect, const FontBox* font, Color color) {
-    ImageSurface* image = render_media_image_surface(view);
     if (!paint || !content_rect) return false;
+    if (view && form_control_is_textarea(view->form_storage())) {
+        return render_paint_textarea_content(paint, ui, view, *content_rect);
+    }
+    ImageSurface* image = render_media_image_surface(view);
     if (!image) {
         PaintGlyphRun run = {};
         lam::Temp<char> content(render_media_alternative_glyph_run(view, *content_rect, font, color, &run));
-        if (!content.get()) return false;
-        // a deferred command must own the normalized label across alt-only mutations.
-        run.owned_text = lam::own(content.get());
-        size_t count = paint->size();
-        paint_glyph_run(paint, &run);
-        if (paint->size() != count + 1) return false;
-        content.release();
-        return true;
+        return paint_owned_glyph_run(paint, &run, content);
     }
     // Decode before the owned paint snapshot; effect replay cannot load a later borrow.
     PaintImageBox box = {};

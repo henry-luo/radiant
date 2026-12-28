@@ -1080,6 +1080,17 @@ void paint_glyph_run(PaintList* pl, const PaintGlyphRun* glyph_run) {
     }
 }
 
+bool paint_owned_glyph_run(PaintList* paint, PaintGlyphRun* run, lam::Temp<char>& text) {
+    if (!text.get()) return false;
+    // retain the recorded label across value changes and delayed lowering.
+    run->owned_text = lam::own(text.get());
+    size_t count = paint->size();
+    paint_glyph_run(paint, run);
+    if (paint->size() != count + 1) return false;
+    text.release();
+    return true;
+}
+
 void paint_begin_semantic_group(PaintList* pl, const RenderSemanticGroup* group) {
     if (!group) return;
     PaintCmd* cmd = paint_alloc_cmd(pl, PAINT_BEGIN_SEMANTIC_GROUP);
@@ -1735,6 +1746,12 @@ static void paint_svg_append_gradient_stops(StrBuf* out,
     }
 }
 
+// rounding a fitted dash gap accumulates error on every repeat. Keep compact
+// hundredths when exact and otherwise round-trip the original float.
+static void paint_svg_append_dash_length(StrBuf* out, float length) {
+    strbuf_append_format(out, roundf(length * 100.0f) / 100.0f == length ? "%.2f" : "%.9g", length);
+}
+
 static void paint_svg_append_stroke_attributes(StrBuf* out, float width,
     RdtStrokeCap cap, RdtStrokeJoin join, const float* dashes, int dash_count,
     float dash_phase, float miter_limit = 4.0f) {
@@ -1746,10 +1763,14 @@ static void paint_svg_append_stroke_attributes(StrBuf* out, float width,
         strbuf_append_str(out, " stroke-dasharray=\"");
         for (int i = 0; i < dash_count; i++) {
             if (i > 0) strbuf_append_char(out, ' ');
-            strbuf_append_format(out, "%.2f", dashes[i]);
+            paint_svg_append_dash_length(out, dashes[i]);
         }
         strbuf_append_char(out, '"');
-        if (dash_phase != 0.0f) strbuf_append_format(out, " stroke-dashoffset=\"%.2f\"", dash_phase);
+        if (dash_phase != 0.0f) {
+            strbuf_append_str(out, " stroke-dashoffset=\"");
+            paint_svg_append_dash_length(out, dash_phase);
+            strbuf_append_char(out, '"');
+        }
     }
 }
 

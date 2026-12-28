@@ -4055,6 +4055,9 @@ struct FormControlProp {
     float    scroll_x;
     float    scroll_y;
     float    caret_blink_t;
+    // a soft wrap has two visual positions for one byte offset. Zero means downstream.
+    uint32_t caret_wrap_end;
+    uint32_t pending_wrap_end; // carried through the byte-only navigation and hit-test APIs
     uint8_t  caret_on : 1;
     uint8_t  caret_scroll_pending : 1; // edits/navigation reveal once; repainting preserves manual scrolling.
 

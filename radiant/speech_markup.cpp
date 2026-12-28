@@ -19,6 +19,7 @@ static const uint32_t SPEECH_TEXT_LIMIT = 32768;   // plain-text code points per
 static const int SPEECH_MARKUP_DEPTH = 16;
 
 static bool text_fail(SpeechText* t, const char* message) {
+    if (t->error[0]) return false; // preserve the decoder's reason across markup emission
     snprintf(t->error, sizeof(t->error), "speak markup: %s", message);
     return false;
 }
@@ -48,18 +49,21 @@ static bool emit(SpeechText* t, const char* bytes, size_t n, uint32_t char_index
 static bool emit_markup(SpeechText* t, const char* ascii) {
     return emit(t, ascii, strlen(ascii), SPEECH_NO_CHAR);
 }
-// text content: each code point becomes one plain-text character.
-static bool emit_text(SpeechText* t, const char* utf8, size_t n, bool escape) {
+enum SpeechContent { PLAIN_TEXT, SSML_TEXT, SSML_ATTRIBUTE };
+
+// decode before escaping so each emitted UTF-16 unit retains its source index.
+static bool emit_text(SpeechText* t, const char* utf8, size_t n, SpeechContent kind) {
+    bool spoken = kind != SSML_ATTRIBUTE;
     for (size_t i = 0; i < n;) {
         uint32_t cp = 0;
         int used = utf8_decode(utf8 + i, n - i, &cp);
         if (used <= 0) return text_fail(t, "text is not valid UTF-8");
-        if (t->chars >= SPEECH_TEXT_LIMIT) return text_fail(t, "utterance is longer than 32768 characters");
-        const char* entity = !escape ? nullptr : cp == '&' ? "&amp;" : cp == '<' ? "&lt;" : cp == '>' ? "&gt;"
+        if (spoken && t->chars >= SPEECH_TEXT_LIMIT) return text_fail(t, "utterance is longer than 32768 characters");
+        const char* entity = kind == PLAIN_TEXT ? nullptr : cp == '&' ? "&amp;" : cp == '<' ? "&lt;" : cp == '>' ? "&gt;"
             : cp == '"' ? "&quot;" : cp == '\'' ? "&apos;" : nullptr;
-        bool ok = entity ? emit(t, entity, strlen(entity), t->chars) : emit(t, utf8 + i, (size_t)used, t->chars);
-        if (!ok) return text_fail(t, "out of memory");
-        t->chars++;
+        if (!emit(t, entity ? entity : utf8 + i, entity ? strlen(entity) : (size_t)used,
+                  spoken ? t->chars : SPEECH_NO_CHAR)) return text_fail(t, "out of memory");
+        if (spoken) t->chars++;
         i += (size_t)used;
     }
     return true;
@@ -67,12 +71,7 @@ static bool emit_text(SpeechText* t, const char* utf8, size_t n, bool escape) {
 // attribute values are escaped too; they never count as spoken characters.
 static bool emit_attr(SpeechText* t, const char* name, const char* value) {
     if (!emit_markup(t, " ") || !emit_markup(t, name) || !emit_markup(t, "=\"")) return false;
-    for (const char* p = value; *p; p++) {
-        const char* entity = *p == '&' ? "&amp;" : *p == '<' ? "&lt;" : *p == '"' ? "&quot;" : nullptr;
-        char one[2] = {*p, 0};
-        if (!emit(t, entity ? entity : one, entity ? strlen(entity) : 1, SPEECH_NO_CHAR)) return false;
-    }
-    return emit_markup(t, "\"");
+    return emit_text(t, value, strlen(value), SSML_ATTRIBUTE) && emit_markup(t, "\"");
 }
 
 static bool speech_text_begin(SpeechText* out, bool ssml) {
@@ -85,7 +84,7 @@ static bool speech_text_begin(SpeechText* out, bool ssml) {
 bool speech_text_from_string(const char* utf8, size_t length, SpeechText* out) {
     if (!speech_text_begin(out, false)) return false;
     if (!utf8 || !length) return text_fail(out, "utterance text is empty");
-    return emit_text(out, utf8, length, false);
+    return emit_text(out, utf8, length, PLAIN_TEXT);
 }
 
 // ---------------------------------------------------------------- markup
@@ -173,7 +172,7 @@ static bool translate_children(SpeechText* t, const ElementReader& el, const Ele
                 snprintf(message, sizeof(message), "<%s> takes no content", spec->tag);
                 return text_fail(t, message);
             }
-            if (s && !emit_text(t, s->chars, s->len, true)) return false;
+            if (s && !emit_text(t, s->chars, s->len, SSML_TEXT)) return false;
         } else if (child.isElement()) {
             if (spec->empty || spec->text_only) {
                 snprintf(message, sizeof(message), "<%s> takes %s", spec->tag, spec->empty ? "no content" : "text only");

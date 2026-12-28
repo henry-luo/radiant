@@ -1,5 +1,26 @@
 #include "test_native_provider.hpp"
 #include "radiant/speech_event_host.hpp"
+#include "radiant/speech.hpp"
+#include "test_native_input_document.hpp"
+#include "lambda/io/mark_builder.hpp"
+
+TEST(RadiantSpeechMarkup, UnicodeAttributesStayOutsideSpokenRanges) {
+    NativeInputDocument doc;
+    MarkBuilder builder(doc.input);
+    Item sub = builder.element("sub").attr("alias", "常🎨&<\"").text("长").final();
+    Item utterance = builder.element("speak").child(sub).text("尾").final();
+    SpeechText text = {};
+    ASSERT_TRUE(speech_text_from_markup(utterance, &text)) << text.error;
+    EXPECT_STREQ(text.text->str, "<speak><sub alias=\"常🎨&amp;&lt;&quot;\">长</sub>尾</speak>");
+    EXPECT_EQ(text.chars, 2u);
+    // the supplementary character occupies two engine units in the alias.
+    uint32_t first = strlen("<speak><sub alias=\"") + 3 + strlen("&amp;&lt;&quot;\">");
+    ASSERT_EQ(text.units, first + strlen("x</sub>y</speak>"));
+    for (uint32_t i = 0; i < first; i++) EXPECT_EQ(text.char_of[i], SPEECH_NO_CHAR);
+    EXPECT_EQ(text.char_of[first], 0u);
+    EXPECT_EQ(text.char_of[first + strlen("x</sub>")], 1u);
+    speech_text_release(&text);
+}
 
 static DomElement* observed_target;
 static uint64_t observed_token;

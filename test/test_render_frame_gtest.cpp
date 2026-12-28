@@ -6,6 +6,7 @@
 #include "lib/memtrack.h"
 #include "lib/file.h"
 #include "lambda/io/image_io.h"
+#include <stdlib.h>
 
 class RenderFrameTest : public ::testing::Test {
 protected:
@@ -195,6 +196,72 @@ TEST_F(RenderFrameTest, SvgMixedColorBorderRetainsFourDashedStrokes) {
     unsigned dashes = 0;
     for (const char* p = svg.get(); (p = strstr(p, "stroke-dasharray=")); p++) dashes++;
     EXPECT_EQ(dashes, 4u);
+}
+
+TEST_F(RenderFrameTest, VerticalGlyphShadowsKeepContextualRuns) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><meta charset='utf-8'><body style='margin:0'>"
+        "<section style='font:22px/1.65 serif;letter-spacing:0.3px;text-align:justify;"
+        "width:420px;writing-mode:vertical-rl;height:340px;"
+        "text-shadow:1px 1px red,2px 3px 4px blue'>שלום مرحبا</section>", 512, 384));
+    EXPECT_EQ(render(), 0);
+}
+
+#ifdef __APPLE__
+TEST_F(RenderFrameTest, VerticalColorGlyphShadowUsesTransformedAlpha) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><meta charset='utf-8'><body style='margin:0;background:white'>"
+        "<section style='font:22px/1.65 serif;width:160px;writing-mode:vertical-rl;height:120px;"
+        "text-shadow:-48px 0 red'>👩🏽‍🎨</section>"));
+    ASSERT_EQ(render(), 0);
+    // put the shadow outside the foreground so a missing layer cannot pass.
+    bool shadow = false, foreground = false;
+    for (unsigned row = 0; row < 40; row++) {
+        const uint8_t* pixel = (const uint8_t*)ui->surface->pixels + row * ui->surface->pitch;
+        for (unsigned col = 0; col < 160; col++, pixel += 4) {
+            if (col >= 70 && col < 115 && pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80) shadow = true;
+            if (col >= 120 && pixel[1] < 200) foreground = true;
+        }
+    }
+    EXPECT_TRUE(shadow);
+    EXPECT_TRUE(foreground);
+}
+#endif
+
+TEST_F(RenderFrameTest, CollapsedTablePreservesFractionalDashPeriod) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0;background:white'>"
+        "<table style='border-collapse:collapse;margin:24px'><tr><td style='width:144px;"
+        "height:56px;border:5px dashed red;border-bottom-color:blue'></td></tr></table>", 512, 384));
+    lam::Temp<char> svg(render_view_tree_to_svg(ui, doc->view_tree->root, 512, 384));
+    ASSERT_NE(svg.get(), nullptr);
+    const char prefix[] = "stroke-dasharray=\"";
+    const char* value = strstr(svg.get(), prefix);
+    ASSERT_NE(value, nullptr);
+    char* gap = nullptr;
+    float dash = strtof(value + sizeof(prefix) - 1, &gap);
+    // ten dashes and nine gaps must cover the full edge without accumulating drift.
+    EXPECT_FLOAT_EQ(10.0f * dash + 9.0f * strtof(gap, nullptr), 151.0f);
+}
+
+TEST_F(RenderFrameTest, TextareaExportsInitialLiveAndClearedValues) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><textarea id='field' placeholder='hint' "
+        "style='width:180px;height:65px;font:16px monospace'>First &amp; second\nAnother line</textarea>",
+        300, 150));
+    DomElement* field = dom_find_element_by_id(doc->root, "field");
+    ASSERT_NE(field, nullptr);
+    lam::Temp<char> svg(render_view_tree_to_svg(ui, doc->view_tree->root, 300, 150));
+    ASSERT_NE(svg.get(), nullptr);
+    EXPECT_NE(strstr(svg.get(), "First &amp; second"), nullptr);
+    EXPECT_NE(strstr(svg.get(), "Another line"), nullptr);
+    tc_set_value(field, "edited", 6);
+    svg.reset(render_view_tree_to_svg(ui, doc->view_tree->root, 300, 150));
+    ASSERT_NE(svg.get(), nullptr);
+    EXPECT_NE(strstr(svg.get(), "edited"), nullptr);
+    EXPECT_EQ(strstr(svg.get(), "First"), nullptr);
+    tc_set_value(field, "", 0);
+    svg.reset(render_view_tree_to_svg(ui, doc->view_tree->root, 300, 150));
+    ASSERT_NE(svg.get(), nullptr);
+    EXPECT_NE(strstr(svg.get(), "hint"), nullptr);
+    EXPECT_EQ(strstr(svg.get(), "edited"), nullptr);
+    EXPECT_EQ(strstr(svg.get(), "First"), nullptr);
 }
 
 TEST_F(RenderFrameTest, AutoPngRestoresRootClipBetweenSvgExports) {

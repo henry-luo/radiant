@@ -171,7 +171,8 @@ void tc_set_value(DomElement* elem, const char* new_val, size_t new_len) {
 }
 
 void tc_set_selection_range(DomElement* elem, uint32_t start, uint32_t end,
-                            uint8_t dir) {
+                            uint8_t dir, uint32_t wrap_end) {
+    (void)wrap_end;
     (void)elem;
     (void)start;
     (void)end;
