@@ -1,4 +1,5 @@
 #include "layout_ruby.hpp"
+#include "layout_bidi.hpp"
 #include "tagged.hpp"
 #include <float.h>
 
@@ -82,6 +83,7 @@ struct LayoutRubySegment {
     int line_number;
     bool placed;
     float width;
+    float visual_start;
     float group_width[2];
     float remaining_width[2];
     float prefix_width;
@@ -1141,14 +1143,23 @@ static void ruby_measure_used_level(LayoutRubyLevel* level) {
 
 // CSS Position 3 §3.5.3: the static inline cursor participates in alignment
 // without becoming a base, consuming width or changing annotation pairing.
-static void ruby_align_static_cursors(ViewSpan* ruby, LayoutRubyModel* model, float offset) {
+static void ruby_align_static_cursors(LayoutContext* context, ViewSpan* ruby, LayoutRubyModel* model, float offset) {
     int source = 0;
     for (LayoutRubySegment* segment = model->first; segment; segment = segment->next) {
         LayoutRubyLevel* base = &segment->base;
         float natural = 0.0f;
         for (LayoutRubyBox* box = base->first; box; box = box->next) natural += box->natural_width;
+        bool align_start = ruby_box_alignment(base->first, base->element ? base->element : ruby) == CSS_VALUE_START;
+        if (context->block.direction == CSS_VALUE_RTL) {
+            float inset = natural > 0.0f ? base->first->spacing.trailing :
+                align_start ? segment->width : segment->width * 0.5f;
+            bidi_place_ruby_static_positions(context, ruby, model->nodes + source, segment->source_end - source,
+                segment->visual_start, segment->width, natural, inset);
+            source = segment->source_end;
+            continue;
+        }
         float cursor = offset;
-        if (natural == 0.0f && ruby_box_alignment(base->first, base->element ? base->element : ruby) != CSS_VALUE_START)
+        if (natural == 0.0f && !align_start)
             cursor += segment->width * 0.5f;
         offset += segment->width - natural;
         LayoutRubyBox* unit = base->first;
@@ -1183,6 +1194,13 @@ static void ruby_align_static_cursors(ViewSpan* ruby, LayoutRubyModel* model, fl
             }
             layout_walk_view_tree(node, visit, [](View*, int) {}, false, 0, false, node->next());
         }
+    }
+    if (model->last && source < model->node_count) {
+        // a cursor following the final reading starts an empty trailing segment.
+        float edge = model->last->visual_start;
+        if (layout_text_used_direction(ruby) != CSS_VALUE_RTL) edge += model->last->width;
+        bidi_place_ruby_static_positions(context, ruby, model->nodes + source, model->node_count - source,
+            edge, 0.0f, 0.0f, 0.0f);
     }
 }
 
@@ -1476,6 +1494,16 @@ static void ruby_place_annotation_levels(LayoutContext* context, ViewSpan* ruby,
         baseline, line_height, base, over, under);
 }
 
+static void ruby_record_base_gap(LayoutContext* context, DomNode* before, float start, float width) {
+    auto* gap = (LayoutRubyBaseGap*)arena_calloc(context->pass_arena, sizeof(LayoutRubyBaseGap));
+    if (!gap) { log_error("ruby bidi: cannot retain a base boundary"); return; }
+    gap->before = lam::up(before);
+    gap->start = start;
+    gap->width = width;
+    gap->next = context->line.ruby_base_gaps;
+    context->line.ruby_base_gaps = lam::up(gap);
+}
+
 static void ruby_record_anonymous_base_gaps(LayoutContext* context, LayoutRubySegment* segment, float start) {
     if (!segment->annotations || segment->base.element) return;
     // CSS Ruby §2.3.2: the DOM walk has no node for an implicit empty base.
@@ -1491,13 +1519,7 @@ static void ruby_record_anonymous_base_gaps(LayoutContext* context, LayoutRubySe
                 DomNode* before = base ? base->nodes[0] : level->element;
                 if (!before && level->first) before = level->first->nodes[0];
                 if (!before) return;
-                auto* gap = (LayoutRubyBaseGap*)arena_calloc(context->pass_arena, sizeof(LayoutRubyBaseGap));
-                if (!gap) { log_error("ruby bidi: cannot retain an empty base range"); return; }
-                gap->before = lam::up(before);
-                gap->start = cursor;
-                gap->width = width;
-                gap->next = context->line.ruby_base_gaps;
-                context->line.ruby_base_gaps = lam::up(gap);
+                ruby_record_base_gap(context, before, cursor, width);
             }
             cursor += width;
         }
@@ -1509,15 +1531,16 @@ static void ruby_record_anonymous_base_gaps(LayoutContext* context, LayoutRubySe
 }
 
 static bool ruby_place_segment(LayoutContext* context, ViewSpan* ruby, LayoutRubySegment* segment,
-        float start, Rect empty_base, const Linebox* base_line, float baseline, float line_height,
+        float start, float visual_start, Rect empty_base, const Linebox* base_line, float baseline, float line_height,
         bool finish_annotations = true) {
+    segment->visual_start = visual_start;
     ruby_place_level(segment, &segment->base, ruby, start);
     if (ruby->display.inner == CSS_VALUE_RUBY)
         ruby_record_anonymous_base_gaps(context, segment, start);
     bool has_base = false;
     Rect base = ruby_base_level_bounds(ruby, &segment->base, empty_base, &has_base);
     for (LayoutRubyLevel* level = segment->annotations; level; level = level->next)
-        ruby_place_level(segment, level, ruby, start);
+        ruby_place_level(segment, level, ruby, visual_start);
     if (finish_annotations)
         ruby_place_annotation_levels(context, ruby, segment, base, base_line, baseline, line_height);
     return has_base;
@@ -1949,7 +1972,7 @@ static bool ruby_finish_segment_flow(LayoutContext* context, ViewSpan* ruby,
     float end_overhang = !source_fragments && segment == model->last
         ? ruby_edge_overhang(context, ruby, segment, origin, false, 0.0f, false,
             model->run ? model->run->last.get() : nullptr) : 0.0f;
-    ruby_place_segment(context, ruby, segment, start - overhang, {}, &base_line, baseline, height,
+    ruby_place_segment(context, ruby, segment, start - overhang, start - overhang, {}, &base_line, baseline, height,
         !segment->flow_source);
     context->line.advance_x = start - overhang + segment->width - end_overhang;
     if (model->run)
@@ -2611,19 +2634,32 @@ static void ruby_layout_children(LayoutContext* context, ViewSpan* ruby, LayoutR
     float end_overhang = ruby_edge_overhang(context, ruby, model.last, origin, false,
         0.0f, false, run ? run->last.get() : nullptr);
     float cursor = start - overhang;
+    // CSS Ruby §3.5 orders segments by the container direction. The bidi
+    // pass moves bases, while readings keep their own formatting context.
+    bool reverse_segments = inline_root && !fragmented_base && model.first != model.last &&
+        layout_text_used_direction(ruby) == CSS_VALUE_RTL;
+    float visual_end = cursor;
+    if (reverse_segments)
+        for (auto* segment = model.first; segment; segment = segment->next)
+            visual_end += segment->width;
     bool has_base = false;
     for (LayoutRubySegment* segment = model.first; segment; segment = segment->next) {
+        if (reverse_segments) {
+            visual_end -= segment->width;
+            if (segment != model.first)
+                ruby_record_base_gap(context, model.nodes[segment->source_start], cursor, 0.0f);
+        }
         Rect empty_base = {cursor, base_top, segment->width, max(base_height, font_height)};
-        has_base |= ruby_place_segment(context, ruby, segment, cursor, empty_base,
+        has_base |= ruby_place_segment(context, ruby, segment, cursor, reverse_segments ? visual_end : cursor, empty_base,
             &base_line, base_baseline, base_line_height);
         cursor += segment->width;
     }
     float advance = cursor - start - end_overhang;
     // an anonymous run shares its parent with other inlines. Scan only the model's sources.
-    if (!fragmented_base && context->block.direction == CSS_VALUE_LTR &&
+    if (!fragmented_base &&
             layout_element_writing_mode(ruby) == WM_HORIZONTAL_TB &&
             (run || (inline_root && inline_span_has_out_of_flow_descendant(ruby))))
-        ruby_align_static_cursors(ruby, &model, -overhang);
+        ruby_align_static_cursors(context, ruby, &model, -overhang);
     context->line.advance_x += advance - natural_advance;
     if (ext) {
         ext->has_empty_ruby_base = !has_base;

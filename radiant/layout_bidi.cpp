@@ -16,6 +16,7 @@
 typedef struct BidiCharFragment {
     ViewText* text;
     View* atomic_view;
+    const BidiParagraphSourceLevel* source_level;
     TextRect* rect;
     int rect_slot;
     int logical_index;
@@ -60,6 +61,7 @@ typedef struct BidiSpanInfo {
 
 typedef struct BidiLineCounts {
     DomNode* source_anchor;
+    View* forced_break;
     size_t source_byte;
     int chars;
     int rects;
@@ -71,6 +73,7 @@ typedef struct BidiLineCounts {
     bool has_bidi_layout_feature;
     bool has_css_scope_controls;
     bool has_atomic_inline;
+    bool has_reversed_edges;
 } BidiLineCounts;
 
 static bool bidi_element_has_layout_feature(DomElement* element) {
@@ -176,6 +179,7 @@ static ViewBlock* bidi_static_inline_candidate(View* view, int line_number) {
     ViewBlock* block = lam::view_as_block(view);
     return block && block->position &&
         block->positionp()->static_inline_bidi_candidate &&
+        !block->positionp()->static_inline_bidi_placed &&
         block->inline_line_number == line_number ? block : nullptr;
 }
 
@@ -266,6 +270,8 @@ static void bidi_count_views(LayoutContext* lycon, View* view, int line_number, 
             return false;
         }
         if (current->view_type == RDT_VIEW_NONE) return false;
+        if (current->view_type == RDT_VIEW_BR && current->inline_line_number == line_number &&
+                !layout_ruby_annotation_content(current)) counts->forced_break = current;
         if (layout_view_is_out_of_flow(current)) {
             if (bidi_static_inline_candidate(current, line_number)) {
                 counts->chars++;
@@ -334,11 +340,12 @@ static void bidi_count_views(LayoutContext* lycon, View* view, int line_number, 
             }
             // even plain LTR text in an RTL block needs visual placement when
             // the provisional leading edge differs from the visual one.
-            if (!counts->has_bidi_layout_feature && direction != lycon->block.direction &&
-                    view_inline_edge_style(span) &&
+            if (used_direction != lycon->block.direction && view_inline_edge_style(span) &&
                     layout_inline_span_edge_extent(span, false, true, true) !=
-                    layout_inline_span_edge_extent(span, false, false, true))
+                    layout_inline_span_edge_extent(span, false, false, true)) {
+                counts->has_reversed_edges = true;
                 counts->has_bidi_layout_feature = true;
+            }
             counts->spans++;
             if (!combines && layout_inline_span_isolate(span)) {
                 // CSS Writing Modes: an isolate participates in the parent
@@ -432,8 +439,8 @@ static void bidi_append_controls(BidiCharFragment* chars, int* cursor,
     }
 }
 
-static float bidi_char_raw_width(LayoutContext* lycon, ViewText* text,
-                                 uint32_t codepoint, bool use_fallback_metrics) {
+float bidi_char_raw_width(LayoutContext* lycon, ViewText* text,
+                          uint32_t codepoint, bool use_fallback_metrics) {
     if (!lycon || !text || text_codepoint_has_zero_advance(codepoint) ||
         !text->font) {
         return 0.0f;
@@ -499,8 +506,10 @@ static void bidi_fill_views(LayoutContext* lycon, View* view, int line_number, i
             continue;
         }
         if (LayoutRubyBaseGap* gap = bidi_ruby_gap_before(lycon, current, source_scope)) {
-            // the empty base is a neutral inline with an advance, but no DOM or paint owner.
-            BidiCharFragment* empty = bidi_append_atomic_fragment(chars, char_cursor, nullptr, 0xFFFC, gap->width);
+            // an empty base is neutral. A segment boundary has no width
+            // and prevents a directional run from crossing into the next base.
+            uint32_t cp = gap->width ? 0xFFFC : bidi_marker_representative_codepoint(direction);
+            BidiCharFragment* empty = bidi_append_atomic_fragment(chars, char_cursor, nullptr, cp, gap->width);
             empty->atomic_flow_x = gap->start;
         }
         if (layout_ruby_annotation_outside_scope(current, source_scope)) continue;
@@ -597,9 +606,8 @@ static void bidi_fill_views(LayoutContext* lycon, View* view, int line_number, i
             bool rtl = layout_inherited_direction_is_rtl(span_info->span->first_placed_child());
             bool owns_start = layout_inline_span_owns_fragment_edge(span, line_number, false);
             bool owns_end = layout_inline_span_owns_fragment_edge(span, line_number, true);
-            // layout_inline advances in the block's direction before isolate reordering.
             span_info->provisional_start_edge = !owns_start ? 0.0f :
-                lycon->block.direction == CSS_VALUE_RTL ? span_info->right_edge : span_info->left_edge;
+                rtl ? span_info->right_edge : span_info->left_edge;
             // CSS Break §5.4 slices inline decorations at source boundaries, including RTL continuations.
             if (!(rtl ? owns_end : owns_start)) span_info->left_edge = 0.0f;
             if (!(rtl ? owns_start : owns_end)) span_info->right_edge = 0.0f;
@@ -1141,9 +1149,19 @@ static void bidi_place_visual_line(LayoutContext* lycon,
                     }
                 } else if (atomic_view->view_type == RDT_VIEW_INLINE) {
                     // an isolate is atomic to bidi on this line, but its other line fragments stay put.
-                    if (atomic_shift != 0.0f)
+                    if (atomic_shift != 0.0f) {
                         layout_shift_span_current_line(lycon, atomic_shift,
                             lam::view_require<RDT_VIEW_INLINE>(atomic_view));
+                        // out-of-flow anchors resolved inside the isolate
+                        // follow its translation, independently of line alignment.
+                        for (ViewBlock* block = lycon->line.first_static_inline_position; block;
+                                block = block->positionp()->next_static_inline_position) {
+                            if (block->positionp()->static_inline_bidi_placed &&
+                                    !block->positionp()->has_vertical_static_anchor &&
+                                    view_geometry_dom_is_descendant(block, atomic_view, false))
+                                block->x += atomic_shift;
+                        }
+                    }
                 } else {
                     atomic_view->x = placed_x;
                 }
@@ -1200,7 +1218,8 @@ static void bidi_place_visual_line(LayoutContext* lycon,
         if (span_info->logical_start > span_info->logical_end) {
             // a normal empty inline is transparent to UAX #9; anchor its
             // boundary at the following run's resolved inline-start edge.
-            if (span_info->logical_start < char_count) {
+            if (span_info->span->inline_line_number == lycon->block.line_number &&
+                    span_info->logical_start < char_count) {
                 int logical = span_info->logical_start;
                 span_info->span->x = chars[logical].visual_x +
                     ((levels[logical] & 1) ? chars[logical].advance_width : 0.0f);
@@ -1304,20 +1323,18 @@ static void bidi_position_forced_breaks(View* view, int line_number,
 }
 
 #if RDT_HAS_FRIBIDI
-static const BidiParagraphSourceLevel* bidi_fragment_source_level(
-        const LayoutBidiParagraphCache* paragraphs,const BidiCharFragment& fragment) {
-    DomNode* source = fragment.text ? static_cast<DomNode*>(fragment.text) : fragment.atomic_view;
-    return bidi_source_level(paragraphs,source,fragment.text ? (size_t)fragment.source_index : 0);
-}
-
-static bool bidi_use_source_levels(ScratchScope& scratch,
-        const LayoutBidiParagraphCache* paragraphs,int paragraph,
+static bool bidi_use_source_levels(LayoutContext* context,ScratchScope& scratch,
+        LayoutBidiParagraphCache* paragraphs,int paragraph,
         BidiCharFragment* chars,int* count,BidiRectInfo* rects,int rect_count,
         BidiSpanInfo* spans,int span_count) {
     for (int i = 0; i < *count; i++) {
         if (chars[i].synthetic_control) continue;
-        const BidiParagraphSourceLevel* source = bidi_fragment_source_level(paragraphs,chars[i]);
+        BidiCharFragment& fragment = chars[i];
+        DomNode* node = fragment.text ? static_cast<DomNode*>(fragment.text) : fragment.atomic_view;
+        const BidiParagraphSourceLevel* source = bidi_source_level(context,paragraphs,node,
+            fragment.text ? (size_t)fragment.source_index : 0);
         if (!source || source->paragraph != paragraph) return false;
+        fragment.source_level = source;
     }
     int* prefix = scratch.array<int>((size_t)*count+1);
     if (!prefix) return false;
@@ -1354,7 +1371,7 @@ static void bidi_resolve_line(LayoutContext* lycon, View* root,
     LayoutBidiParagraphCache* paragraphs = bidi_source_paragraphs(
         lycon,source_scope,line_direction,root_mode);
     const BidiParagraphSourceLevel* anchor = bidi_source_level(
-        paragraphs,counts.source_anchor,counts.source_byte);
+        lycon,paragraphs,counts.source_anchor,counts.source_byte,true);
     bool paragraph_reorder = anchor && bidi_source_paragraph_has_reorder(paragraphs,anchor->paragraph);
     bool root_override = root_mode == CSS_VALUE_BIDI_OVERRIDE ||
         root_mode == CSS_VALUE_ISOLATE_OVERRIDE;
@@ -1363,7 +1380,7 @@ static void bidi_resolve_line(LayoutContext* lycon, View* root,
     counts.chars += 2 * root_controls.count;
     counts.has_bidi_layout_feature |= root_controls.count > 0;
     counts.has_css_scope_controls |= root_controls.count > 0;
-    if (counts.has_atomic_inline && counts.has_bidi_layout_feature &&
+    if (counts.has_atomic_inline && !counts.has_reversed_edges && counts.has_bidi_layout_feature &&
         !counts.has_bidi_trigger && !counts.has_css_scope_controls &&
         line_direction != CSS_VALUE_RTL && !paragraph_reorder) {
         // keep atomic lines without a directional run in their native geometry;
@@ -1407,7 +1424,7 @@ static void bidi_resolve_line(LayoutContext* lycon, View* root,
     }
     int max_level = 0;
 #if RDT_HAS_FRIBIDI
-    bool source_levels = anchor && bidi_use_source_levels(scope,paragraphs,anchor->paragraph,
+    bool source_levels = anchor && bidi_use_source_levels(lycon,scope,paragraphs,anchor->paragraph,
         chars,&counts.chars,rects,counts.rects,spans,counts.spans);
     if (counts.chars == 0) return;
     FriBidiChar* logical = scope.array<FriBidiChar>(counts.chars);
@@ -1422,7 +1439,7 @@ static void bidi_resolve_line(LayoutContext* lycon, View* root,
     for (int i = 0; i < counts.chars; i++) {
         // override bidi classes, preserving source characters and CSS-generated scope controls.
         if (source_levels) {
-            const BidiParagraphSourceLevel* source = bidi_fragment_source_level(paragraphs,chars[i]);
+            const BidiParagraphSourceLevel* source = chars[i].source_level;
             types[i] = source->type;
             fri_levels[i] = source->level;
         } else if (chars[i].upright) types[i] = FRIBIDI_TYPE_LTR;
@@ -1538,9 +1555,19 @@ static void bidi_resolve_line(LayoutContext* lycon, View* root,
     bidi_scale_rect_widths(chars, rects, counts.rects, line_direction);
     bidi_update_span_visual_ranges(chars, visual_to_logical, spans, counts.spans,
                                    counts.chars);
+    // UAX #9 L1 places the paragraph separator at the visual line end.
+    // A decorated ancestor includes it even when a sibling reorders past its text.
+    if (counts.forced_break) {
+        for (int i = 0; i < counts.spans; i++) {
+            if (!view_geometry_dom_is_descendant(counts.forced_break, spans[i].span)) continue;
+            if (line_direction == CSS_VALUE_RTL) spans[i].min_visual = 0;
+            else spans[i].max_visual = counts.chars - 1;
+        }
+    }
     // an isolate hides its atoms from the outer count, but their provisional
     // RTL positions still need the line origin before text alignment.
     bool has_atoms = counts.has_atomic_inline ||
+        (chars[0].source_level && chars[0].source_level->split_isolate) ||
         (lycon->block.direction == CSS_VALUE_RTL && lycon->line.atomic_inline_count > 0);
     bidi_place_visual_line(lycon, chars, rects, counts.rects, spans, counts.spans,
                            visual_to_logical, counts.chars, counts.max_depth,

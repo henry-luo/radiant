@@ -3029,13 +3029,11 @@ static void resolve_flexible_lengths(FlexContainerLayout* flex_layout, FlexLineI
     if (free_space == 0.0f) {
         return;  // No space to distribute
     }
-    // Per CSS Flexbox Spec: https://www.w3.org/TR/css-flexbox-1/#resolve-flexible-lengths
-    const int MAX_ITERATIONS = 10;  // Prevent infinite loops
-    int iteration = 0;
     bool applied_flexible_distribution = false;
 
-    while (iteration < MAX_ITERATIONS) {
-        iteration++;
+    // CSS Flexbox §9.7 freezes at least one more item per pass. Even a
+    // subpixel remainder must be shared by all remaining flexible items.
+    for (int pass = 0; pass < line->item_count; ++pass) {
         // CSS Flexbox §9.7 Step 4b: Calculate remaining free space
         float total_frozen_target = 0;
         float total_unfrozen_base = 0;
@@ -3194,26 +3192,7 @@ static void resolve_flexible_lengths(FlexContainerLayout* flex_layout, FlexLineI
 
         iteration_scope.end();
 
-        if (!any_frozen_this_iteration) {
-            break;
-        }
-
-        {
-            float recalc_frozen = 0, recalc_unfrozen = 0;
-            for (int i = 0; i < line->item_count; i++) {
-                ViewElement* item = lam::view_as_element(line->items[i]);
-                if (!item) continue;
-                if (scratch[i].frozen) {
-                    recalc_frozen += flex_main_axis_size(item, flex_layout);
-                } else {
-                    recalc_unfrozen += scratch[i].flex_basis;
-                }
-            }
-            float recalc_free = container_main_size - recalc_frozen - recalc_unfrozen - total_margin_size - gap_space;
-            if (fabsf(recalc_free) < 2.0f) {
-                break;
-            }
-        }
+        if (!any_frozen_this_iteration || total_violation == 0.0f) break;
     }
 
     for (int i = 0; i < line->item_count; i++) {

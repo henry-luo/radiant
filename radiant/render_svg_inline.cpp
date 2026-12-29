@@ -7111,6 +7111,48 @@ static bool svg_effect_clip_contains(SvgInlineRenderContext* ctx, const SvgResou
     return query.hit;
 }
 
+// an integral rectangular clip has binary coverage. Keep it on the vector
+// stack so translucent edges blend once against the actual backdrop.
+static bool svg_push_rect_clip(SvgInlineRenderContext* ctx, const SvgResourceReference* reference,
+    const Bound* geometry, const RdtMatrix* frame) {
+    SvgInlineRenderContext style = {};
+    SvgPaintResourceScope scope = {};
+    if (!svg_prepare_effect_resource(ctx, reference, geometry, frame, false, &style, &scope)) return false;
+    Element* resource = reference->element;
+    Element* shape = nullptr;
+    for (int64_t i = 0; i < resource->length; i++) {
+        Element* child = get_child_element_at(resource, i);
+        if (!child) continue;
+        const char* tag = get_element_tag_name(&style, child);
+        if (shape || !tag || (strcmp(tag, "path") && strcmp(tag, "rect"))) return false;
+        shape = child;
+    }
+    if (!shape || svg_effect_reference(&style, resource, "clip-path").element ||
+        svg_effect_reference(&style, shape, "clip-path").element) return false;
+    // use the normal clip traversal for eligibility, CSS geometry and transforms.
+    DisplayList list = {};
+    dl_init(&list, nullptr);
+    PaintList paint;
+    style.dl = lam::up(&list);
+    style.paint_list = lam::up(&paint);
+    style.semantic_target = nullptr;
+    svg_draw_clip_children(&style, resource, nullptr);
+    bool pushed = false;
+    if (list.item_count() == 1 && list[0].op == DL_FILL_PATH) {
+        const DlFillPath& fill = list[0].fill_path;
+        const RdtMatrix* transform = fill.has_transform ? &fill.transform : nullptr;
+        Bound rect;
+        if (rdt_path_get_rect_bound(fill.path, transform, &rect) &&
+            rect.left == floorf(rect.left) && rect.right == floorf(rect.right) &&
+            rect.top == floorf(rect.top) && rect.bottom == floorf(rect.bottom)) {
+            svg_push_clip(ctx, fill.path, transform);
+            pushed = true;
+        }
+    }
+    dl_destroy(&list);
+    return pushed;
+}
+
 static bool svg_effect_coverage(SvgInlineRenderContext* ctx, const SvgResourceReference* reference,
     const Bound* geometry, const RdtMatrix* target_frame, const Bound* capture,
     bool mask, ImageSurface** coverage, bool* luminance, bool* linear) {
@@ -7655,6 +7697,14 @@ static bool svg_render_effect_boundary(SvgInlineRenderContext* ctx, Element* ele
     bool filtered = svg_effect_resource_is(ctx, &filter_reference, "filter");
     if (!has_clip && !has_mask && !filtered && !isolated && alpha >= 1.0f) return false;
     if (alpha <= 0.0f) return true;
+    if (has_clip && !has_mask && !filtered && !isolated && alpha == 1.0f &&
+            !ctx->clip_geometry && svg_push_rect_clip(ctx, &clip, &geometry, &frame)) {
+        SvgInlineRenderContext clipped = *ctx;
+        clipped.effect_source = lam::up(elem);
+        draw(&clipped, elem, data);
+        svg_pop_clip(ctx);
+        return true;
+    }
     RdtSvgFilterProgram* program = filtered ? svg_filter_compile(ctx, &filter_reference) : nullptr;
     if (filtered && (!program || !program->valid || !program->count)) { render_svg_filter_program_release(program); return true; }
     SvgInlineRenderContext source = *ctx;

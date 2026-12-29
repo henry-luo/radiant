@@ -318,6 +318,23 @@ protected:
         return dom_find_element_by_id(document->root, id);
     }
 
+    struct InlineAnchor { const char* id; float x; };
+
+    template<size_t N>
+    void check_inline_anchors(const InlineAnchor (&anchors)[N]) {
+        for (bool retained : {false, true}) {
+            layout_html_doc(&ui, document, retained);
+            for (const InlineAnchor& anchor : anchors) {
+                SCOPED_TRACE(anchor.id);
+                DomElement* child = element(anchor.id);
+                ASSERT_NE(child, nullptr);
+                float x = 0.0f, y = 0.0f;
+                view_get_layout_position(child, nullptr, &x, &y);
+                EXPECT_FLOAT_EQ(x, anchor.x);
+            }
+        }
+    }
+
     void apply_focus_visible(DomElement* element) {
         DocState* state = radiant_document_ensure_state(document, "test focus outline");
         ASSERT_NE(state, nullptr);
@@ -528,21 +545,48 @@ TEST_F(DynamicLayoutTest, RubyStaticInlinePositionsFollowTheAllocatedColumn) {
          "<div>A<b>X</b><a id=anonymous></a><em>XXXXXX</em><a id=outside></a>Z</div>"
          "<div>A<ruby><b>X</b><a id=wrapped></a><em>XXXXXX</em></ruby>Z</div>"
          "<div>A<ruby>X<rt>XXXXXX</rt><a id=tail></a></ruby>Z</div>");
-    struct Anchor { const char* id; float x; };
-    const Anchor anchors[] = {{"empty", 50}, {"start", 20}, {"before", 20}, {"between", 50},
+    const InlineAnchor anchors[] = {{"empty", 50}, {"start", 20}, {"before", 20}, {"between", 50},
         {"after", 80}, {"left", 4}, {"nested", 50}, {"margin", 52}, {"tail", 80},
         {"atom", 80}, {"end", 80}, {"mixed", 50}, {"text", 50},
         {"anonymous", 80}, {"outside", 80}, {"wrapped", 80}};
+    check_inline_anchors(anchors);
+}
+
+TEST_F(DynamicLayoutTest, RtlRubyStaticPositionsFollowTheVisualColumnAndResolvedRun) {
+    load("<!doctype html><style>@font-face{font-family:Ahem;src:url('../test/layout/data/font/Ahem.ttf')}"
+         "body{margin:0;font:20px/3 Ahem}a{position:absolute;width:5px;height:5px}"
+         "div{position:relative;display:flow-root;width:300px;direction:rtl}"
+         "i{display:inline-block;width:20px;height:20px}rt{font:10px/1 Ahem}"
+         "ruby{ruby-align:center;ruby-overhang:none}.start{ruby-align:start}</style>"
+         "<div>A<ruby><a id=empty></a><rt>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby class=start>X<a id=mid></a>Y<rt>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby>X<a id=left></a><i></i><rt>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby><i></i><a id=right></a>X<rt>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby><a id=before></a><i></i><a id=after></a><rt>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby>X<rt id=first>XXXXXX</rt><a id=next></a>Y<a id=end></a><rt id=second>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby style='direction:ltr'><a id=ltr></a>X<rt>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby>1<a id=number></a><rt>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby>X<a id=neutral></a><i></i><rt>------</rt></ruby>Z</div>"
+         "<div>A<ruby>X<rt>XXXXXX</rt><a id=tail></a></ruby>Z</div>"
+         "<div>A<ruby>X<a id=explicit style='right:4px'></a><rt>XXXXXX</rt></ruby>Z</div>");
+    const InlineAnchor anchors[] = {{"empty", 245}, {"mid", 260}, {"left", 250}, {"right", 245},
+        {"before", 275}, {"after", 215}, {"first", 220}, {"second", 160}, {"next", 215},
+        {"end", 220}, {"tail", 215}, {"ltr", 220}, {"number", 235}, {"neutral", 255}, {"explicit", 291}};
+    check_inline_anchors(anchors);
+}
+
+TEST_F(DynamicLayoutTest, RtlRubyStaticCursorCanFallBetweenRunsOfOneTextNode) {
+    load("<!doctype html><style>@font-face{font-family:Ahem;src:url('../test/layout/data/font/Ahem.ttf')}"
+         "body{margin:0;font:20px/3 Ahem}div{position:relative;width:300px;direction:rtl}"
+         "a{position:absolute;width:5px;height:5px}rt{font:10px/1 Ahem}"
+         "ruby{ruby-align:center;ruby-overhang:none}</style>"
+         "<div>A<ruby>&#x5d0;X<a id=joined></a><rt>XXXXXX</rt></ruby>Z</div>"
+         "<div>A<ruby>&#x5d0;<span>X</span><a id=split></a><rt>XXXXXX</rt></ruby>Z</div>");
     for (bool retained : {false, true}) {
         layout_html_doc(&ui, document, retained);
-        for (const Anchor& anchor : anchors) {
-            SCOPED_TRACE(anchor.id);
-            DomElement* child = element(anchor.id);
-            ASSERT_NE(child, nullptr);
-            float x = 0.0f, y = 0.0f;
-            view_get_layout_position(child, nullptr, &x, &y);
-            EXPECT_FLOAT_EQ(x, anchor.x);
-        }
+        // the fallback font's Hebrew advance varies by platform.
+        EXPECT_GT(element("joined")->x, 220.0f);
+        EXPECT_FLOAT_EQ(element("joined")->x, element("split")->x);
     }
 }
 
@@ -907,6 +951,34 @@ TEST_F(DynamicLayoutTest, EmptyRubyReadingLeavesWrappedBaseFragmentsOnTheirOwnLi
             actual = actual->next;
         }
         EXPECT_EQ(actual, nullptr);
+    }
+}
+
+TEST_F(DynamicLayoutTest, ForcedBreakSplitsTheOuterBidiParagraphThroughIsolates) {
+    load("<!doctype html><style>@font-face{font-family:Ahem;src:url('../test/layout/data/font/Ahem.ttf')}"
+         "body{margin:0;font:20px/2 Ahem}div{direction:rtl;width:320px}"
+         "span,b{unicode-bidi:isolate}b{padding:0 6px}i,b{font:inherit}"
+         ".clone{box-decoration-break:clone;padding:0 10px}.left{padding-left:10px;direction:ltr}</style>"
+         "<div><em id=a>A</em><span><i id=x>X</i><br id=br><i id=y>Y</i></span><em id=z>Z</em></div>"
+         "<div>A<span><i class=clone>X<br id=cloned>Y</i></span><em id=tail>Z</em></div>"
+         "<div><span><b><i class=clone>X<br id=nested>Y</i></b></span><em id=next>Z</em></div>"
+         "<div>A<i class=left id=edge>X<br id=sliced>Y</i>Z</div>"
+         "<div>A<span style='white-space:pre'>X\nY</span><em id=last>Z</em></div>");
+    for (bool retained : {false, true}) {
+        layout_html_doc(&ui, document, retained);
+        EXPECT_FLOAT_EQ(element("a")->x, 300);
+        EXPECT_FLOAT_EQ(element("x")->x, 280);
+        EXPECT_FLOAT_EQ(element("br")->x, 280);
+        EXPECT_FLOAT_EQ(element("y")->x, 300);
+        EXPECT_FLOAT_EQ(element("z")->x, 280);
+        EXPECT_FLOAT_EQ(element("cloned")->x, 270);
+        EXPECT_FLOAT_EQ(element("tail")->x, 260);
+        EXPECT_FLOAT_EQ(element("nested")->x, 284);
+        EXPECT_FLOAT_EQ(element("next")->x, 254);
+        EXPECT_FLOAT_EQ(element("sliced")->x, 280);
+        EXPECT_FLOAT_EQ(element("edge")->x, 270);
+        EXPECT_FLOAT_EQ(element("edge")->width, 50);
+        EXPECT_FLOAT_EQ(element("last")->x, 280);
     }
 }
 
@@ -4420,6 +4492,28 @@ TEST_F(DynamicLayoutTest, ReversedCounterIncludesOwnIncrement) {
          "<span></span><span></span><span></span><span></span></div>");
     ASSERT_NE(document, nullptr);
     EXPECT_STREQ(element("result")->pseudo_prop()->before->first_child->as_text()->text, "10");
+}
+
+TEST_F(DynamicLayoutTest, FlexFreezesEveryConstrainedItemBeforeSharingTheRemainder) {
+    StrBuf* source = strbuf_create("<!doctype html><style>section{display:flex}"
+        "div{flex:1 1 0px;min-width:0;height:1px}</style>");
+    for (bool wide : {true, false}) {
+        float width = wide ? 8192.0f : 1024.0f;
+        strbuf_append_format(source, "<section style='width:%gpx'>", width);
+        // each leading item requests 3/4 of the remaining space but can take only half.
+        for (int step = 9; step >= 0; --step) {
+            width *= 0.5f;
+            strbuf_append_format(source, "<div style='flex-grow:%d;max-width:%gpx'></div>",
+                                 6 << (2 * step), width);
+        }
+        strbuf_append_format(source, "<div id='%s'></div><div></div></section>",
+                             wide ? "wide" : "narrow");
+    }
+    load(source->str);
+    strbuf_free(source);
+    ASSERT_NE(document, nullptr);
+    EXPECT_FLOAT_EQ(element("wide")->width, 4.0f);
+    EXPECT_FLOAT_EQ(element("narrow")->width, 0.5f);
 }
 
 TEST_F(DynamicLayoutTest, FlexSvgAutomaticCrossSizeUsesFlexedMainSize) {

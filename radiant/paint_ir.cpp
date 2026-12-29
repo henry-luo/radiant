@@ -8,6 +8,7 @@
 
 #include "render.hpp"
 #include "render_metrics.hpp"
+#include "render_path_internal.hpp"
 #include "layout.hpp"
 #include "lib/log.h"
 #include "lib/memtrack.h"
@@ -1746,12 +1747,6 @@ static void paint_svg_append_gradient_stops(StrBuf* out,
     }
 }
 
-// rounding a fitted dash gap accumulates error on every repeat. Keep compact
-// hundredths when exact and otherwise round-trip the original float.
-static void paint_svg_append_dash_length(StrBuf* out, float length) {
-    strbuf_append_format(out, roundf(length * 100.0f) / 100.0f == length ? "%.2f" : "%.9g", length);
-}
-
 static void paint_svg_append_stroke_attributes(StrBuf* out, float width,
     RdtStrokeCap cap, RdtStrokeJoin join, const float* dashes, int dash_count,
     float dash_phase, float miter_limit = 4.0f) {
@@ -1763,12 +1758,12 @@ static void paint_svg_append_stroke_attributes(StrBuf* out, float width,
         strbuf_append_str(out, " stroke-dasharray=\"");
         for (int i = 0; i < dash_count; i++) {
             if (i > 0) strbuf_append_char(out, ' ');
-            paint_svg_append_dash_length(out, dashes[i]);
+            render_path_append_svg_number(out, dashes[i], 2);
         }
         strbuf_append_char(out, '"');
         if (dash_phase != 0.0f) {
             strbuf_append_str(out, " stroke-dashoffset=\"");
-            paint_svg_append_dash_length(out, dash_phase);
+            render_path_append_svg_number(out, dash_phase, 2);
             strbuf_append_char(out, '"');
         }
     }
@@ -1799,11 +1794,16 @@ static void paint_svg_append_gradient_fill_path(StrBuf* out,
     strbuf_append_str(out, " />\n");
 }
 
+struct PaintSvgCoordinate {
+    const char* name;
+    float value;
+};
+
 // linear and radial gradient SVG lowering share this <defs>+gradient+fill-path
 // scene; only the gradient element name, url kind, and coordinate attributes differ.
 static void paint_svg_append_gradient_scene(StrBuf* out, int indent_level, int gradient_id,
                                             const char* element_name, const char* kind_name,
-                                            const char* coord_attrs,
+                                            const PaintSvgCoordinate* coords, int coord_count,
                                             const RdtMatrix* gradient_transform,
                                             const RdtGradientStop* stops, int stop_count,
                                             const char* path_data, int fill_rule,
@@ -1811,8 +1811,13 @@ static void paint_svg_append_gradient_scene(StrBuf* out, int indent_level, int g
                                             const RdtGradientOptions* options) {
     paint_svg_indent(out, indent_level);
     strbuf_append_format(out,
-        "<defs><%s id=\"paint-ir-%s-%d\" gradientUnits=\"userSpaceOnUse\" %s",
-        element_name, kind_name, gradient_id, coord_attrs);
+        "<defs><%s id=\"paint-ir-%s-%d\" gradientUnits=\"userSpaceOnUse\"",
+        element_name, kind_name, gradient_id);
+    for (int i = 0; i < coord_count; i++) {
+        strbuf_append_format(out, " %s=\"", coords[i].name);
+        render_path_append_svg_number(out, coords[i].value, 3);
+        strbuf_append_char(out, '"');
+    }
     paint_svg_append_named_matrix_attr(out, "gradientTransform", gradient_transform);
     if (options && options->spread != RDT_GRADIENT_PAD) strbuf_append_format(out,
         " spreadMethod=\"%s\"", options->spread == RDT_GRADIENT_REPEAT ? "repeat" : "reflect");
@@ -1903,7 +1908,7 @@ static void paint_ir_lower_svg_unchecked(const PaintList* pl, StrBuf* out,
                              bool has_transform, const RdtMatrix* transform,
                              bool has_gradient_transform, const RdtMatrix* gradient_transform,
                              const char* element_name, const char* id_prefix,
-                             const char* coord_attrs, PaintOp op, int gradient_id,
+                             const PaintSvgCoordinate* coords, int coord_count, PaintOp op, int gradient_id,
                              const RdtGradientOptions* paint_options) -> bool {
         if (!paint_svg_caps_allow_gradient(caps, has_transform || has_gradient_transform) ||
             !stops || stop_count <= 0) {
@@ -1913,7 +1918,7 @@ static void paint_ir_lower_svg_unchecked(const PaintList* pl, StrBuf* out,
         StrBuf* path_data = path_data_or_note(path, op);
         if (!path_data) return false;
         paint_svg_append_gradient_scene(
-            out, indent_level, gradient_id, element_name, id_prefix, coord_attrs,
+            out, indent_level, gradient_id, element_name, id_prefix, coords, coord_count,
             paint_optional_transform(has_gradient_transform, gradient_transform),
             stops, stop_count, path_data->str, rule,
             paint_optional_transform(has_transform, transform), paint_options);
@@ -2002,32 +2007,26 @@ static void paint_ir_lower_svg_unchecked(const PaintList* pl, StrBuf* out,
         }
         case PAINT_FILL_LINEAR_GRADIENT: {
             const PaintFillLinearGradient* p = &cmd->fill_linear_gradient;
-            char coord_attrs[128];
-            snprintf(coord_attrs, sizeof(coord_attrs),
-                     "x1=\"%.3f\" y1=\"%.3f\" x2=\"%.3f\" y2=\"%.3f\"",
-                     p->x1, p->y1, p->x2, p->y2);
+            const PaintSvgCoordinate coords[] = {
+                {"x1", p->x1}, {"y1", p->y1}, {"x2", p->x2}, {"y2", p->y2}
+            };
             emit_gradient(p->path, p->stops, p->stop_count, p->rule,
                           p->has_transform, &p->transform,
                           p->has_gradient_transform, &p->gradient_transform,
-                          "linearGradient", "linear", coord_attrs,
+                          "linearGradient", "linear", coords, 4,
                           cmd->op, resource_id_base + i, &p->options);
             break;
         }
         case PAINT_FILL_RADIAL_GRADIENT: {
             const PaintFillRadialGradient* p = &cmd->fill_radial_gradient;
-            char coord_attrs[256];
-            snprintf(coord_attrs, sizeof(coord_attrs),
-                     "cx=\"%.3f\" cy=\"%.3f\" r=\"%.3f\"",
-                     p->cx, p->cy, p->r);
-            if (p->options.has_focal) {
-                size_t used = strlen(coord_attrs);
-                snprintf(coord_attrs + used, sizeof(coord_attrs) - used,
-                    " fx=\"%.3f\" fy=\"%.3f\" fr=\"%.3f\"", p->options.fx, p->options.fy, p->options.fr);
-            }
+            const PaintSvgCoordinate coords[] = {
+                {"cx", p->cx}, {"cy", p->cy}, {"r", p->r},
+                {"fx", p->options.fx}, {"fy", p->options.fy}, {"fr", p->options.fr}
+            };
             emit_gradient(p->path, p->stops, p->stop_count, p->rule,
                           p->has_transform, &p->transform,
                           p->has_gradient_transform, &p->gradient_transform,
-                          "radialGradient", "radial", coord_attrs,
+                          "radialGradient", "radial", coords, p->options.has_focal ? 6 : 3,
                           cmd->op, resource_id_base + i, &p->options);
             break;
         }

@@ -1032,6 +1032,17 @@ static bool inline_span_slice_edge(ViewSpan* span, bool source_end, bool physica
         if (layout_inline_child_is_block_split(static_cast<DomNode*>(child))) return false;
         *edge = child->x + (physical_end ? child->width : 0.0f);
     }
+    // a forced break can reorder past the first glyph. The sliced start
+    // decoration still belongs outside the whole first visual fragment.
+    if (!source_end) {
+        auto include_break = [&](View* node, int) {
+            if (layout_view_is_out_of_flow(node)) return false;
+            if (node->view_type == RDT_VIEW_BR && node->inline_line_number == span->inline_line_number)
+                *edge = physical_end ? max(*edge, node->x) : min(*edge, node->x);
+            return node->view_type == RDT_VIEW_INLINE;
+        };
+        layout_walk_view_tree(span->first_child, include_break, [](View*, int) {}, true);
+    }
     *edge += physical_end ? right_decoration : -left_decoration;
     *edge -= relative_offset;
     return true;
@@ -2274,8 +2285,7 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
         lycon->line.is_last_line = true;
         lycon->block.is_line_after_forced_break = true;
         // cloned inlines close on the old line before alignment, then open again.
-        lycon->line.advance_x += layout_inline_fragment_edge_width(
-            elmt, false, false, lycon->block.direction == CSS_VALUE_RTL);
+        lycon->line.advance_x += layout_inline_fragment_edge_width(elmt, false, false);
         line_break(lycon);
         lycon->line.is_last_line = false;
         if (collapse_br_rect) {
@@ -2497,8 +2507,8 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
     float inline_left_edge = 0;
     float inline_right_edge = layout_inline_end_edge(span);
     if (span->bound) {
-        // CSS Writing Modes maps inline decorations to physical top/bottom
-        bool rtl = lycon->block.direction == CSS_VALUE_RTL;
+        // a sliced inline opens on its own start side, even in an opposite-direction block.
+        bool rtl = layout_text_used_direction(span) == CSS_VALUE_RTL;
         inline_left_edge = layout_inline_span_edge_extent(span, rtl, true, true);
         inline_right_edge = layout_inline_span_edge_extent(span, rtl, false, true);
     }

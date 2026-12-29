@@ -18,17 +18,22 @@ BidiScopeControls bidi_scope_controls(CssEnum mode, CssEnum direction);
 bool bidi_codepoint_triggers_reorder(uint32_t codepoint);
 bool bidi_codepoint_is_format_control(uint32_t codepoint);
 uint32_t bidi_source_codepoint(DomNode* source, uint32_t codepoint);
+float bidi_char_raw_width(LayoutContext* context, ViewText* text, uint32_t codepoint,
+                          bool use_fallback_metrics);
 CssEnum bidi_plaintext_paragraph_direction(DomElement* scope, DomText* anchor,
     size_t anchor_byte, LayoutPlaintextParagraphCache* cache = nullptr);
 
 struct BidiParagraphSourceLevel {
     uint32_t type;
     int level, paragraph;
+    bool split_isolate;
 };
 
 LayoutBidiParagraphCache* bidi_source_paragraphs(LayoutContext* context,
     DomElement* scope, CssEnum direction, CssEnum root_mode);
-const BidiParagraphSourceLevel* bidi_source_level(const LayoutBidiParagraphCache* cache,
-    DomNode* source, size_t byte);
+const BidiParagraphSourceLevel* bidi_source_level(LayoutContext* context,
+    LayoutBidiParagraphCache* cache, DomNode* source, size_t byte, bool line_anchor = false);
 bool bidi_source_paragraph_has_reorder(const LayoutBidiParagraphCache* cache, int paragraph);
 CssEnum bidi_source_paragraph_direction(const LayoutBidiParagraphCache* cache, int paragraph);
+void bidi_place_ruby_static_positions(LayoutContext* context, DomElement* ruby,
+    DomNode** sources, int count, float start, float width, float natural, float inset);

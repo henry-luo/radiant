@@ -2802,6 +2802,27 @@ TEST_F(PaintIrParityTest, SvgLoweringEmitsLinearGradientPath) {
     rdt_path_free(path);
 }
 
+TEST_F(PaintIrParityTest, SvgGradientCoordinatesRoundTripAtFloatPrecision) {
+    RdtPath* path = rdt_path_new();
+    ASSERT_NE(path, nullptr);
+    rdt_path_add_rect(path, 118.0f, 34.0f, 14.0f, 50.0f, 0.0f, 0.0f);
+    RdtGradientStop stops[] = {{0, 0, 0, 0, 255}, {1, 255, 255, 255, 255}};
+    // stretching a narrow border slice produces a non-integral gradient vector.
+    const float coords[] = {120.60432f, -34.54321f, 126.21785f, 84.92975f};
+    paint_fill_linear_gradient(&pl, path, coords[0], coords[1], coords[2], coords[3],
+                               stops, 2, RDT_FILL_WINDING, nullptr, nullptr);
+    StrBuf* out = strbuf_new();
+    paint_ir_lower_svg(&pl, out, nullptr, nullptr);
+    const char* names[] = {" x1=\"", " y1=\"", " x2=\"", " y2=\""};
+    for (int i = 0; i < 4; i++) {
+        const char* attr = strstr(out->str, names[i]);
+        ASSERT_NE(attr, nullptr);
+        EXPECT_EQ(strtof(attr + strlen(names[i]), nullptr), coords[i]);
+    }
+    strbuf_free(out);
+    rdt_path_free(path);
+}
+
 TEST_F(PaintIrParityTest, SvgLoweringEmitsRadialGradientPath) {
     RdtPath* path = rdt_path_new();
     ASSERT_NE(path, nullptr);

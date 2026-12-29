@@ -388,6 +388,25 @@ TEST_F(RenderFrameTest, CollapsedTablePreservesFractionalDashPeriod) {
     EXPECT_FLOAT_EQ(10.0f * dash + 9.0f * strtof(gap, nullptr), 151.0f);
 }
 
+TEST_F(RenderFrameTest, SvgRectangularClipsPreserveCoverageAgainstTheBackdrop) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0'>"
+        "<svg width='96' height='40'><defs>"
+        "<clipPath id='outer'><path d='M48 0 H96 V40 H48 Z'/></clipPath>"
+        "<clipPath id='inner'><rect x='52' y='4' width='40' height='32'/></clipPath></defs>"
+        "<rect width='96' height='40' fill='#dbeafe'/>"
+        "<rect x='13' y='9' width='22' height='22' rx='11' fill='#22c55e'/>"
+        "<g clip-path='url(#outer)'><g clip-path='url(#inner)'>"
+        "<rect x='61' y='9' width='22' height='22' rx='11' fill='#22c55e'/>"
+        "<rect x='48' width='4' height='40' fill='red'/></g></g></svg>"));
+    ASSERT_EQ(render(), 0);
+    test_radiant_expect_surface_pixel(ui->surface, 24, 20, 34, 197, 94);
+    for (size_t row = 0; row < 40; row++) {
+        const uint8_t* bytes = (const uint8_t*)ui->surface->pixels + row * ui->surface->pitch;
+        const uint32_t* pixels = (const uint32_t*)bytes;
+        test_radiant_expect_pixels_equal(pixels, pixels + 48, 48);
+    }
+}
+
 TEST_F(RenderFrameTest, TextareaExportsInitialLiveAndClearedValues) {
     ASSERT_NO_FATAL_FAILURE(load("<!doctype html><textarea id='field' placeholder='hint' "
         "style='width:180px;height:65px;font:16px monospace'>First &amp; second\nAnother line</textarea>",

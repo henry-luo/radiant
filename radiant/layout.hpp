@@ -1925,7 +1925,7 @@ bool layout_inline_text_boundary_break(LayoutContext* lycon, DomNode* owner,
     uint32_t before, uint32_t after, bool used_breaks = false, bool* emergency_only = nullptr);
 bool layout_text_combine_upright_applies(DomNode* text_node);
 float layout_inline_end_edge(ViewSpan* span);
-float layout_inline_fragment_edge_width(DomNode* node, bool start, bool at_source_edge, bool rtl = false);
+float layout_inline_fragment_edge_width(DomNode* node, bool start, bool at_source_edge);
 float layout_inline_span_edge_extent(ViewSpan* span, bool rtl, bool start_edge,
                                       bool include_margin);
 bool text_codepoint_has_zero_advance(uint32_t codepoint);

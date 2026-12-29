@@ -1203,7 +1203,7 @@ static inline bool has_ascii_opening_break(DomNode* node, uint32_t current,
     return layout_text_allows_ascii_opening_break(current, following);
 }
 
-float layout_inline_fragment_edge_width(DomNode* node, bool start, bool at_source_edge, bool rtl) {
+float layout_inline_fragment_edge_width(DomNode* node, bool start, bool at_source_edge) {
     float width = 0.0f;
     for (DomNode* branch = node; branch->parent && branch->parent->is_element();
          branch = branch->parent) {
@@ -1211,7 +1211,8 @@ float layout_inline_fragment_edge_width(DomNode* node, bool start, bool at_sourc
         if (!span) break;
         at_source_edge = at_source_edge && !(start ? branch->prev_sibling : branch->next_sibling);
         if (at_source_edge || inline_box_decoration_break_value(span) == CSS_VALUE_CLONE)
-            width += layout_inline_span_edge_extent(span, rtl, start, true);
+            width += layout_inline_span_edge_extent(span, layout_text_used_direction(span) == CSS_VALUE_RTL,
+                                                    start, true);
     }
     return width;
 }
