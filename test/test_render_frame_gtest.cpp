@@ -25,6 +25,15 @@ protected:
         ASSERT_NE(doc->state, nullptr);
         ASSERT_NE(ui->surface, nullptr);
     }
+    void load_inline_paint(const char* source) {
+        // the 12px advance fixes the sampling positions independently of platform fonts.
+        const char prefix[] = "<!doctype html><style>"
+            "@font-face{font-family:Ahem;src:url('test/layout/data/font/Ahem.ttf')}"
+            "body{margin:0;background:white;font:12px/40px Ahem;color:transparent}b,i{font:inherit}";
+        lam::Temp<char> html(mem_join2(prefix, sizeof(prefix) - 1, source, strlen(source), MEM_CAT_RENDER));
+        ASSERT_TRUE(html);
+        load(html.get(), 160, 160);
+    }
     void TearDown() override {
         if (ui) render_export_session_end(&session);
         rdt_engine_term();
@@ -76,6 +85,72 @@ TEST_F(RenderFrameTest, ExternalMaskUsesReferencedElementAndUserUnits) {
     test_radiant_expect_surface_pixel(ui->surface, 10, 20, 255, 255, 255);
     test_radiant_expect_surface_pixel(ui->surface, 50, 20, 255, 0, 0);
     test_radiant_expect_surface_pixel(ui->surface, 90, 20, 255, 255, 255);
+}
+
+TEST_F(RenderFrameTest, BlockRubyBackgroundIncludesOpeningFragmentBeforeReading) {
+    ASSERT_NO_FATAL_FAILURE(load_inline_paint(
+        "div{columns:3;column-gap:8px;height:32px;column-fill:auto;font:16px/1 Ahem}"
+        "ruby{display:block ruby;background:cyan}rt{font:8px/1 Ahem}</style>"
+        "<div>A<ruby>X<rt>Y</rt></ruby>B</div>"
+        "<div>A<ruby style='ruby-position:under'>X<rt>Y</rt></ruby>B</div>"));
+    ASSERT_EQ(render(), 0);
+    // only a reading above the base leaves a gap for a break inside the block.
+    test_radiant_expect_surface_pixel(ui->surface, 32, 12, 255, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 32, 20, 0, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 52, 20, 255, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 88, 20, 0, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 88, 28, 255, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 32, 52, 255, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 88, 52, 0, 255, 255);
+}
+
+TEST_F(RenderFrameTest, InlineBackgroundFollowsNestedBaseAndWrappedText) {
+    ASSERT_NO_FATAL_FAILURE(load_inline_paint("span{background:red}</style>"
+        "<span><ruby>AA<rt>xx</rt></ruby></span><br><span><b>AAAA<br>AA</b></span>"));
+    ASSERT_EQ(render(), 0);
+    // the reading sits above the base and the shorter last line leaves a white tail.
+    test_radiant_expect_surface_pixel(ui->surface, 10, 2, 255, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 10, 20, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 36, 60, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 10, 100, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 36, 100, 255, 255, 255);
+    lam::Temp<char> svg(render_view_tree_to_svg(ui, doc->view_tree->root, 160, 160));
+    ASSERT_TRUE(svg);
+    EXPECT_NE(strstr(svg.get(), "fill=\"rgb(255,0,0)\""), nullptr);
+}
+
+TEST_F(RenderFrameTest, MixedInlinePaintsTranslucentBackgroundOnceBehindChildren) {
+    ASSERT_NO_FATAL_FAILURE(load_inline_paint("span{background:rgba(255,0,0,.5)}b{background:blue}</style>"
+        "<span>A<i>B</i><b>C</b>D</span>"));
+    for (unsigned pass = 0; pass < 2; pass++) {
+        ASSERT_EQ(render(), 0);
+        for (int x : {5, 17, 41}) test_radiant_expect_surface_pixel(ui->surface, x, 20, 255, 127, 127);
+        test_radiant_expect_surface_pixel(ui->surface, 29, 20, 0, 0, 255);
+        test_radiant_expect_surface_pixel(ui->surface, 60, 20, 255, 255, 255);
+    }
+}
+
+TEST_F(RenderFrameTest, NestedTextUsesOuterInlineDecorationBreak) {
+    ASSERT_NO_FATAL_FAILURE(load_inline_paint("span{border:4px solid blue;background:red}</style>"
+        "<div><span><b>AAAA<br>AA</b></span></div>"
+        "<div><span style='box-decoration-break:clone'><b>AAAA<br>AA</b></span></div>"));
+    ASSERT_EQ(render(), 0);
+    // slice leaves the two cut edges open. Clone reserves the full border on each line.
+    test_radiant_expect_surface_pixel(ui->surface, 1, 11, 0, 0, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 50, 20, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 2, 60, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 54, 100, 0, 0, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 2, 140, 0, 0, 255);
+}
+
+TEST_F(RenderFrameTest, TransparentSidesStillShapeASolidBorder) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0;background:white'>"
+        "<div style='width:0;height:0;border-left:30px solid transparent;"
+        "border-right:30px solid transparent;border-bottom:50px solid red'></div>"));
+    ASSERT_EQ(render(), 0);
+    test_radiant_expect_surface_pixel(ui->surface, 4, 8, 255, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 30, 20, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 55, 8, 255, 255, 255);
 }
 
 TEST_F(RenderFrameTest, InlineMaskClipsDescendantAndExports) {

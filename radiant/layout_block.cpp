@@ -7617,60 +7617,6 @@ static void layout_clear_auto_axis_type(ViewBlock* block, bool horizontal) {
     if (*axis.given_type == CSS_VALUE_AUTO) *axis.given_type = CSS_VALUE__UNDEF;
 }
 
-static bool view_is_floated_box(View* view) {
-    if (!view || !view->is_element()) return false;
-    ViewBlock* block = lam::view_as_block(view);
-    return block && block->position && element_has_float(block);
-}
-
-static void shift_current_line_view_for_float(View* view, float offset, float line_y) {
-    if (!view || view_is_floated_box(view)) return;
-    if (view->view_type == RDT_VIEW_TEXT) {
-        ViewText* text = lam::view_require_text(view);
-        bool shifted = false;
-        for (TextRect* rect = text->rect; rect; rect = rect->next) {
-            if (rect->y >= line_y - 1.0f) {
-                rect->x += offset;
-                shifted = true;
-            }
-        }
-        if (shifted) {
-            adjust_text_bounds(text);
-        }
-    } else if (view->view_type == RDT_VIEW_INLINE) {
-        ViewSpan* span = lam::view_require<RDT_VIEW_INLINE>(view);
-        if (span->y >= line_y - 1.0f) {
-            span->x += offset;
-        }
-        for (View* child = span->first_child; child; child = child->next()) {
-            shift_current_line_view_for_float(child, offset, line_y);
-        }
-    } else if (view->view_type == RDT_VIEW_INLINE_BLOCK ||
-               view->view_type == RDT_VIEW_TABLE ||
-               view->view_type == RDT_VIEW_MARKER) {
-        if (view->y >= line_y - 1.0f) {
-            view->x += offset;
-        }
-    }
-}
-
-static void shift_current_line_content_before_float(ViewBlock* float_block, float offset, float line_y) {
-    DomNode* cursor = static_cast<DomNode*>(float_block);
-    while (cursor) {
-        DomNode* node = cursor->prev_sibling;
-        while (node) {
-            View* view = static_cast<View*>(node);
-            if (view->view_type != RDT_VIEW_NONE) {
-                shift_current_line_view_for_float(view, offset, line_y);
-            }
-            node = node->prev_sibling;
-        }
-        DomNode* parent = cursor->parent;
-        if (!parent || !parent->is_element() || parent->view_type != RDT_VIEW_INLINE) break;
-        cursor = parent;
-    }
-}
-
 static float line_trimmable_end_space_width(Linebox* line) {
     if (!line) return 0.0f;
     float trimmable_width = 0.0f;
@@ -7693,7 +7639,7 @@ static float current_line_used_width_for_float(Linebox* line, float line_left) {
 }
 
 static void adjust_current_line_after_same_line_float(BlockContext* pa_block, Linebox* pa_line,
-                                                      BlockContext* bfc, ViewBlock* float_block) {
+        BlockContext* bfc, ViewBlock* float_block, Linebox* reading_line) {
     if (!pa_block || !pa_line || !bfc || !float_block) return;
     if (pa_line->is_line_start || !pa_line->start_view) return;
     if (!float_block->position) return;
@@ -7728,7 +7674,11 @@ static void adjust_current_line_after_same_line_float(BlockContext* pa_block, Li
     }
     float offset = new_effective_left - old_effective_left;
     if (offset <= 0.01f) return;
-    shift_current_line_content_before_float(float_block, offset, pa_block->advance_y);
+    // negative leading puts text above its line. Use the containing line's
+    // fragment identities, even while laying out a float inside a reading.
+    layout_shift_preceding_inline_line_views(pa_line, pa_block->line_number, float_block, offset, true);
+    // the walk also moved the reading's prefix. Its suffix must resume at the shifted cursor.
+    if (reading_line && !reading_line->is_line_start) reading_line->advance_x += offset;
     pa_line->advance_x += offset;
     pa_line->effective_left = new_effective_left;
     pa_line->effective_right = new_effective_right;
@@ -8396,8 +8346,14 @@ static void layout_finalize_normal_block(LayoutContext* lycon, ViewBlock* block,
     }
     // IMPORTANT: Floats must be added to the BFC root, not just the immediate parent
     if (block->position && element_has_float(block)) {
-        // CSS 2.1 §9.5.1: A float encountered on a non-empty line can stay on
-        // existing line content. Auto-width floats must be checked here after
+        // CSS Ruby §2.1.1: the containing line decides whether the float fits
+        // and keeps its exclusion after the annotation line is discarded.
+        Linebox* reading_line = nullptr;
+        if (LayoutContextScope* owner = layout_ruby_float_owner(lycon, pa_block)) {
+            reading_line = pa_line;
+            pa_block = &owner->saved_block;
+            pa_line = &owner->saved_line;
+        }
         float minimum_margin_block_start = NAN;
         if (same_line_float_needs_next_line(pa_block, pa_line, block)) {
             float line_height = pa_block->line_height > 0 ? pa_block->line_height : 18.0f;
@@ -8407,7 +8363,7 @@ static void layout_finalize_normal_block(LayoutContext* lycon, ViewBlock* block,
         BlockContext* bfc = block_context_find_bfc(pa_block);
         if (!bfc) bfc = pa_block;
         block_context_add_float(bfc, block, lycon);
-        adjust_current_line_after_same_line_float(pa_block, pa_line, bfc, block);
+        adjust_current_line_after_same_line_float(pa_block, pa_line, bfc, block, reading_line);
     }
 }
 
@@ -10420,7 +10376,9 @@ void layout_block(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
             } else {
                 block->x = lycon->line.advance_x;
             }
-            if (lycon->block.direction == CSS_VALUE_RTL &&
+            // keep atoms on the same logical cursor as text until bidi placement.
+            // measuring a ruby column across two provisional origins inflates its width.
+            if (lycon->block.direction == CSS_VALUE_RTL && lycon->line.has_initial_letter &&
                 !vertical_inline_parent_for_placement &&
                 !block->form_control()) {
                 block->x = layout_rtl_inline_item_x(

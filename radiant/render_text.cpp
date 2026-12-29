@@ -1238,6 +1238,7 @@ static void render_text_inline_background(RasterRenderContext* rdcon, ViewText* 
     BackgroundProp* bg = parent_elem->boundary()->background;
     Color* bg_color = bg ? &bg->color : nullptr;
     const BorderProp* border = view_inline_border(parent_elem);
+    if ((!bg_color && !border) || render_inline_has_nested_box(parent_elem)) return;
     float bg_radius = border ? border->radius.top_left * s : 0;
 
     // SVG and PDF record the same box (render_paint_text_inline_box)

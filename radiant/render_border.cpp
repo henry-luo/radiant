@@ -123,7 +123,8 @@ void render_border(RasterRenderContext* rdcon, ViewBlock* view, Rect rect) {
         non_uniform |= border->width.values[i] != border->width.values[0];
     }
     for (int i = 0; i < 4; i++) needs_vector |= needs_vector_rendering(border->styles[i]);
-    needs_vector |= non_uniform;
+    // sliced boxes can lack a side. Equal opaque fills can overlap without a diagonal antialiasing seam.
+    needs_vector |= non_uniform && !render_border_has_uniform_color(border, true);
 
     Spacing orig_width = border->width;
     for (int i = 0; i < 4; i++) border->width.values[i] *= s;

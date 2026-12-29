@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "layout.hpp"
 #include "render_metrics.hpp"
 #include "tagged.hpp"
 #include "glyph_sampling.hpp"
@@ -2248,6 +2249,47 @@ static bool background_has_text_clip(const DomElement* parent) {
     return false;
 }
 
+bool render_inline_has_nested_box(DomElement* span) {
+    for (View* child = layout_paint_first_child(span); child; child = layout_paint_next(child)) {
+        if (!child->is_element() || child->view_type == RDT_VIEW_NONE || layout_view_is_out_of_flow(child)) continue;
+        if (child->view_type == RDT_VIEW_INLINE || layout_intrinsic_element_is_atomic_inline(child->as_element()))
+            return true;
+    }
+    return false;
+}
+
+bool render_inline_nested_boundary(RenderContext* context, ViewSpan* span, float origin_x, float origin_y,
+                                   RenderBoundFn paint) {
+    if (!paint || !render_paint_phase_has_boundary(context->paint_phase, span)) return true;
+    const BoundaryProp* source = view_inline_edge_style(span);
+    if (!source) return true;
+    // CSS 2.2 E.2 paints the containing inline before its children, once per line.
+    BoundaryProp boundary = *source;
+    if (background_has_text_clip(span)) boundary.background = nullptr;
+    boundary.outline = nullptr;
+    if (!boundary.background && !boundary.border && !boundary.box_shadow) return true;
+    struct InlineBoundary {
+        RenderContext* context;
+        ViewSpan* span;
+        const BoundaryProp* boundary;
+        float origin_x, origin_y;
+        RenderBoundFn emit;
+    };
+    InlineBoundary owner = {context, span, &boundary, origin_x, origin_y, paint};
+    auto emit_line = [](void* data, RdtLogicalRect rect, bool first, bool last, float, float) {
+        auto* owner = static_cast<InlineBoundary*>(data);
+        BoundaryProp edges = *owner->boundary;
+        BorderProp border = {};
+        layout_fragment_edges(owner->span, first, last, &edges, &border);
+        ViewBlock view = view_with_boundary(lam::unsafe_view_block_api_span(owner->span), &edges);
+        view.x = rect.x; view.y = rect.y;
+        view.width = rect.width; view.height = rect.height;
+        owner->emit(owner->context, &view, owner->origin_x + rect.x, owner->origin_y + rect.y);
+        return true;
+    };
+    return layout_inline_visit_fragments(span, emit_line, &owner, true);
+}
+
 Rect render_text_background_border_box(const DomElement* parent, float block_x,
         float block_y, float scale) {
     // inline positions already use their containing block, rather than the enclosing inline.
@@ -2313,9 +2355,8 @@ Rect render_text_inline_border_box(Rect padding_box, const BorderProp* border, f
         padding_box.height + (border->width.top + border->width.bottom) * scale};
 }
 
-// SVG/PDF counterpart of the raster painter's per-fragment inline background and border. The
-// generic walker never records a span's own boundary, so an inline pill (a highlighted word)
-// vanished from vector exports. A text-clipped background is masked with the glyphs instead.
+// text-only inline decorations follow the same fragments as the raster painter.
+// nested boxes already painted their common boundary before visiting children.
 bool render_paint_text_inline_box(PaintList* paint, UiContext* ui, DomElement* parent,
         const TextRect* text_rect, float x, float y) {
     if (!paint || !text_rect || !parent || parent->view_type != RDT_VIEW_INLINE || !parent->bound) return true;
@@ -2323,6 +2364,7 @@ bool render_paint_text_inline_box(PaintList* paint, UiContext* ui, DomElement* p
     bool background = source->background && !background_has_text_clip(parent);
     const BorderProp* used_border = view_inline_border(parent);
     if (!background && !used_border) return true;
+    if (render_inline_has_nested_box(parent)) return true;
     BoundaryProp local = *source;
     // shadows and outlines belong to the element's own pass, not to its text fragments
     local.box_shadow = nullptr; local.outline = nullptr;

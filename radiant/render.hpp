@@ -2518,6 +2518,7 @@ typedef struct RadiantStackPaintList {
 } RadiantStackPaintList;
 
 enum RenderClipKind { RENDER_CLIP_SHAPE, RENDER_CLIP_CONTENTS, RENDER_CLIP_LEGACY };
+typedef void (*RenderBoundFn)(RenderContext*, ViewBlock*, float abs_x, float abs_y);
 
 struct RenderBackend {
     lam::Up<RenderContext> ctx;   // the backend's context: RasterRenderContext, SvgRenderContext or PdfRenderContext
@@ -2533,7 +2534,7 @@ struct RenderBackend {
     // ── Boundary rendering (background, borders, shadow, outline) ──────
     // Called for every block/inline element that has a BoundaryProp.
     // abs_x/abs_y = absolute CSS-px position of the element on the page.
-    void (*render_bound)(RenderContext* ctx, ViewBlock* view, float abs_x, float abs_y);
+    RenderBoundFn render_bound;
     bool (*fill_rect)(void* ctx, Color color, RdtLogicalRect rect);
 
     // ── Text rendering ─────────────────────────────────────────────────
@@ -2614,6 +2615,9 @@ typedef struct {
 // Traverses the View tree and dispatches through `backend` callbacks.
 void render_walk_block(RenderBackend* backend, RenderWalkState* state, ViewBlock* block);
 void render_walk_inline(RenderBackend* backend, RenderWalkState* state, ViewSpan* span);
+bool render_inline_has_nested_box(DomElement* span);
+bool render_inline_nested_boundary(RenderContext* context, ViewSpan* span, float origin_x, float origin_y,
+                                   RenderBoundFn paint);
 void render_walk_children(RenderBackend* backend, RenderWalkState* state, View* first_child, bool defer_positioned = false);
 void render_walk_positioned_children(RenderBackend* backend, RenderWalkState* state, ViewBlock* block);
 void render_walk_positive_z_descendants(RenderBackend* backend, RenderWalkState* state, View* owner);
@@ -3521,6 +3525,7 @@ bool render_paint_boundary_box(PaintList* paint, UiContext* ui, ViewBlock* view,
 bool render_paint_boundary_layers(PaintList* paint, UiContext* ui, ViewBlock* view, Rect rect,
     RenderExportTargetKind target, bool outer_shadows, const Rect* background_area = nullptr);
 bool render_border_is_uniform_solid(const BorderProp* border);
+bool render_border_has_uniform_color(const BorderProp* border, bool opaque_only = false);
 bool render_paint_boundary_emit_solid_border(PaintList* paint_list, BorderProp* border, Rect rect);
 bool render_paint_boundary_emit_outer_shadows(PaintList* paint_list, ViewBlock* view,
                                               float x, float y);

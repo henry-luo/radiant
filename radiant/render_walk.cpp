@@ -414,6 +414,10 @@ void render_walk_inline(RenderBackend* backend, RenderWalkState* state, ViewSpan
             backend->begin_effect_group(backend->ctx, &group);
         }
 
+        if (span->bound && !view_visibility_is_hidden(span) && render_inline_has_nested_box(span) &&
+            !render_inline_nested_boundary(backend->ctx, span, state->x, state->y, backend->render_bound)) {
+            log_error("[INLINE_BOUNDARY] cannot collect nested inline fragments");
+        }
         if (backend->begin_inline_children) {
             backend->begin_inline_children(backend->ctx, span);
         }

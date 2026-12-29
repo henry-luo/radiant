@@ -21,6 +21,14 @@ struct LayoutRubyTextFragment {
     bool emitted;
 };
 
+struct RubyDistribution {
+    TextRect* first_rect;
+    TextRect* last_rect;
+    View* first_leaf;
+    View* last_leaf;
+    float leading, trailing, per_gap;
+};
+
 struct LayoutRubyBox {
     DomNode** nodes;
     int node_count;
@@ -35,6 +43,7 @@ struct LayoutRubyBox {
     IntrinsicSizes sizes;
     float natural_start;
     float natural_width;
+    RubyDistribution spacing;
     LayoutRubyTextFragment* fragment;
     bool fragmented;
     int fragment_line;
@@ -50,6 +59,7 @@ struct LayoutRubyLevel {
     LayoutRubyLevel* next;
     int box_count;
     bool annotation;
+    LayoutContextScope* base_flow; // borrowed only while emitting this reading
     Linebox line;
 };
 
@@ -741,6 +751,13 @@ static BoxEdges ruby_unit_margin_edges(View* view) {
     return margin;
 }
 
+static float ruby_typographic_ascent(FontHandle* face, float em) {
+    TypoMetrics typo = get_os2_typo_metrics(face);
+    float total = typo.ascender + typo.descender;
+    if (!typo.valid || total <= 0.0f) return -1.0f;
+    return em * typo.ascender / total;
+}
+
 static bool ruby_text_em_extents(ViewText* text, const TextRect* fragment, float em,
         float* before, float* after) {
     if (!text || !text->font || !text->font->font_handle) return false;
@@ -765,16 +782,45 @@ static bool ruby_text_em_extents(ViewText* text, const TextRect* fragment, float
             if (!face) continue;
             included_primary |= face == primary;
             fallback |= face != primary;
-            TypoMetrics typo = get_os2_typo_metrics(face);
+            float ascent = ruby_typographic_ascent(face, em);
             font_handle_release(face);
-            float total = typo.ascender + typo.descender;
-            if (!typo.valid || total <= 0.0f) return false;
-            float ascent = em * typo.ascender / total;
+            if (ascent < 0.0f) return false;
             *before = max(*before, ascent);
             *after = max(*after, em - ascent);
         }
     }
     return fallback;
+}
+
+static Rect ruby_interlinear_font_bounds(Rect bounds, const FontProp* font,
+        ViewText* text = nullptr, const TextRect* fragment = nullptr) {
+    if (!font || !font->font_handle) return bounds;
+    float em = font_prop_used_size(font);
+    if (em <= 0.0f) return bounds;
+    float ascent = 0.0f, descent = 0.0f;
+    font_get_content_area_split(font->font_handle, &ascent, &descent);
+    // the source cell still belongs to the primary font. Trim only the space
+    // outside the em boxes of all glyph faces on this side of the column.
+    float over = 0.0f, under = 0.0f;
+    if (text && text->font && text->font->font_handle == font->font_handle &&
+            ruby_text_em_extents(text, fragment, em, &over, &under)) {
+        float top = floorf(max(0.0f, ascent - over));
+        float bottom = floorf(max(0.0f, descent - under));
+        if (bounds.height >= top + bottom) {
+            bounds.y += top;
+            bounds.height -= top + bottom;
+        }
+        return bounds;
+    }
+    // trim only internal leading. A short ascent or descent cannot shrink the em itself.
+    float leading = min(bounds.height, ascent + descent) - em;
+    if (leading <= 0.0f) return bounds;
+    float em_ascent = ruby_typographic_ascent(font->font_handle, em);
+    if (em_ascent < 0.0f) return bounds;
+    float before = min(leading, max(0.0f, ascent - roundf(em_ascent)));
+    bounds.y += before;
+    bounds.height -= leading;
+    return bounds;
 }
 
 // interlinear stacking uses the face's typographic em box. Keep extra cell
@@ -800,34 +846,7 @@ static Rect ruby_interlinear_bounds(View* view, Rect bounds, const TextRect* fra
         }
         font = span->font;
     }
-    if (!font || !font->font_handle) return bounds;
-    float em = font_prop_used_size(font);
-    if (em <= 0.0f) return bounds;
-    float ascent = 0.0f, descent = 0.0f;
-    font_get_content_area_split(font->font_handle, &ascent, &descent);
-    // the source cell still belongs to the primary font. Trim only the space
-    // outside the em boxes of all glyph faces on this side of the column.
-    float over = 0.0f, under = 0.0f;
-    if (text && text->font && text->font->font_handle == font->font_handle &&
-            ruby_text_em_extents(text, fragment, em, &over, &under)) {
-        float top = floorf(max(0.0f, ascent - over));
-        float bottom = floorf(max(0.0f, descent - under));
-        if (bounds.height >= top + bottom) {
-            bounds.y += top;
-            bounds.height -= top + bottom;
-        }
-        return bounds;
-    }
-    // trim only internal leading. A short ascent or descent cannot shrink the em itself.
-    float leading = min(bounds.height, ascent + descent) - em;
-    if (leading <= 0.0f) return bounds;
-    TypoMetrics typo = get_os2_typo_metrics(font->font_handle);
-    float total = typo.ascender + typo.descender;
-    if (!typo.valid || total <= 0.0f) return bounds;
-    float before = min(leading, max(0.0f, ascent - roundf(em * typo.ascender / total)));
-    bounds.y += before;
-    bounds.height -= leading;
-    return bounds;
+    return ruby_interlinear_font_bounds(bounds, font, text, fragment);
 }
 
 static Rect ruby_flow_bounds(View* view, Rect bounds, bool trim_leading, const TextRect* fragment = nullptr) {
@@ -987,7 +1006,12 @@ static Rect ruby_base_level_bounds(ViewSpan* ruby, LayoutRubyLevel* level, Rect 
     // CSS Ruby §3.1.2 substitutes an inherited-font base only when no real base box supplies the envelope.
     bool present = explicit_box || bounds.height > 0.0f;
     if (has_base) *has_base = present;
-    return present ? bounds : empty_base;
+    if (present) return bounds;
+    // the anonymous base has the inherited font, without the container's decorations.
+    // match the typographic edges of a real empty inline during both layout passes.
+    if (ruby->view_type == RDT_VIEW_INLINE)
+        return ruby_interlinear_font_bounds(empty_base, ruby->font);
+    return empty_base;
 }
 
 static bool ruby_level_has_visible_boxes(LayoutRubyLevel* level) {
@@ -996,13 +1020,10 @@ static bool ruby_level_has_visible_boxes(LayoutRubyLevel* level) {
     return false;
 }
 
-struct RubyDistribution {
-    TextRect* first_rect;
-    TextRect* last_rect;
-    View* first_leaf;
-    View* last_leaf;
-    float leading, trailing, per_gap;
-};
+static CssEnum ruby_box_alignment(LayoutRubyBox* box, DomElement* inheritance_parent) {
+    return css_prop_compute_cascaded_keyword(box && box->element ? box->element : inheritance_parent,
+        CSS_PROPERTY_RUBY_ALIGN, CSS_VALUE_SPACE_AROUND);
+}
 
 static RubyDistribution ruby_distribution(LayoutRubyBox* box, DomElement* inheritance_parent, float width) {
     float extra = max(0.0f, width - box->natural_width);
@@ -1035,8 +1056,7 @@ static RubyDistribution ruby_distribution(LayoutRubyBox* box, DomElement* inheri
         }
     };
     ruby_walk_box(box, count, no_leave);
-    CssEnum align = css_prop_compute_cascaded_keyword(box->element ? box->element : inheritance_parent,
-        CSS_PROPERTY_RUBY_ALIGN, CSS_VALUE_SPACE_AROUND);
+    CssEnum align = ruby_box_alignment(box, inheritance_parent);
     float per_gap = 0.0f, leading = 0.0f, trailing = 0.0f;
     if (align != CSS_VALUE_START) {
         if ((align == CSS_VALUE_SPACE_AROUND || align == CSS_VALUE_SPACE_BETWEEN) && opportunities > 0) {
@@ -1056,7 +1076,8 @@ static void ruby_align_box(LayoutRubyBox* box, DomElement* inheritance_parent,
         if (box->fragmented) layout_shift_inline_fragment(box->nodes[index], box->fragment_line, shift, 0.0f);
         else layout_shift_inline_flow(static_cast<View*>(box->nodes[index]), shift, 0.0f);
     }
-    const RubyDistribution spacing = ruby_distribution(box, inheritance_parent, width);
+    box->spacing = ruby_distribution(box, inheritance_parent, width);
+    const RubyDistribution& spacing = box->spacing;
     bool leading_on_text = spacing.first_leaf && spacing.first_leaf->view_type == RDT_VIEW_TEXT;
     bool trailing_on_text = spacing.last_leaf && spacing.last_leaf->view_type == RDT_VIEW_TEXT;
     ViewElement* leading_owner = leading_on_text ? nullptr : layout_parent_box(spacing.first_leaf);
@@ -1115,6 +1136,53 @@ static void ruby_measure_used_level(LayoutRubyLevel* level) {
         box->natural_start = bounds.x;
         box->natural_width = bounds.width;
         box->sizes.min_content = box->sizes.max_content = bounds.width;
+    }
+}
+
+// CSS Position 3 §3.5.3: the static inline cursor participates in alignment
+// without becoming a base, consuming width or changing annotation pairing.
+static void ruby_align_static_cursors(ViewSpan* ruby, LayoutRubyModel* model, float offset) {
+    int source = 0;
+    for (LayoutRubySegment* segment = model->first; segment; segment = segment->next) {
+        LayoutRubyLevel* base = &segment->base;
+        float natural = 0.0f;
+        for (LayoutRubyBox* box = base->first; box; box = box->next) natural += box->natural_width;
+        float cursor = offset;
+        if (natural == 0.0f && ruby_box_alignment(base->first, base->element ? base->element : ruby) != CSS_VALUE_START)
+            cursor += segment->width * 0.5f;
+        offset += segment->width - natural;
+        LayoutRubyBox* unit = base->first;
+        auto visit = [&](View* view, int) {
+            if (layout_view_is_out_of_flow(view)) {
+                ViewBlock* child = lam::view_as_block(view);
+                if (layout_block_is_out_of_flow_positioned(child) &&
+                    !child->positionp()->has_left && !child->positionp()->has_right &&
+                    layout_element_was_inline(child, false)) child->x += cursor;
+                return false;
+            }
+            while (unit && !unit->spacing.last_leaf) unit = unit->next;
+            if (ViewText* text = lam::view_as<RDT_VIEW_TEXT>(view)) {
+                // the preceding run owns distributed spacing at a shared boundary.
+                for (TextRect* rect = text->rect; rect; rect = rect->next)
+                    cursor += rect->ruby_alignment_advance;
+            } else if (unit && natural > 0.0f) {
+                // atomic edges keep their original border box and have no TextRect.
+                if (view == unit->spacing.first_leaf) cursor += unit->spacing.leading;
+                if (view == unit->spacing.last_leaf) cursor += unit->spacing.trailing;
+            }
+            if (unit && view == unit->spacing.last_leaf) unit = unit->next;
+            return view->view_type == RDT_VIEW_INLINE && view->as_element()->display.inner != CSS_VALUE_RUBY;
+        };
+        int limit = segment->next ? segment->source_end : model->node_count;
+        for (; source < limit; source++) {
+            View* node = model->nodes[source];
+            if (model->source_flow[source] != RubySourceFlow::Base) continue;
+            if (layout_ruby_annotation_node(node)) {
+                if (natural > 0.0f) cursor = offset;
+                continue;
+            }
+            layout_walk_view_tree(node, visit, [](View*, int) {}, false, 0, false, node->next());
+        }
     }
 }
 
@@ -1271,7 +1339,31 @@ static float ruby_base_content_baseline(LayoutContext* context, LayoutRubyLevel*
     return found ? baseline - bounds.y : bounds.height;
 }
 
-static void ruby_contribute_line_metrics(LayoutContext* context, const Linebox* base_line,
+static float ruby_empty_base_strut(LayoutContext* context, LayoutRubyLevel* level, bool* has_content) {
+    // CSS Inline §5.3: a glyphless inline with normal line-height contributes
+    // its first font's strut, even though stacking uses the typographic edges.
+    float inherited = context->block.line_height_is_normal ? context->block.line_height : 0.0f;
+    if (!level->first) return inherited;
+    float height = 0.0f;
+    for (LayoutRubyBox* box = level->first; box; box = box->next) {
+        *has_content = box->natural_width > 0.0f;
+        for (int i = 0; i < box->node_count && !*has_content; i++)
+            *has_content = layout_view_has_line_content(box->nodes[i]);
+        if (*has_content) return 0.0f;
+        ViewSpan* span = lam::view_as<RDT_VIEW_INLINE>(box->element);
+        if (!span) {
+            height = max(height, inherited);
+            continue;
+        }
+        // explicit leading on the base itself can already accommodate the reading.
+        CssValue line_height = layout_cascaded_line_height(context, lam::unsafe_view_block_api_span(span));
+        if (css_value_keyword_equals(&line_height, CSS_VALUE_NORMAL))
+            height = max(height, span->content_height);
+    }
+    return height;
+}
+
+static void ruby_contribute_line_metrics(LayoutContext* context, ViewSpan* ruby, const Linebox* base_line,
         LayoutRubyLevel* base, float base_baseline, float base_line_height, Rect bounds,
         float over, float under) {
     if (base_line->has_initial_letter && over <= 0.0f && under <= 0.0f) return;
@@ -1287,10 +1379,21 @@ static void ruby_contribute_line_metrics(LayoutContext* context, const Linebox* 
         over = 0.0f;
     }
     // CSS Ruby §3.6 reserves repeated-line spacing; annotations may overflow their own line box.
+    // a sibling's reading on the opposite side cannot accommodate this one.
+    bool horizontal_base = !base_line->has_initial_letter &&
+        !layout_block_inline_axis_is_vertical(context->block.flow_box);
+    if (horizontal_base) {
+        base_baseline -= base_line->ruby_annotation_over_shift;
+        base_line_height -= base_line->ruby_annotation_over_shift + base_line->ruby_annotation_end_shift;
+    }
+    bool has_content = false;
+    if (bounds.height > 0.0f)
+        bounds.height = max(bounds.height, ruby_empty_base_strut(context, base, &has_content));
     float extra = max(0.0f, bounds.height + over + under - base_line_height);
     float half_leading = max(0.0f, (base_line_height - bounds.height) * 0.5f);
     float over_excess = max(0.0f, over - half_leading);
     float under_excess = max(0.0f, under - half_leading);
+    bool over_at_end = layout_line_over_is_block_end(context->block.flow_box);
     if (base_line->has_baseline_shift || (context->block.line_height_is_normal &&
             base_line->max_normal_line_height > context->block.line_height)) {
         // normal leading follows the actual faces. Neither a shifted baseline nor
@@ -1313,20 +1416,38 @@ static void ruby_contribute_line_metrics(LayoutContext* context, const Linebox* 
     }
     float over_leading = excess > 0.0f ? extra * over_excess / excess : 0.0f;
     float under_leading = excess > 0.0f ? extra * under_excess / excess : 0.0f;
-    // block-start space hosts the corresponding semantic side of this line's baseline metrics.
     if (context->block.is_first_line) {
-        float* leading = layout_line_over_is_block_end(context->block.flow_box) ? &under_leading : &over_leading;
+        float* leading = over_at_end ? &under_leading : &over_leading;
+        // the first line has no preceding half-leading. Measure the ruby
+        // strut's start side before the DOM font cell clips the em box.
+        const FontProp* font = ruby->font;
+        if (half_leading > 0.0f && has_content && *leading > 0.0f && font && font->font_handle) {
+            float em = font_prop_used_size(font);
+            float ascent = ruby_typographic_ascent(font->font_handle, em);
+            if (ascent >= 0.0f) {
+                float room = over_at_end ? base_line_height - base_baseline - (em - roundf(ascent))
+                                         : base_baseline - roundf(ascent);
+                *leading = max(*leading, (over_at_end ? under : over) - max(0.0f, room));
+            }
+        }
+        // a continuation separated from its start edge must supply its own leading.
+        context->line.ruby_annotation_start_leading = max(context->line.ruby_annotation_start_leading, *leading);
         *leading = max(0.0f, *leading - context->block.annotation_start_space);
     }
     float before = base_baseline + over_leading;
     float after = max(0.0f, base_line_height - base_baseline) + under_leading;
-    bool over_at_end = layout_line_over_is_block_end(context->block.flow_box);
+    // only leading that actually moves the line contributes to its static positions.
+    if (horizontal_base) {
+        float start_growth = before - context->line.max_ascender;
+        context->line.ruby_annotation_over_shift += max(0.0f, min(start_growth, over_leading));
+    }
     float end_growth = over_at_end ? before - context->line.max_ascender : after - context->line.max_descender;
     context->line.ruby_annotation_end_shift += max(0.0f, min(end_growth,
         over_at_end ? over_leading : under_leading));
     context->line.max_ascender = max(context->line.max_ascender, before);
     context->line.max_descender = max(context->line.max_descender, after);
-    context->line.ruby_annotation_min_line_height = max(context->line.ruby_annotation_min_line_height, before + after);
+    context->line.ruby_annotation_min_line_height = max(context->line.ruby_annotation_min_line_height,
+        context->line.max_ascender + context->line.max_descender);
 }
 
 static bool ruby_level_has_content(const LayoutRubyLevel* level, Rect bounds) {
@@ -1351,7 +1472,7 @@ static void ruby_place_annotation_levels(LayoutContext* context, ViewSpan* ruby,
         else over = max(over, distance);
     };
     ruby_position_annotation_levels(ruby, segment, base, context->block.line_number, false, contribute);
-    if (visible) ruby_contribute_line_metrics(context, base_line, &segment->base,
+    if (visible) ruby_contribute_line_metrics(context, ruby, base_line, &segment->base,
         baseline, line_height, base, over, under);
 }
 
@@ -1478,6 +1599,13 @@ bool layout_ruby_in_annotation_level(LayoutContext* context) {
     return context->active_ruby_level && context->active_ruby_level->annotation;
 }
 
+LayoutContextScope* layout_ruby_float_owner(LayoutContext* context, BlockContext* parent) {
+    LayoutRubyLevel* level = context->active_ruby_level.get();
+    LayoutContextScope* owner = level ? level->base_flow : nullptr;
+    // a nested block (e.g. an inline-block in the reading) owns its own floats.
+    return owner && parent->parent == &owner->saved_block ? owner : nullptr;
+}
+
 bool layout_ruby_annotation_outside_line(LayoutContext* context, ViewSpan* span) {
     // paired readings format in their own line. Neither baseline alignment
     // nor empty-inline repair may use the base line's strut for a reading.
@@ -1589,7 +1717,9 @@ static void ruby_layout_annotation_level(LayoutContext* context, LayoutRubyLevel
         ruby_measure_used_level(level);
         return;
     }
+    level->base_flow = &state;
     ruby_flow_level(context, level);
+    level->base_flow = nullptr;
     LayoutRubyTextFragment* fragment = level->first ? level->first->fragment : nullptr;
     // CSS Text §4.1.3 trims each parallel fragment's separator before ruby-align distributes its space.
     if (fragment && level->first->fragmented && fragment->last + 1 < fragment->plan.count)
@@ -1803,10 +1933,11 @@ static bool ruby_finish_segment_flow(LayoutContext* context, ViewSpan* ruby,
         const RubySourceFlowOrigin& origin, bool source_fragments, float preceding_space = 0.0f) {
     // whole units and selected text fragments commit through one column/baseline stage.
     ruby_measure_used_level(&segment->base);
-    float start = ruby_base_flow_start(context, &segment->base, origin);
     Linebox base_line = context->line;
     for (LayoutRubyLevel* level = segment->annotations; level; level = level->next)
         ruby_layout_annotation_level(context, level, &base_line, segment->width);
+    // a float in a reading can change the available band after base emission.
+    float start = ruby_base_flow_start(context, &segment->base, origin);
     ruby_resolve_segment_columns(segment, scope, &model->failed);
     if (model->failed) return false;
     float height = 0.0f;
@@ -2488,6 +2619,11 @@ static void ruby_layout_children(LayoutContext* context, ViewSpan* ruby, LayoutR
         cursor += segment->width;
     }
     float advance = cursor - start - end_overhang;
+    // an anonymous run shares its parent with other inlines. Scan only the model's sources.
+    if (!fragmented_base && context->block.direction == CSS_VALUE_LTR &&
+            layout_element_writing_mode(ruby) == WM_HORIZONTAL_TB &&
+            (run || (inline_root && inline_span_has_out_of_flow_descendant(ruby))))
+        ruby_align_static_cursors(ruby, &model, -overhang);
     context->line.advance_x += advance - natural_advance;
     if (ext) {
         ext->has_empty_ruby_base = !has_base;

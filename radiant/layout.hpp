@@ -1853,6 +1853,7 @@ bool layout_text_is_collapsible_whitespace(DomNode* node,
                                            size_t start_index = 0,
                                            size_t length = SIZE_MAX);
 bool layout_inline_is_collapsed_whitespace_only(ViewSpan* span);
+DomNode* inline_next_participating_child(DomNode* node);
 inline bool layout_white_space_collapses(CssEnum white_space) {
     return white_space == CSS_VALUE_NORMAL || white_space == CSS_VALUE_NOWRAP ||
            white_space == CSS_VALUE_PRE_LINE || white_space == 0;
@@ -1905,6 +1906,7 @@ void layout_text_reset_kerning_context(LayoutContext* context);
 bool view_is_collapsed_whitespace_text(View* view);
 bool layout_intrinsic_node_is_collapsible_space_only(DomNode* node);
 float layout_intrinsic_collapsed_space_width(LayoutContext* context, DomNode* source);
+float layout_intrinsic_repeated_space_width(LayoutContext* context, DomNode* source);
 // facts encountered while scanning for the nearest base character at a min-content boundary.
 struct LayoutRubyTextEdge {
     DomElement* container = nullptr;
@@ -1920,9 +1922,10 @@ uint32_t layout_adjacent_inline_codepoint(DomNode* node, bool backwards,
 bool layout_atomic_inline_boundary_allows_soft_wrap(LayoutContext* lycon,
     DomNode* node, bool before);
 bool layout_inline_text_boundary_break(LayoutContext* lycon, DomNode* owner,
-    uint32_t before, uint32_t after, bool used_breaks = false);
+    uint32_t before, uint32_t after, bool used_breaks = false, bool* emergency_only = nullptr);
 bool layout_text_combine_upright_applies(DomNode* text_node);
 float layout_inline_end_edge(ViewSpan* span);
+float layout_inline_fragment_edge_width(DomNode* node, bool start, bool at_source_edge, bool rtl = false);
 float layout_inline_span_edge_extent(ViewSpan* span, bool rtl, bool start_edge,
                                       bool include_margin);
 bool text_codepoint_has_zero_advance(uint32_t codepoint);
@@ -2647,6 +2650,7 @@ typedef struct LineMetricsSnapshot {
     float max_css_baseline_ascender;
     float ruby_annotation_min_line_height;
     float ruby_annotation_over_shift;
+    float ruby_annotation_start_leading;
     float ruby_annotation_end_shift;
     float initial_letter_origin_advance;
     bool has_initial_letter;
@@ -2723,6 +2727,7 @@ typedef struct Linebox {
     bool has_native_metrics; // native line stacking supplies the signed baseline and allocation
     float ruby_annotation_min_line_height; // block-side ruby annotation extent outside the base line
     float ruby_annotation_over_shift; // extra block-start space required by ruby annotations
+    float ruby_annotation_start_leading; // before borrowing space from the first fragment's edge
     float ruby_annotation_end_shift; // trailing space added beyond the base strut
     float initial_letter_origin_advance; // raised-cap displacement already applied to this line
     bool has_initial_letter; // line contains an initial whose origin line may need ruby metrics
@@ -2759,7 +2764,7 @@ typedef struct Linebox {
     float max_atomic_inline_height; // max margin-box height from inline-block/replaced descendants
     float max_text_ascender;        // maximum baseline-relative ascent from text on this line
     float max_text_descender;       // maximum baseline-relative descent from text on this line
-    bool has_different_inline_font; // true if any inline text uses a different font from the block's strut
+    bool has_different_inline_font; // an inline strut or text run uses a different font from the line's strut
     bool has_inline_font_size_difference; // an inline text run uses a distinct em size from the line strut
     float max_normal_line_height;   // max normal line-height across all inline boxes on this line
     bool has_c1_control_text;       // true when line contains visible C1 control glyphs
@@ -2811,6 +2816,12 @@ typedef struct Linebox {
     float max_bottom_height = 0;     // CSS 2.1 §10.8.1: max height of vertical-align:bottom elements
     float trailing_letter_spacing;   // CSS Text 3 §8: letter-spacing after the last character on a line;
                                      // trimmed at line breaks since letter-spacing is not applied at line ends
+
+    inline void note_inline_font(const FontBox* font) {
+        // a smaller font can need alignment even when it does not enlarge the line.
+        if (!has_different_inline_font && font_box_handle(font) != font_box_handle(&line_start_font))
+            has_different_inline_font = true;
+    }
 
     inline void clear_trailing_space() {
         trailing_space_width = 0.0f;
@@ -5079,6 +5090,8 @@ View* layout_inline_span_edge_leaf(ViewSpan* span, bool source_end,
     float* relative_offset = nullptr);
 void layout_shift_preceding_inline_line_views(LayoutContext* lycon,
     View* view, float offset, bool include_inline_ancestors = false);
+void layout_shift_preceding_inline_line_views(Linebox* line, int line_number,
+    View* view, float offset, bool include_inline_ancestors);
 void layout_bidi_line(LayoutContext* lycon);
 void layout_place_bidi_static_inline(ViewBlock* block, float line_x, int level);
 int layout_find_first_strong_direction(DomNode* node, bool skip_explicit_dir);
@@ -5089,14 +5102,16 @@ CssEnum layout_inline_boundary_keyword(DomElement* element, CssPropertyCode prop
 bool layout_text_run_has_uniform_rtl_order(const unsigned char* text, size_t length);
 CssEnum layout_resolve_line_base_direction(LayoutContext* lycon);
 bool layout_inline_span_has_content_on_line(View* view, int line_number);
-bool layout_inline_span_owns_source_edge(ViewSpan* span, int line_number, bool end);
-bool layout_inline_line_bounds(LayoutContext* context, ViewSpan* span, int line_number, Rect* bounds);
+bool layout_inline_span_owns_fragment_edge(ViewSpan* span, int line_number, bool end);
+bool layout_inline_line_bounds(LayoutContext* context, ViewSpan* span, int line_number, Rect* bounds,
+                               bool include_inline_edges = true);
 void layout_inline_record_advance(LayoutContext* context, ViewSpan* span, float start, float end);
 void layout_shift_inline_fragment(View* root, int line_number, float offset_x, float offset_y);
 void layout_shift_inline_fragment(View* root, int line_number, float offset_x, float offset_y,
     float break_offset_x);
 void layout_shift_inline_flow(View* root, float offset_x, float offset_y);
-bool layout_inline_boundary_allows_soft_wrap(LayoutContext* context, DomNode* source);
+bool layout_inline_boundary_allows_soft_wrap(LayoutContext* context, DomNode* source,
+    bool* emergency_only = nullptr);
 bool layout_shift_span_current_line(LayoutContext* context, float offset, ViewSpan* span);
 void place_rtl_initial_letter_line(LayoutContext* lycon);
 void adjust_text_bounds(ViewText* text);
@@ -5902,10 +5917,25 @@ void recompute_span_bounding_box_after_line_layout(
 void layout_apply_ruby_column_geometry(ViewSpan* ruby);
 bool ruby_has_text_box_trim_ancestor(const ViewSpan* ruby, uint8_t trim);
 bool inline_span_has_multiple_line_fragments(ViewSpan* span);
+bool inline_span_has_out_of_flow_descendant(ViewSpan* span);
 bool inline_has_axis_edge_decoration(ViewSpan* span, bool rtl, bool start_edge,
                                       bool include_margin = false);
 typedef bool (*LayoutInlineFragmentFn)(void*, RdtLogicalRect, bool first, bool last, float offset, float extent);
-bool layout_inline_visit_fragments(ViewSpan* span, LayoutInlineFragmentFn visitor, void* context);
+inline bool layout_fragment_edges(ViewSpan* span, bool first, bool last, BoundaryProp* boundary,
+                                  BorderProp* border, CssBoxSide start = CSS_BOX_SIDE_LEFT,
+                                  CssBoxSide end = CSS_BOX_SIDE_RIGHT) {
+    // resolve cut edges and radii on each line or column's own copy (CSS Break §5.4).
+    bool clone = span->blk && span->block()->rare().box_decoration_break == CSS_VALUE_CLONE;
+    if (boundary->border) {
+        *border = *boundary->border;
+        boundary->border = lam::own(border);
+    }
+    if (!first && !clone) { boundary->padding.values[start] = 0.0f; border->width.values[start] = 0.0f; }
+    if (!last && !clone) { boundary->padding.values[end] = 0.0f; border->width.values[end] = 0.0f; }
+    return clone;
+}
+bool layout_inline_visit_fragments(ViewSpan* span, LayoutInlineFragmentFn visitor, void* context,
+                                   bool decoration = false);
 bool layout_inline_span_has_in_flow_block_child(ViewSpan* span,
                                                 bool include_inline_table = false);
 bool layout_inline_child_is_block_split(DomNode* node);
@@ -6223,12 +6253,21 @@ struct LayoutLineBox {
     float block_start, block_extent;
 };
 
+struct LayoutChildLine {
+    lam::Up<ViewBlock> owner;
+    float extent;
+    float start_leading;
+    float borrowed_start;
+};
+
 // tier-3: completed outer lines are consumed before this borrowed stack scope leaves layout.
 struct LayoutLineBoxScope {
     lam::Up<LayoutContext> context;
     lam::Up<LayoutLineBoxScope> previous;
     lam::Up<ViewBlock> owner;
     lam::ArrayList<LayoutLineBox> lines{MEM_CAT_LAYOUT, 0};
+    LayoutChildLine first_child_line{};
+    int child_lines = 0;
     bool failed = false;
     bool active = true;
     LayoutLineBoxScope(LayoutContext* layout, ViewBlock* block)

@@ -181,13 +181,14 @@ void render_inline_view(RasterRenderContext* rdcon, ViewSpan* view_span) {
                                           : RenderEffectGroup{};
     bool self_hidden = view_visibility_is_hidden(view_span);
 
-    // Render border/outline for inline elements.
-    // Background is rendered per-line-fragment in render_text_view so that
-    // wrapping inline elements (e.g. <code> spanning two lines) don't fill
-    // the entire bounding-box rectangle with background color. Borders are
-    // handled by the same text-fragment path so rounded inline decorations
-    // break at line boundaries instead of enclosing the aggregate span box.
-    if (!self_hidden && view_span->bound) {
+    // a wrapper can have no direct text at all. Mixed children share its line decoration.
+    if (!self_hidden && view_span->bound && render_inline_has_nested_box(view_span)) {
+        auto paint = [](RenderContext* context, ViewBlock* fragment, float, float) {
+            render_bound(static_cast<RasterRenderContext*>(context), fragment);
+        };
+        if (!render_inline_nested_boundary(rdcon, view_span, 0.0f, 0.0f, paint)) rdcon->paint_failed = true;
+    } else if (!self_hidden && view_span->bound) {
+        // text-only inlines paint backgrounds and borders at their text fragments.
         BoundaryProp boundary = *view_span->boundary();
         boundary.background = nullptr;
         if (!view_inline_edge_style(view_span) ||

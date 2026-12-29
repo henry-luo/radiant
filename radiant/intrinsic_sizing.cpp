@@ -2898,6 +2898,11 @@ float layout_intrinsic_collapsed_space_width(LayoutContext* lycon, DomNode* sour
     return width;
 }
 
+float layout_intrinsic_repeated_space_width(LayoutContext* context, DomNode* source) {
+    return intrinsic_node_has_collapsible_space_at_edge(source, false)
+        ? layout_intrinsic_collapsed_space_width(context, source) : 0.0f;
+}
+
 static bool intrinsic_pseudo_child_is_materialized(DomElement* element, bool is_before) {
     if (!element || !element->pseudo_prop()) return false;
 
@@ -6070,9 +6075,9 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
                 }
                 // CSS Text §4.1.1: remove the repeated space from the
                 // unwrapped line and from a nonwrapping child's first segment.
-                if (inline_run_ends_with_collapsible_space &&
-                    intrinsic_node_has_collapsible_space_at_edge(child, false)) {
-                    float repeated = layout_intrinsic_collapsed_space_width(lycon, child);
+                float repeated = inline_run_ends_with_collapsible_space
+                    ? layout_intrinsic_repeated_space_width(lycon, child) : 0.0f;
+                if (repeated != 0.0f) {
                     inline_max_sum -= min(inline_max_sum, repeated);
                     if (get_text_wrap_mode_value(child, lycon) == CSS_VALUE_NOWRAP &&
                         child_sizes.first_segment_min >= repeated)

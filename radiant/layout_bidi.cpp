@@ -54,6 +54,7 @@ typedef struct BidiSpanInfo {
     int max_visual;
     float left_edge;
     float right_edge;
+    float provisional_start_edge;
     float flow_start_edge;
 } BidiSpanInfo;
 
@@ -331,6 +332,13 @@ static void bidi_count_views(LayoutContext* lycon, View* view, int line_number, 
                  used_direction != direction)) {
                 counts->has_bidi_layout_feature = true;
             }
+            // even plain LTR text in an RTL block needs visual placement when
+            // the provisional leading edge differs from the visual one.
+            if (!counts->has_bidi_layout_feature && direction != lycon->block.direction &&
+                    view_inline_edge_style(span) &&
+                    layout_inline_span_edge_extent(span, false, true, true) !=
+                    layout_inline_span_edge_extent(span, false, false, true))
+                counts->has_bidi_layout_feature = true;
             counts->spans++;
             if (!combines && layout_inline_span_isolate(span)) {
                 // CSS Writing Modes: an isolate participates in the parent
@@ -378,13 +386,6 @@ static void bidi_count_views(LayoutContext* lycon, View* view, int line_number, 
     auto no_leave = [](View*, int) {};
     // count neutral static anchors without entering their independent flow.
     layout_walk_view_tree(view, visit, no_leave, false, depth);
-}
-
-static float bidi_span_edge_width(ViewSpan* span, bool left) {
-    // A display:contents span has no box, so its decorations cannot shift bidi text.
-    if (!span || !span->bound || span->display.outer == CSS_VALUE_CONTENTS) return 0.0f;
-    // bidi works in line coordinates, including top/bottom decorations in vertical flows.
-    return layout_inline_span_edge_extent(span, false, left, true);
 }
 
 static BidiCharFragment* bidi_append_atomic_fragment(
@@ -591,12 +592,14 @@ static void bidi_fill_views(LayoutContext* lycon, View* view, int line_number, i
             span_info->depth = depth;
             span_info->min_visual = INT_MAX;
             span_info->max_visual = -1;
-            span_info->left_edge = bidi_span_edge_width(span_info->span, true);
-            span_info->right_edge = bidi_span_edge_width(span_info->span, false);
+            span_info->left_edge = layout_inline_span_edge_extent(span, false, true, true);
+            span_info->right_edge = layout_inline_span_edge_extent(span, false, false, true);
             bool rtl = layout_inherited_direction_is_rtl(span_info->span->first_placed_child());
-            bool clone = inline_box_decoration_break_value(span_info->span) == CSS_VALUE_CLONE;
-            bool owns_start = clone || layout_inline_span_owns_source_edge(span_info->span, line_number, false);
-            bool owns_end = clone || layout_inline_span_owns_source_edge(span_info->span, line_number, true);
+            bool owns_start = layout_inline_span_owns_fragment_edge(span, line_number, false);
+            bool owns_end = layout_inline_span_owns_fragment_edge(span, line_number, true);
+            // layout_inline advances in the block's direction before isolate reordering.
+            span_info->provisional_start_edge = !owns_start ? 0.0f :
+                lycon->block.direction == CSS_VALUE_RTL ? span_info->right_edge : span_info->left_edge;
             // CSS Break §5.4 slices inline decorations at source boundaries, including RTL continuations.
             if (!(rtl ? owns_end : owns_start)) span_info->left_edge = 0.0f;
             if (!(rtl ? owns_start : owns_end)) span_info->right_edge = 0.0f;
@@ -608,6 +611,7 @@ static void bidi_fill_views(LayoutContext* lycon, View* view, int line_number, i
                 // by its complete atomic border box, including inline padding.
                 span_info->left_edge = 0.0f;
                 span_info->right_edge = 0.0f;
+                span_info->provisional_start_edge = 0.0f;
                 span_info->flow_start_edge = 0.0f;
                 Rect bounds = {span->x, span->y, span->width, span->height};
                 // a published single column includes alignment space around atomic base content.
@@ -1048,7 +1052,7 @@ static float bidi_line_origin(BidiCharFragment* chars, BidiSpanInfo* spans,
     for (int index = 0; index < span_count; index++) {
         const BidiSpanInfo& span = spans[index];
         if (first >= span.logical_start && first <= span.logical_end)
-            origin -= span.flow_start_edge;
+            origin -= span.provisional_start_edge;
     }
     return origin;
 }
@@ -1275,21 +1279,26 @@ static void bidi_refresh_bounds(View* view, int line_number,
 
 static void bidi_position_forced_breaks(View* view, int line_number,
                                          CssEnum direction, float left,
-                                         float right) {
+                                         float right, ViewSpan* end_isolate) {
     if (!view) return;
     for (View* current = view; current; current = current->next()) {
         if (current->view_type == RDT_VIEW_BR) {
             if (current->inline_line_number == line_number && !layout_ruby_annotation_content(current)) {
-                // CSS Writing Modes places a forced break at the visual end
-                // of its bidi paragraph, not at the logical child-list end.
-                current->x = direction == CSS_VALUE_RTL ? left : right;
+                // the break is inside the isolate, before any cloned end edge.
+                // the parent sees the complete margin box as an atomic item.
+                Rect content;
+                if (end_isolate && view_geometry_dom_is_descendant(current, end_isolate) &&
+                        layout_inline_line_bounds(nullptr, end_isolate, line_number, &content, false))
+                    current->x = direction == CSS_VALUE_RTL ? content.x : content.x + content.width;
+                else
+                    current->x = direction == CSS_VALUE_RTL ? left : right;
             }
             continue;
         }
         if (current->view_type == RDT_VIEW_INLINE) {
             ViewSpan* span = lam::view_require<RDT_VIEW_INLINE>(current);
             bidi_position_forced_breaks(span->first_child, line_number,
-                                         direction, left, right);
+                direction, left, right, end_isolate);
         }
     }
 }
@@ -1539,18 +1548,22 @@ static void bidi_resolve_line(LayoutContext* lycon, View* root,
     bidi_publish_text_fragments(lycon, chars, rects, counts.rects, levels);
     float visual_left = FLT_MAX;
     float visual_right = -FLT_MAX;
+    ViewSpan* end_isolate = nullptr;
     for (int i = 0; i < counts.chars; i++) {
         if (chars[i].width <= 0.0f) continue;
         // a forced break follows the advance of the atom, including signed margins.
         float start = chars[i].visual_x - chars[i].atomic_margin_start;
         float width = chars[i].atomic_view ? chars[i].advance_width : chars[i].width;
+        // reordering can put an earlier sibling at the paragraph's visual end.
+        if (line_direction == CSS_VALUE_RTL ? start < visual_left : start + width > visual_right)
+            end_isolate = lam::view_as<RDT_VIEW_INLINE>(chars[i].atomic_view);
         visual_left = min(visual_left, start);
         visual_right = max(visual_right, start + width);
     }
     if (visual_left != FLT_MAX) {
         bidi_position_forced_breaks(
             root, lycon->block.line_number, line_direction,
-            visual_left, visual_right);
+            visual_left, visual_right, end_isolate);
     }
     bidi_refresh_bounds(root, lycon->block.line_number, spans, counts.spans);
     if (max_level > 0) {

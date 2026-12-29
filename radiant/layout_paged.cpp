@@ -6381,11 +6381,8 @@ static bool paged_publish_inline_fragment(void* context, RdtLogicalRect rect, bo
     node->first_fragment = first; node->last_fragment = last; node->paint_box = input->paint;
     if (!input->paint) return true;
     BoundaryProp boundary = *input->span->boundary();
-    BorderProp border = boundary.border ? *boundary.border : BorderProp{};
-    bool clone = input->span->blk && input->span->block()->rare().box_decoration_break == CSS_VALUE_CLONE;
-    if (!first && !clone) { boundary.padding.left = 0.0f; border.width.left = 0.0f; }
-    if (!last && !clone) { boundary.padding.right = 0.0f; border.width.right = 0.0f; }
-    if (boundary.border) boundary.border = lam::own(&border);
+    BorderProp border = {};
+    bool clone = layout_fragment_edges(input->span, first, last, &boundary, &border);
     Rect clip = {rect.x, rect.y, rect.width, rect.height};
     Rect complete = clone ? clip : Rect{rect.x - offset, rect.y, extent, rect.height};
     if (boundary.mask && boundary.mask->active()) {

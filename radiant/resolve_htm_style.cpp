@@ -549,6 +549,13 @@ CssEnum layout_html_ua_white_space(DomElement* element) {
         ? ua.white_space : CSS_VALUE__UNDEF;
 }
 
+static bool html_ua_matches_element(DomElement* element) {
+    // HTML §15.3.4 applies link defaults to :any-link. An empty href still matches.
+    return dom_element_is_html_tag(element, element->tag()) &&
+        (element->tag() != MARKUP_NAME_A ||
+            state_resolve_selector_pseudo_state(nullptr, element, PSEUDO_STATE_LINK));
+}
+
 void layout_inherit_cursor(LayoutContext* lycon, ViewSpan* span) {
     DomElement* element = span;
     DomElement* parent = dom_parent_element(element);
@@ -559,7 +566,7 @@ void layout_inherit_cursor(LayoutContext* lycon, ViewSpan* span) {
     CssEnum cursor = from->cursor;
     CursorImageSpec* images = from->cursor_images;
     HtmlUaElementDefault ua;
-    if (dom_element_is_html_tag(element, element->tag()) &&
+    if (html_ua_matches_element(element) &&
         layout_html_ua_element_default(element->tag(), &ua) && ua.cursor != CSS_VALUE__UNDEF) {
         cursor = ua.cursor;
         images = nullptr;
@@ -681,7 +688,8 @@ bool layout_html_ua_stylesheet(StrBuf* css) {
         const WellKnownNameRecord& record = g_well_known_markup_names[index];
         HtmlUaElementDefault value;
         if (!layout_html_ua_element_default(record.meta.name_id, &value)) continue;
-        strbuf_append_format(css, "%s{", record.chars);
+        strbuf_append_format(css, "%s%s{", record.chars,
+            record.meta.name_id == MARKUP_NAME_A ? ":any-link" : "");
         if (value.font_scale != 1.0f) strbuf_append_format(css, "font-size:%gem;", value.font_scale);
         if (value.monospace) strbuf_append_str(css, "font-family:monospace;");
         html_ua_keyword(css, "font-weight", value.font_weight);
@@ -693,6 +701,7 @@ bool layout_html_ua_stylesheet(StrBuf* css) {
         html_ua_keyword(css, "text-align", value.text_align);
         html_ua_keyword(css, "list-style-type", value.list_style);
         html_ua_keyword(css, "color", value.color);
+        html_ua_keyword(css, "cursor", value.cursor);
         html_ua_length(css, "margin", value.margin_px, "px");
         html_ua_length(css, "margin-block", value.margin_block_em, "em");
         html_ua_length(css, "margin-inline", value.margin_inline_px, "px");
@@ -1430,7 +1439,7 @@ static void apply_html_centered_popup_style(LayoutContext* lycon, ViewBlock* blo
 bool layout_apply_html_text_color(LayoutContext* lycon, ViewSpan* span) {
     NameId tag = span->tag();
     if (tag != MARKUP_NAME_A && tag != MARKUP_NAME_FONT && tag != MARKUP_NAME_DIALOG) return false;
-    if (!dom_element_is_html_tag(span, tag)) return false;
+    if (!html_ua_matches_element(span)) return false;
 
     // use the same element-local color on the initial pass and on CSS recascade.
     Color color;
@@ -1756,8 +1765,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         break;
     }
     case MARKUP_NAME_A: {
-        // anchor style; its pointer cursor comes with layout_inherit_cursor above
-        span->ensure_font(lycon)->text_deco = ua.text_decoration;
+        if (html_ua_matches_element(span)) span->ensure_font(lycon)->text_deco = ua.text_decoration;
         break;
     }
     case MARKUP_NAME_ADDRESS:

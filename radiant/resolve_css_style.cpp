@@ -5754,7 +5754,7 @@ void resolve_css_styles(DomElement* dom_elem, LayoutContext* lycon) {
         multicol_view->multicol_prop()->rule_color_is_current) {
         multicol_view->multicol_prop()->rule_color = get_current_color(lycon);
     }
-    // Finalize border widths: per CSS spec, border-width computes to 0
+    // resolve the used border width and the initial color after the cascade.
     ViewSpan* span = lam::view_require_element(lycon->view);
     if (span->bound && span->boundary_mut()->border) {
         BorderProp* border = span->boundary()->border;
@@ -5765,6 +5765,10 @@ void resolve_css_styles(DomElement* dom_elem, LayoutContext* lycon) {
         for (int side = CSS_BOX_SIDE_TOP; side <= CSS_BOX_SIDE_LEFT; side++) {
             CssBoxSide box_side = (CssBoxSide)side;
             RadiantBorderSide refs = radiant_border_side(border, box_side);
+            // separate width and style declarations leave the initial color at
+            // currentColor. Preserve UA colors and explicitly transparent sides.
+            if (*refs.color_specificity == 0 && refs.color->c == 0 && *refs.style_specificity > 0)
+                *refs.color = get_current_color_for_view(span);
             if (radiant_border_side_is_hidden(refs)) {
                 if (*refs.width != 0.0f) *refs.width = 0.0f;
             } else if (*refs.width == 0.0f && *refs.width_specificity == 0) {

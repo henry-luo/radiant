@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "layout.hpp"
 #include "lambda/input/css/css_value.hpp"
 #include "lib/math_utils.h"
 #include <math.h>
@@ -120,12 +121,14 @@ static bool boundary_border_simple(const BorderProp* border) {
     return true;
 }
 
-static bool boundary_border_uniform_color(const BorderProp* border) {
+bool render_border_has_uniform_color(const BorderProp* border, bool opaque_only) {
+    if (!border) return false;
     bool have_color = false;
     Color color = {};
     for (int i = 0; i < 4; i++) {
-        if (!boundary_border_side_visible(border->width.values[i], border->styles[i],
-                                          border->colors[i])) continue;
+        // a transparent side still cuts the adjacent corner. Only zero width removes its geometry.
+        if (border->width.values[i] <= 0.0f) continue;
+        if (opaque_only && (border->colors[i].a != 255 || border->styles[i] != CSS_VALUE_SOLID)) return false;
         if (have_color && border->colors[i].c != color.c) return false;
         color = border->colors[i];
         have_color = true;
@@ -268,7 +271,7 @@ bool render_paint_boundary_emit_simple(PaintList* paint_list, ViewBlock* view, R
     if (render_document_propagated_body_background(view)) return false;
     if (render_paint_boundary_emit_fragmented_simple(paint_list, view, rect)) return true;
     // mixed colors require the shared per-side path painter.
-    if (view->bound->border && !boundary_border_uniform_color(view->bound->border)) return false;
+    if (view->bound->border && !render_border_has_uniform_color(view->bound->border)) return false;
     return render_paint_boundary_emit_box(paint_list, view->bound, rect);
 }
 
@@ -283,20 +286,26 @@ bool render_paint_boundary_emit_fragmented_simple(PaintList* paint_list, ViewBlo
     if (!first || !first->next) return false;
     const BoundaryProp* bound = view->boundary();
     if (!render_paint_background_is_simple(bound->background) ||
-        boundary_border_has_visible_side(bound->border) || boundary_has_radius(bound->border) ||
+        !boundary_border_simple(bound->border) || boundary_has_radius(bound->border) ||
         bound->box_shadow || bound->outline ||
         (bound->border && (bound->border->border_image_url ||
             bound->border->border_image_type != GRADIENT_NONE))) return false;
     float scale = rect.width / view->width;
-    Color color = bound->background ? bound->background->color : Color{};
-    // CSS Break §5.4 paints each fragment's decoration; the DOMRect union
-    // includes gutters that do not belong to the box's background.
+    // paint consumes the resolved block axes, including for retained boxes without a DOM owner.
+    WritingMode mode = view->blk ? view->block()->writing_mode : WM_HORIZONTAL_TB;
+    LayoutLogicalSides sides = layout_logical_sides(mode != WM_HORIZONTAL_TB, mode == WM_VERTICAL_RL);
+    // the union includes gutters. Slice each fragment in the block axis
+    // before scaling its surviving edges into the paint target's coordinates.
     for (LayoutFragmentBox* fragment = first; fragment; fragment = fragment->next) {
-        if (color.a && fragment->width > 0.0f && fragment->height > 0.0f) {
-            paint_fill_rect(paint_list, rect.x + fragment->x * scale,
-                rect.y + fragment->y * scale, fragment->width * scale,
-                fragment->height * scale, color);
-        }
+        if (fragment->width <= 0.0f || fragment->height <= 0.0f) continue;
+        BoundaryProp edges = *bound;
+        BorderProp border = {};
+        layout_fragment_edges(view, fragment == first, !fragment->next, &edges, &border,
+                              sides.block_start, sides.block_end);
+        if (edges.border) for (float& width : border.width.values) width *= scale;
+        Rect piece = {rect.x + fragment->x * scale, rect.y + fragment->y * scale,
+                      fragment->width * scale, fragment->height * scale};
+        if (!render_paint_boundary_emit_box(paint_list, &edges, piece)) return false;
     }
     return true;
 }
@@ -368,7 +377,7 @@ bool render_paint_boundary_emit_box(PaintList* paint_list, BoundaryProp* bound, 
     const float side_y[4] = {y, y, y + height - widths[2], y};
     const float side_w[4] = {width, widths[1], width, widths[3]};
     const float side_h[4] = {widths[0], height, widths[2], height};
-    bool uniform_color = boundary_border_uniform_color(border);
+    bool uniform_color = render_border_has_uniform_color(border);
     for (int i = 0; i < 4; i++) {
         if (boundary_border_side_visible(widths[i], border->styles[i], border->colors[i])) {
             if (uniform_color && border->styles[i] == CSS_VALUE_SOLID) {

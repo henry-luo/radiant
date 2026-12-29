@@ -1558,6 +1558,12 @@ void layout_finalize_static_inline_positions(LayoutContext* lycon) {
                  block->positionp()->static_inline_bidi_placed)) {
                 block->x += offset;
             }
+            // a later reading can move the base line after the inline cursor was saved.
+            if (lycon->line.ruby_annotation_over_shift > 0.0f &&
+                    !block->positionp()->has_top && !block->positionp()->has_bottom &&
+                    !layout_block_inline_axis_is_vertical(lycon->block.flow_box)) {
+                block->y += lycon->line.ruby_annotation_over_shift;
+            }
             block->position->static_inline_phantom = lycon->line.is_line_start;
             block->position->static_inline_phantom_x = block->x -
                 block->positionp()->static_parent_offset_x;
@@ -1591,6 +1597,12 @@ void layout_finalize_static_line_self_alignment(LayoutContext* lycon,
                                                 float used_line_height) {
     if (!lycon) return;
     ViewBlock* block = lycon->line.first_static_line_alignment;
+    if (!block) return;
+    // CSS Position 3 §3.5.3: the hypothetical inline spans the base line.
+    // ruby leading beyond either edge separates lines, outside this rectangle.
+    bool horizontal = !layout_block_inline_axis_is_vertical(lycon->block.flow_box);
+    float line_end = horizontal ? used_line_height - lycon->line.ruby_annotation_end_shift : used_line_height;
+    float line_extent = horizontal ? max(0.0f, line_end - lycon->line.ruby_annotation_over_shift) : line_end;
     while (block) {
         ViewBlock* next = block->position
             ? block->positionp()->next_static_line_alignment : nullptr;
@@ -1600,7 +1612,7 @@ void layout_finalize_static_line_self_alignment(LayoutContext* lycon,
         if (block->position && block->positionp()->static_block_after_line) {
             // following siblings can enlarge the line after the static block
             // position was captured, without consuming that in-flow line.
-            float extent_delta = used_line_height - block->positionp()->static_line_initial_extent;
+            float extent_delta = line_end - block->positionp()->static_line_initial_extent;
             if (block->positionp()->has_vertical_static_anchor) {
                 block->position->static_block_distance += extent_delta;
             } else {
@@ -1619,7 +1631,7 @@ void layout_finalize_static_line_self_alignment(LayoutContext* lycon,
                 }
                 float initial_free_space = block->positionp()->static_line_initial_extent -
                     refs.margin_start() - refs.get_size() - refs.margin_end();
-                float final_free_space = used_line_height - refs.margin_start() -
+                float final_free_space = line_extent - refs.margin_start() -
                     refs.get_size() - refs.margin_end();
                 // CSS Align Appendix A: defer the inline static rectangle until
                 // line-over and line-under are known from the completed line box.

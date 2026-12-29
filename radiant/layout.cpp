@@ -2542,6 +2542,21 @@ float layout_inline_font_metrics(LayoutContext* lycon, FontHandle* font, float l
     return layout_apply_line_height_leading(line_height, ascender, descender);
 }
 
+static void include_baseline_extents(LayoutContext* lycon, float ascender, float descender) {
+    Linebox& line = lycon->line;
+    // later text and atomic inlines can occupy space first reserved for a reading.
+    if (line.ruby_annotation_over_shift > 0.0f && !line.has_initial_letter)
+        line.ruby_annotation_over_shift = min(line.ruby_annotation_over_shift,
+            max(0.0f, line.max_ascender - ascender));
+    if (line.ruby_annotation_end_shift > 0.0f) {
+        float room = layout_line_over_is_block_end(lycon->block.flow_box)
+            ? line.max_ascender - ascender : line.max_descender - descender;
+        line.ruby_annotation_end_shift = min(line.ruby_annotation_end_shift, max(0.0f, room));
+    }
+    line.max_ascender = max(line.max_ascender, ascender);
+    line.max_descender = max(line.max_descender, descender);
+}
+
 void layout_include_inline_box_metrics(LayoutContext* lycon, float ascender, float descender,
     float line_height, float normal_line_height, CssEnum align, float align_offset) {
     float height = ascender + descender;
@@ -2550,8 +2565,7 @@ void layout_include_inline_box_metrics(LayoutContext* lycon, float ascender, flo
         float* edge = align == CSS_VALUE_TOP ? &lycon->line.max_top_height : &lycon->line.max_bottom_height;
         *edge = max(*edge, height);
     } else {
-        lycon->line.max_ascender = max(lycon->line.max_ascender, ascender);
-        lycon->line.max_descender = max(lycon->line.max_descender, descender);
+        include_baseline_extents(lycon, ascender, descender);
         if (line_height > lycon->block.strut_line_height) lycon->line.has_expanded_inline_lh = true;
         if (align == CSS_VALUE_BASELINE && align_offset == 0.0f)
             lycon->line.max_inline_line_height = max(lycon->line.max_inline_line_height, line_height);
@@ -3130,8 +3144,7 @@ bool layout_replaced_inline_synthesizes_baseline(ViewBlock* block) {
 }
 
 void layout_include_inline_baseline(LayoutContext* lycon, float margin_extent, float baseline) {
-    lycon->line.max_ascender = max(lycon->line.max_ascender, baseline);
-    lycon->line.max_descender = max(lycon->line.max_descender, margin_extent - baseline);
+    include_baseline_extents(lycon, baseline, margin_extent - baseline);
 }
 
 void layout_apply_inline_edge_extents(float top_extent, float bottom_extent,
@@ -3607,8 +3620,9 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
             materialized_empty_inline = true;
         }
         float span_asc = 0, span_desc = 0;
-        if (materialized_empty_inline && span_fh) {
-            // css 2.1 §10.8.1: empty inline boxes align to the loaded face baseline.
+        // an empty ruby base already has its column's strut. Keep the same
+        // baseline as a filled base instead of rounding the font a second time.
+        if (materialized_empty_inline && span_fh && span->display.inner != CSS_VALUE_RUBY_BASE) {
             span_asc = font_get_rendering_ascender(span_fh);
             span_desc = max(0.0f, font_get_cell_height(span_fh) - span_asc);
         } else if (span->in_line && span->inl()->content_strut_establishes_line && span_fh) {
@@ -3621,7 +3635,10 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
             span_asc = lycon->font.style->ascender;
             span_desc = lycon->font.style->descender;
         }
-        if ((span->content_height > 0.0f || span->width > 0.0f) && (span_fh || span->font)) {
+        // CSS 2 §10.8.1: a zero-size font still anchors its inline at the
+        // baseline, even when neither the strut nor the column has advance.
+        bool zero_font = span->font && font_prop_used_size(span->font) == 0.0f;
+        if ((span->content_height > 0.0f || span->width > 0.0f || zero_font) && (span_fh || span->font)) {
             // finalized child bounds cannot replace the inline's font box, including zero leading/font size.
             float content_area = layout_inline_content_area_height(lycon, span);
             LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(span);
@@ -3638,7 +3655,7 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
             bool has_direct_text = layout_inline_span_has_direct_visible_text_child(span);
             bool preserve_inline_atomic_line_origin =
                 layout_inline_span_has_direct_inline_atomic_child(span) &&
-                !has_direct_text && !layout_ruby_annotation_node(span) &&
+                !has_direct_text && !layout_ruby_annotation_node(span) && !zero_font &&
                 layout_inline_span_parent_has_different_font_metrics(span);
             // CSSOM View: an atomic-only inline chain exposes its descendant fragment;
             // inherited struts still contribute solely to the containing line box.
@@ -3788,8 +3805,7 @@ void layout_shift_inline_flow(View* root, float offset_x, float offset_y) {
     layout_shift_inline_fragment(root, -1, offset_x, offset_y);
 }
 
-bool layout_shift_span_current_line(LayoutContext* context, float offset, ViewSpan* span) {
-    int line_number = context->block.line_number;
+static bool shift_span_on_line(Linebox* line, int line_number, float offset, ViewSpan* span) {
     if (layout_view_is_out_of_flow(static_cast<View*>(span))) return false;
     auto shift_view = [&](View* view) -> bool {
         return shift_inline_flow_view(offset,0.0f,line_number,view);
@@ -3800,7 +3816,7 @@ bool layout_shift_span_current_line(LayoutContext* context, float offset, ViewSp
         static_cast<View*>(span->first_child), shift_view,
         recompute_inline_view_bounds_after_line_layout);
     if (shifted) {
-        for (LayoutInlineAdvance* advance = context->line.inline_advances.get(); advance; advance = advance->next) {
+        for (LayoutInlineAdvance* advance = line->inline_advances.get(); advance; advance = advance->next) {
             if (!view_geometry_dom_is_descendant(advance->owner, span, true)) continue;
             advance->start += offset;
             advance->end += offset;
@@ -3812,16 +3828,24 @@ bool layout_shift_span_current_line(LayoutContext* context, float offset, ViewSp
     return shifted;
 }
 
+bool layout_shift_span_current_line(LayoutContext* context, float offset, ViewSpan* span) {
+    return shift_span_on_line(&context->line, context->block.line_number, offset, span);
+}
+
 void layout_shift_preceding_inline_line_views(LayoutContext* lycon,
         View* view, float offset, bool include_inline_ancestors) {
-    if (!lycon || !view) return;
-    int line_number = lycon->block.line_number;
+    if (lycon) layout_shift_preceding_inline_line_views(&lycon->line, lycon->block.line_number,
+                                                       view, offset, include_inline_ancestors);
+}
+
+void layout_shift_preceding_inline_line_views(Linebox* line, int line_number,
+        View* view, float offset, bool include_inline_ancestors) {
+    if (!line || !view) return;
     do {
         View* prev = static_cast<View*>(static_cast<DomNode*>(view)->prev_sibling);
         while (prev) {
             if (prev->view_type == RDT_VIEW_INLINE) {
-                layout_shift_span_current_line(
-                    lycon, offset, lam::view_require<RDT_VIEW_INLINE>(prev));
+                shift_span_on_line(line, line_number, offset, lam::view_require<RDT_VIEW_INLINE>(prev));
             } else shift_inline_flow_view(offset,0.0f,line_number,prev);
             prev = static_cast<View*>(static_cast<DomNode*>(prev)->prev_sibling);
         }
