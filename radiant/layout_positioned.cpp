@@ -503,6 +503,7 @@ void layout_resolve_scrolled_sticky(ViewTree* view_tree) {
     DocState* state = root->doc ? (DocState*)root->doc->state : nullptr;
     if (!state || !state->sticky_scroll_stale) return;
     state->sticky_scroll_stale = false;
+    css_animation_update_view_timelines(root->doc, nullptr);
     if (view_tree->sticky_box_count == 0) return;
     layout_apply_sticky_positions_recursive(nullptr, view_tree->root);
 }

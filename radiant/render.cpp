@@ -190,7 +190,8 @@ void render_inline_view(RasterRenderContext* rdcon, ViewSpan* view_span) {
     if (!self_hidden && view_span->bound) {
         BoundaryProp boundary = *view_span->boundary();
         boundary.background = nullptr;
-        if (boundary.border && inline_span_has_direct_text_fragment(view_span)) boundary.border = nullptr;
+        if (!view_inline_edge_style(view_span) ||
+            (boundary.border && inline_span_has_direct_text_fragment(view_span))) boundary.border = nullptr;
         ViewBlock projected = view_with_boundary(box, &boundary);
         render_bound(rdcon, &projected);
     }

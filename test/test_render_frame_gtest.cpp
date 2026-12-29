@@ -35,6 +35,78 @@ protected:
     }
 };
 
+TEST_F(RenderFrameTest, FramesetPaintsVisibleDividersIncludingNestedRows) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><frameset cols='60,*' border='8' bordercolor='#00ff00'>"
+        "<frame noresize><frameset rows='40,*'><frame><frame></frameset></frameset>"));
+    ASSERT_EQ(render(), 0);
+    test_radiant_expect_surface_pixel(ui->surface, 65, 20, 0, 255, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 80, 45, 0, 255, 0);
+}
+
+TEST_F(RenderFrameTest, SvgMaskReferencesUseRegionModeAndOwnerGeometry) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0;background:white'>"
+        "<svg width='0' height='0' style='position:absolute'><defs>"
+        "<mask id='cut' maskContentUnits='objectBoundingBox' x='0' width='75%'>"
+        "<rect width='1' height='1' fill='white'/><rect width='.25' height='1' fill='black'/>"
+        "</mask></defs></svg>"
+        "<div style='width:100px;height:40px;mask-image:url(#cut);mask-size:5px;mask-position:20px'>"
+        "<div style='height:40px;background:red'></div></div>"
+        "<div style='width:100px;height:40px;mask-image:url(#cut);mask-mode:alpha;background:blue'></div>"
+        "<div style='width:100px;height:40px;mask-image:url(#missing);background:blue'></div>"));
+    for (unsigned pass = 0; pass < 2; pass++) {
+        ASSERT_EQ(render(), 0);
+        test_radiant_expect_surface_pixel(ui->surface, 10, 20, 255, 255, 255);
+        test_radiant_expect_surface_pixel(ui->surface, 50, 20, 255, 0, 0);
+        test_radiant_expect_surface_pixel(ui->surface, 90, 20, 255, 255, 255);
+        test_radiant_expect_surface_pixel(ui->surface, 10, 60, 0, 0, 255);
+        test_radiant_expect_surface_pixel(ui->surface, 90, 60, 255, 255, 255);
+        test_radiant_expect_surface_pixel(ui->surface, 50, 100, 255, 255, 255);
+    }
+}
+
+TEST_F(RenderFrameTest, ExternalMaskUsesReferencedElementAndUserUnits) {
+    ASSERT_EQ(file_ensure_dir("temp"), 0);
+    ASSERT_EQ(write_text_file_atomic("temp/frame-mask.svg",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>"
+        "<mask id='reveal' mask-type='alpha'><rect x='30' width='40' height='40' fill='black'/></mask>"
+        "<rect width='100' height='40' fill='white'/></svg>"), 0);
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0;background:white'>"
+        "<div style='width:100px;height:40px;mask:url(temp/frame-mask.svg#reveal);background:red'></div>"));
+    ASSERT_EQ(render(), 0);
+    test_radiant_expect_surface_pixel(ui->surface, 10, 20, 255, 255, 255);
+    test_radiant_expect_surface_pixel(ui->surface, 50, 20, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 90, 20, 255, 255, 255);
+}
+
+TEST_F(RenderFrameTest, InlineMaskClipsDescendantAndExports) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0;background:white;font:40px/1 monospace'>"
+        "<span style='mask-image:linear-gradient(to right,black 50%,transparent 50%)'>"
+        "<b style='display:inline-block;width:100px;height:40px;background:red'></b></span>"));
+    ASSERT_EQ(render(), 0);
+    test_radiant_expect_surface_pixel(ui->surface, 20, 20, 255, 0, 0);
+    test_radiant_expect_surface_pixel(ui->surface, 80, 20, 255, 255, 255);
+    lam::Temp<char> svg(render_view_tree_to_svg(ui, doc->view_tree->root, 160, 120));
+    ASSERT_TRUE(svg);
+    EXPECT_NE(strstr(svg.get(), "data:image/png"), nullptr);
+}
+
+TEST_F(RenderFrameTest, WrappedInlineMaskSlicesOrClonesAtEachLine) {
+    ASSERT_NO_FATAL_FAILURE(load("<!doctype html><style>body{margin:0;background:white;font:20px/30px monospace}"
+        "span{mask-image:linear-gradient(to right,black 50%,transparent 50%)}"
+        "b{display:inline-block;width:100px;height:26px;vertical-align:top;background:red}</style>"
+        "<div><span><b></b><br><b></b></span></div>"
+        "<div><span style='box-decoration-break:clone'><b></b><br><b></b></span></div>"));
+    for (unsigned pass = 0; pass < 2; pass++) {
+        ASSERT_EQ(render(), 0);
+        test_radiant_expect_surface_pixel(ui->surface, 80, 10, 255, 0, 0);
+        test_radiant_expect_surface_pixel(ui->surface, 20, 40, 255, 255, 255);
+        for (auto y : {70, 100}) {
+            test_radiant_expect_surface_pixel(ui->surface, 20, y, 255, 0, 0);
+            test_radiant_expect_surface_pixel(ui->surface, 80, y, 255, 255, 255);
+        }
+    }
+}
+
 TEST_F(RenderFrameTest, CountsOverflowScopeOnce) {
     ASSERT_NO_FATAL_FAILURE(load("<!doctype html><body style='margin:0'>"
         "<div id='clip' style='width:100px;height:80px;border-radius:24px;overflow:hidden'>"

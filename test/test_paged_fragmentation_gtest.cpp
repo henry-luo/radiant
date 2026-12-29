@@ -2,6 +2,7 @@
 #include "radiant/render.hpp"
 #include "radiant/view_tree_model.hpp"
 #include "radiant/layout_paged.hpp"
+#include "test/radiant_render_test_utils.hpp"
 #include "lambda/input/css/dom_element.hpp"
 #include "lib/file.h"
 #include <stdio.h>
@@ -112,6 +113,45 @@ protected:
         return node ? ((const ViewPageBox*)node)->page_number : 0;
     }
 };
+
+TEST_F(PagedFragmentationTest, SlicedMaskKeepsItsPhaseAcrossPages) {
+    ASSERT_TRUE(compose_source("<!doctype html><style>@page{size:200px 100px;margin:0}"
+        "html,body{margin:0}section{mask-image:linear-gradient(black 50%,transparent 50%)}"
+        "div{height:100px;background:red}</style><section><div></div><div></div></section>", "html"));
+    ASSERT_EQ(session.paged_view->model->page_count, 2u);
+    for (unsigned page : {1u, 2u, 1u}) {
+        ImageSurface* sheet = render_secondary_page_snapshot(session.paged_view, page);
+        ASSERT_TRUE(sheet);
+        test_radiant_expect_surface_pixel(sheet, 40, 50, 255, page == 1 ? 0 : 255, page == 1 ? 0 : 255);
+        image_surface_destroy(sheet);
+    }
+}
+
+TEST_F(PagedFragmentationTest, InlineSvgMaskDuringPagePublication) {
+    ASSERT_TRUE(compose_source("<!doctype html><style>@page{size:160px 120px;margin:0}"
+        "body{margin:0;background:white;font:40px/1 monospace}span{mask-image:url(#cut)}"
+        "b{display:inline-block;width:100px;height:40px;background:red}</style>"
+        "<svg style='position:absolute' width='0' height='0'><mask id='cut' maskContentUnits='objectBoundingBox'>"
+        "<rect width='.5' height='1' fill='white'/></mask></svg><span><b></b></span>", "html"));
+    ImageSurface* sheet = render_secondary_page_snapshot(session.paged_view, 1);
+    ASSERT_TRUE(sheet);
+    test_radiant_expect_surface_pixel(sheet, 20, 20, 255, 0, 0);
+    test_radiant_expect_surface_pixel(sheet, 80, 20, 255, 255, 255);
+    image_surface_destroy(sheet);
+}
+
+TEST_F(PagedFragmentationTest, InlineMaskOwnsItsAtomicChild) {
+    ASSERT_TRUE(compose_source("<!doctype html><style>@page{size:200px 100px;margin:0}"
+        "html,body{margin:0}span{mask-image:linear-gradient(to right,black 50%,transparent 50%)}"
+        "b{display:inline-block;width:100px;height:40px;background:blue}</style><span><b></b></span>", "html"));
+    ImageSurface* sheet = render_secondary_page_snapshot(session.paged_view, 1);
+    ASSERT_TRUE(sheet);
+    // the atomic child protrudes above its parent's font box and the mask clip.
+    test_radiant_expect_surface_pixel(sheet, 20, 10, 255, 255, 255);
+    test_radiant_expect_surface_pixel(sheet, 20, 32, 0, 0, 255);
+    test_radiant_expect_surface_pixel(sheet, 80, 32, 255, 255, 255);
+    image_surface_destroy(sheet);
+}
 
 TEST_F(PagedFragmentationTest, ZeroDeferralKeepsFigureBesideItsAnchor) {
     ASSERT_TRUE(compose("0"));

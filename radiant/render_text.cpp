@@ -531,6 +531,7 @@ static void render_text_project_source_rect(const TextRect* source, TextRect* pr
     projection->justification_spacing = source->justification_spacing;
     projection->ruby_alignment_offset = source->ruby_alignment_offset;
     projection->ruby_alignment_advance = source->ruby_alignment_advance;
+    projection->opening_trim = source->opening_trim;
     text_rect_painted_source_range(source, &projection->start_index, &projection->length);
     projection->line_number = source->line_number;
     projection->has_trailing_hyphen = source->has_trailing_hyphen;
@@ -1195,7 +1196,7 @@ void render_text_view(RasterRenderContext* rdcon, ViewText* text_view) {
             continue;
         }
 
-        x += text_rect->ruby_alignment_offset * s;
+        x += text_rect_glyph_offset(text_rect) * s;
         RenderTextJustification justification = render_text_justification(text_rect, text_justify);
         bool selection = has_selection && has_selection_foreground;
         HorizontalTextRun run = {str, text_rect, &emphasis, text_transform, text_justify,
@@ -1236,8 +1237,8 @@ static void render_text_inline_background(RasterRenderContext* rdcon, ViewText* 
     float s = rdcon->raster_scale;
     BackgroundProp* bg = parent_elem->boundary()->background;
     Color* bg_color = bg ? &bg->color : nullptr;
-    float bg_radius = parent_elem->boundary()->border ?
-        parent_elem->boundary()->border->radius.top_left * s : 0;
+    const BorderProp* border = view_inline_border(parent_elem);
+    float bg_radius = border ? border->radius.top_left * s : 0;
 
     // SVG and PDF record the same box (render_paint_text_inline_box)
     Rect bg_rect = render_text_inline_padding_box(parent_elem, text_rect, x, y, s);
@@ -1279,14 +1280,13 @@ static void render_text_inline_border(RasterRenderContext* rdcon, ViewText* text
     (void)text_view;
     (void)x;
     (void)y;
-    if (!rdcon || !text_view || !text_rect || !parent_elem ||
-        parent_elem->view_type != RDT_VIEW_INLINE ||
-        !parent_elem->bound || !parent_elem->boundary()->border || !bg_rect) {
+    BorderProp* border = view_inline_border(parent_elem);
+    if (!rdcon || !text_view || !text_rect || !border ||
+        parent_elem->view_type != RDT_VIEW_INLINE || !bg_rect) {
         return;
     }
 
     float s = rdcon->raster_scale;
-    BorderProp* border = parent_elem->boundary()->border;
     Rect border_rect = render_text_inline_border_box(*bg_rect, border, s);
 
     if (border_rect.width <= 0.0f || border_rect.height <= 0.0f) {
@@ -2165,14 +2165,14 @@ char* render_text_rect_glyph_run(ViewText* text, const TextRect* text_rect,
         return nullptr;
     }
     run->logical_text_offset = reverse_bytes ? run->text_len + 1 : 0;
-    run->x = block_x + text_rect->x + (vertical ? 0.0f : text_rect->ruby_alignment_offset);
+    run->x = block_x + text_rect->x + (vertical ? 0.0f : text_rect_glyph_offset(text_rect));
     run->baseline_y = render_text_baseline_y(font, block_y + text_rect->y);
     run->orientation = orientation;
     run->text_combine = combined;
     run->direction = vertical ? (reverse_clusters || text_rect->bidi_reversed ? FONT_TEXT_RTL : FONT_TEXT_LTR)
         : FONT_TEXT_AUTO;
     if (text_orientation_is_vertical(run->orientation)) {
-        run->baseline_y = block_y + text_rect->y + text_rect->ruby_alignment_offset;
+        run->baseline_y = block_y + text_rect->y + text_rect_glyph_offset(text_rect);
         run->inline_extent = text_rect->height;
         run->cross_extent = text_rect->width;
     }

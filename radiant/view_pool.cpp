@@ -360,14 +360,37 @@ void view_release_border_image(ViewTree* tree, BorderProp* border) {
     border->border_image_resolution = 0.0f;
 }
 
-void view_release_mask_images(ViewTree* tree, MaskProp* mask) {
+void view_release_mask_fragments(MaskProp* mask) {
+    for (size_t i = 0; i < mask->fragment_count; i++) {
+        auto& images = mask->fragments[i].viewports;
+        if (!images) continue;
+        for (int layer = 0; layer < mask->image_count; layer++) image_surface_destroy(images[layer]);
+        mem_free(images.get());
+    }
+    mem_free(mask->fragments.get());
+    mask->fragments = {};
+    mask->fragment_count = 0;
+}
+
+static void release_mask_surfaces(MaskProp* mask) {
     if (!mask) return;
+    view_release_mask_fragments(mask);
     int count = mask->layers ? mask->image_count : min(mask->image_count, 1);
     for (int index = 0; index < count; ++index) {
         MaskLayerOptions& layer = mask->options(index);
         image_surface_destroy(layer.svg_viewport);
         layer.svg_viewport = nullptr;
     }
+}
+
+static void release_boundary_external(DomElement* elem, ViewTree*) {
+    // bulk teardown drops the prop pool without running the individual payload frees.
+    if (elem->bound) release_mask_surfaces(elem->bound->mask);
+}
+
+void view_release_mask_images(ViewTree* tree, MaskProp* mask) {
+    if (!mask) return;
+    release_mask_surfaces(mask);
     view_release_background_images(tree, &mask->images);
     view_pool_free(tree, mask->layers);
 }
@@ -779,7 +802,7 @@ DEFINE_VIEW_EXT_PROP_FREE(vpath, vpath)
 static const ViewPropTeardownEntry VIEW_PROP_TEARDOWN[] = {
     { "font", release_element_font_prop, free_element_font_payload, view_prop_get_font, view_prop_clear_font, view_prop_free_font, nullptr, nullptr, &FONT_PROP_DEFAULT, sizeof(FontProp), nullptr },
     { "inline", nullptr, nullptr, view_prop_get_in_line, view_prop_clear_inline, nullptr, nullptr, free_inline_prop, nullptr, sizeof(InlineProp), reset_inline_prop },
-    { "boundary", nullptr, free_boundary_payload, view_prop_get_bound, view_prop_clear_bound, view_prop_free_bound, nullptr, nullptr, &BOUNDARY_PROP_DEFAULT, sizeof(BoundaryProp), nullptr },
+    { "boundary", release_boundary_external, free_boundary_payload, view_prop_get_bound, view_prop_clear_bound, view_prop_free_bound, nullptr, nullptr, &BOUNDARY_PROP_DEFAULT, sizeof(BoundaryProp), nullptr },
     { "block", nullptr, free_block_container_payload, view_prop_get_blk, view_prop_clear_blk, view_prop_free_blk, nullptr, nullptr, &BLOCK_PROP_DEFAULT, sizeof(BlockProp), nullptr },
     { "marker", nullptr, free_marker_payload, view_prop_get_marker, view_prop_clear_marker, view_prop_free_marker, nullptr, nullptr, nullptr, sizeof(MarkerProp), reset_marker_prop },
     { "scroll", nullptr, free_scroll_payload, view_prop_get_scroller, view_prop_clear_scroller, view_prop_free_scroller, nullptr, nullptr, &SCROLL_PROP_DEFAULT, sizeof(ScrollProp), nullptr },
@@ -3156,7 +3179,12 @@ void print_block_json(ViewBlock* block, StrBuf* buf, int indent, bool is_root) {
             (parent_elem->display.inner == CSS_VALUE_FLEX ||
              parent_elem->display.inner == CSS_VALUE_GRID);
     }
-    const char* special_display = css_display_special_name(block->display);
+    // CSS Display §2.4 maps internal roles to inline replaced boxes during
+    // layout. Report the computed role in snapshots as getComputedStyle does.
+    DisplayValue computed_display = block->display;
+    if (computed_display.inner == RDT_DISPLAY_REPLACED && block->specified_style)
+        computed_display = resolve_display_value(block);
+    const char* special_display = css_display_special_name(computed_display);
     if (special_display) {
         // computed legacy, flow-root and list-item forms share CSSOM's serializer.
         display = special_display;

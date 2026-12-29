@@ -1034,6 +1034,8 @@ static void cssom_compute_font_state(Pool* scratch, DomElement* element, int pse
     lengths.metrics = state;
     const CssValue* leading = compute_leading ? cssom_declared_font_value(
         scratch, element, CSS_PROPERTY_LINE_HEIGHT, pseudo_type) : nullptr;
+    if (compute_leading && !leading && !pseudo_type && layout_html_ua_normal_line_height(element))
+        leading = css_line_height_normal_value();
     if (leading && !cssom_value_inherits(leading, CSS_PROPERTY_LINE_HEIGHT)) {
         if (cssom_value_uses_initial(leading)) state->line_height = *css_line_height_normal_value();
         else {
@@ -1740,7 +1742,7 @@ static bool serialize_display(const CssPropAccessor* accessor, DomElement* eleme
             return value && css_resolve_display_css_value(declaring, value, static_cast<DisplayValue*>(result));
         }, &display};
         consume_cascaded_value(element, CSS_PROPERTY_DISPLAY, pseudo_type, nullptr, false, &target);
-        display = blockify_top_layer_display(display);
+        display = blockify_root_or_top_layer_display(display);
     } else return serialize_decl(accessor, element, pseudo_type, out);
     const char* special = css_display_special_name(display);
     if (special) return copy_text(out, special);
@@ -2527,6 +2529,12 @@ static const CssPropAccessor CSS_PROP_ROWS[] = {
     DECL_ROW(CSS_PROPERTY_ANIMATION_DIRECTION),
     DECL_ROW(CSS_PROPERTY_ANIMATION_FILL_MODE),
     DECL_ROW(CSS_PROPERTY_ANIMATION_PLAY_STATE),
+    DECL_ROW(CSS_PROPERTY_ANIMATION_TIMELINE),
+    DECL_ROW(CSS_PROPERTY_ANIMATION_RANGE_START),
+    DECL_ROW(CSS_PROPERTY_ANIMATION_RANGE_END),
+    DECL_ROW(CSS_PROPERTY_VIEW_TIMELINE_NAME),
+    DECL_ROW(CSS_PROPERTY_VIEW_TIMELINE_AXIS),
+    DECL_ROW(CSS_PROPERTY_VIEW_TIMELINE_INSET),
     DECL_ROW(CSS_PROPERTY_TRANSITION_DURATION),
     DECL_ROW(CSS_PROPERTY_TRANSITION_DELAY),
     DECL_ROW(CSS_PROPERTY_TRANSITION_PROPERTY),

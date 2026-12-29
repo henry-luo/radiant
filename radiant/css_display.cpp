@@ -15,6 +15,10 @@ bool css_display_is_ruby_role(CssEnum display) {
     return display == CSS_VALUE_RUBY || css_display_is_ruby_internal(display);
 }
 
+bool css_display_is_internal(CssEnum display) {
+    return is_table_internal_display(display) || css_display_is_ruby_internal(display);
+}
+
 CssEnum css_ruby_compute_unicode_bidi(CssEnum value) {
     // CSS Ruby §3.5 forces isolation on the ruby container and its internal boxes.
     if (value == CSS_VALUE_NORMAL || value == CSS_VALUE_EMBED || value == CSS_VALUE__UNDEF)
@@ -24,7 +28,7 @@ CssEnum css_ruby_compute_unicode_bidi(CssEnum value) {
 
 const char* css_display_special_name(DisplayValue display) {
     // internal roles serialize as a single keyword in both CSSOM and layout snapshots.
-    if (is_table_internal_display(display.inner) || css_display_is_ruby_internal(display.inner)) {
+    if (css_display_is_internal(display.inner)) {
         const CssEnumInfo* info = css_enum_info(display.inner);
         return info ? info->name : nullptr;
     }

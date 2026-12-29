@@ -453,6 +453,23 @@ static RenderBlockPhase render_block_begin_phase(RasterRenderContext* rdcon, Vie
     return phase;
 }
 
+static void render_frameset_borders(RasterRenderContext* rdcon, ViewBlock* block) {
+    const FramesetLayout* grid = layout_frameset_geometry(block);
+    if (!grid) return;
+    float scale = rdcon->raster_scale;
+    float x = rdcon->block.x + block->x * scale, y = rdcon->block.y + block->y * scale;
+    for (unsigned i = 0; i < 2; i++) {
+        const FramesetAxis& axis = grid->axes[i];
+        if (axis.gap <= 0) continue;
+        for (size_t j = 1; j < axis.count; j++) {
+            if (!axis.lines[j].visible) continue;
+            float start = axis.lines[j].start * scale;
+            rc_fill_rect(rdcon, x + (i ? 0 : start), y + (i ? start : 0),
+                (i ? block->width : axis.gap) * scale, (i ? axis.gap : block->height) * scale, grid->color);
+        }
+    }
+}
+
 static void render_block_paint_self(RasterRenderContext* rdcon, ViewBlock* block,
                                     RenderBlockPhase* phase) {
     if (!rdcon || !block || !phase) return;
@@ -467,6 +484,8 @@ static void render_block_paint_self(RasterRenderContext* rdcon, ViewBlock* block
             time_elapsed_ms_f(tb1, tb2));
     }
 
+    if (!phase->self_hidden && block->tag() == MARKUP_NAME_FRAMESET)
+        render_frameset_borders(rdcon, block);
     if (render_paint_phase_has_content(rdcon->paint_phase) &&
         !phase->self_hidden && !view_contents_are_skipped(block) &&
         block->vector_path() && block->vector_path()->segments) {

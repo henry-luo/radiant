@@ -80,12 +80,15 @@ struct LayoutRubySegment {
     bool group_reaches_end[2];
 };
 
+enum class RubySourceFlow : uint8_t { Base, Annotation, Discard };
+
 struct LayoutRubyModel {
+    const LayoutRubyRun* run;
     LayoutRubySegment* first;
     LayoutRubySegment* last;
     DomNode** nodes;
     int node_count;
-    bool* discarded;
+    RubySourceFlow* source_flow;
     bool failed;
 };
 
@@ -126,11 +129,15 @@ struct RubyBuildContext {
 };
 
 static int ruby_collect_nodes(RubyBuildContext* context, DomElement* element,
-                             DomNode*** result) {
+                             DomNode*** result, const LayoutRubyRun* run = nullptr) {
     LayoutFlattenedItems projected = {};
     LayoutFlattenedItemPolicy policy = {};
     policy.text = LayoutFlattenedText::All;
     policy.initialize_contents = context->initialize_contents;
+    if (run) {
+        policy.first = run->first;
+        policy.last = run->last;
+    }
     if (!layout_collect_flattened_items(context->layout, element, policy, &projected, context->scope)) {
         context->model->failed = true;
         return 0;
@@ -216,6 +223,9 @@ static void ruby_build_explicit_level(RubyBuildContext* context,
         LayoutRubyLevel* level, DomElement* element) {
     if (!level) return;
     level->element = element;
+    // table fixup replaces the level's direct children. Capture the projected
+    // boxes after that replacement so we cannot replay detached table cells.
+    if (context->initialize_contents) wrap_orphaned_table_children(context->layout, element);
     level->node_count = ruby_collect_nodes(context, element, &level->nodes);
     level->discarded = context->scope->array_zero<bool>((size_t)level->node_count);
     if (!level->discarded && level->node_count) { context->model->failed = true; return; }
@@ -246,7 +256,15 @@ static void ruby_build_explicit_level(RubyBuildContext* context,
 }
 
 static void ruby_append_box_text(StrBuf* text, LayoutRubyBox* box) {
-    for (int index = 0; index < box->node_count; index++) dom_collect_text_content(box->nodes[index], text);
+    for (int index = 0; index < box->node_count; index++) {
+        DomNode* node = box->nodes[index];
+        if (dom_is_generated_pseudo_node(node)) {
+            // the pseudo is itself a Ruby unit. Its content belongs to this
+            // comparison even though the originating element's DOM omits it.
+            for (DomNode* child = node->as_element()->first_child; child; child = child->next_sibling)
+                dom_collect_text_content(child, text);
+        } else dom_collect_text_content(node, text);
+    }
 }
 
 static void ruby_resolve_annotation_hiding(LayoutRubyModel* model, DomElement* ruby) {
@@ -279,19 +297,58 @@ static void ruby_resolve_annotation_hiding(LayoutRubyModel* model, DomElement* r
     strbuf_free(base_text); strbuf_free(annotation_text);
 }
 
+static RubySourceFlow ruby_space_flow(DomNode* before, DomNode* after) {
+    CssEnum previous = before ? ruby_node_role(before) : CSS_VALUE__UNDEF;
+    CssEnum following = after ? ruby_node_role(after) : CSS_VALUE__UNDEF;
+    // ordinary inline content and adjacent text form one anonymous base.
+    if ((before && !css_display_is_ruby_internal(previous)) ||
+            (after && !css_display_is_ruby_internal(following))) return RubySourceFlow::Base;
+    if (previous == CSS_VALUE_RUBY_TEXT && following == CSS_VALUE_RUBY_TEXT) {
+        // FT-20 pairs the separator with the next empty reading. The base
+        // line owns collapse and wrapping, including across empty inline markup.
+        auto empty = [](DomNode* reading) {
+            return !layout_inline_text_edge_codepoint(reading->as_element()->first_child, false,
+                LAYOUT_INLINE_TEXT_FIND_LINE_CONTENT);
+        };
+        if (empty(before) && empty(after)) return RubySourceFlow::Base;
+        return RubySourceFlow::Annotation;
+    }
+    if (previous == CSS_VALUE__UNDEF && following == CSS_VALUE__UNDEF) return RubySourceFlow::Base;
+    return previous == CSS_VALUE__UNDEF || following == CSS_VALUE__UNDEF || layout_ruby_annotation_role(following)
+        ? RubySourceFlow::Discard : RubySourceFlow::Base;
+}
+
+bool layout_ruby_space_outside_base(DomNode* node) {
+    if (!node || !node->is_text() || ruby_node_role(node->parent) != CSS_VALUE_RUBY ||
+            layout_text_node_has_content(node)) return false;
+    // edge queries run before the model exists. Match its grouping of ordinary
+    // inlines with adjacent text into a single anonymous base.
+    auto neighbor = [node](bool before) -> DomNode* {
+        for (DomNode* item = before ? layout_paint_previous(node) : layout_paint_next(node);
+                item; item = before ? layout_paint_previous(item) : layout_paint_next(item)) {
+            if (item->is_text() && !layout_text_node_has_content(item)) continue;
+            if (item->is_comment() || !ruby_node_in_flow(item)) continue;
+            if (item->is_element() && layout_display_is_none(layout_resolved_display(item))) continue;
+            return item;
+        }
+        return nullptr;
+    };
+    return ruby_space_flow(neighbor(true), neighbor(false)) != RubySourceFlow::Base;
+}
+
 static LayoutRubyModel layout_ruby_build_model(LayoutContext* layout, DomElement* ruby,
-                                      ScratchScope* scope, bool initialize_contents = true) {
+        ScratchScope* scope, bool initialize_contents = true, const LayoutRubyRun* run = nullptr) {
     LayoutRubyModel model = {};
+    model.run = run;
     RubyBuildContext context = {layout, scope, &model, initialize_contents};
-    model.node_count = ruby_collect_nodes(&context, ruby, &model.nodes);
-    model.discarded = scope->array_zero<bool>((size_t)model.node_count);
-    if (!model.discarded && model.node_count) { model.failed = true; return model; }
+    model.node_count = ruby_collect_nodes(&context, ruby, &model.nodes, run);
+    model.source_flow = scope->array_zero<RubySourceFlow>((size_t)model.node_count);
+    if (!model.source_flow && model.node_count) { model.failed = true; return model; }
     DomNode** nodes = nullptr;
     int* origins = nullptr;
     int count = ruby_filter_in_flow(&context, model.nodes, model.node_count, &nodes, &origins);
     LayoutRubySegment* segment = nullptr;
     LayoutRubyLevel* implicit_annotation = nullptr;
-    CssEnum previous = CSS_VALUE__UNDEF;
     for (int index = 0; index < count;) {
         CssEnum role = ruby_node_role(nodes[index]);
         bool internal = css_display_is_ruby_internal(role);
@@ -300,16 +357,15 @@ static LayoutRubyModel layout_ruby_build_model(LayoutContext* layout, DomElement
             while (index < count && !css_display_is_ruby_internal(ruby_node_role(nodes[index]))) index++;
         }
         bool whitespace = !internal && ruby_nodes_are_whitespace(nodes + first, index - first);
-        CssEnum following = index < count ? ruby_node_role(nodes[index]) : CSS_VALUE__UNDEF;
-        if (whitespace && count != index - first &&
-            (first == 0 || index == count || following == CSS_VALUE_RUBY_TEXT_CONTAINER ||
-             (following == CSS_VALUE_RUBY_TEXT && previous != CSS_VALUE_RUBY_TEXT))) {
-            for (int cursor = first; cursor < index; cursor++) model.discarded[origins[cursor]] = true;
-            continue;
-        }
-        if (whitespace && previous == CSS_VALUE_RUBY_TEXT && following == CSS_VALUE_RUBY_TEXT) {
-            ruby_append_box(&context, implicit_annotation, nodes + first, index - first, nullptr, true);
-            if (segment) segment->source_end = origins[index - 1] + 1;
+        RubySourceFlow flow = whitespace ? ruby_space_flow(first ? nodes[first - 1] : nullptr,
+            index < count ? nodes[index] : nullptr) : RubySourceFlow::Base;
+        if (flow != RubySourceFlow::Base) {
+            for (int cursor = first; cursor < index; cursor++)
+                model.source_flow[origins[cursor]] = flow;
+            if (flow == RubySourceFlow::Annotation) {
+                ruby_append_box(&context, implicit_annotation, nodes + first, index - first, nullptr, true);
+                if (segment) segment->source_end = origins[index - 1] + 1;
+            }
             continue;
         }
         if (role == CSS_VALUE_RUBY_TEXT_CONTAINER) {
@@ -339,7 +395,6 @@ static LayoutRubyModel layout_ruby_build_model(LayoutContext* layout, DomElement
             if (segment->source_start < 0) segment->source_start = origins[first];
             segment->source_end = origins[index - 1] + 1;
         }
-        previous = role == CSS_VALUE_FLOW ? CSS_VALUE_RUBY_BASE : role;
     }
     if (!model.failed) ruby_resolve_annotation_hiding(&model, ruby);
     return model;
@@ -442,15 +497,14 @@ static void ruby_measure_level(LayoutContext* context, LayoutRubyLevel* level, S
         }
         LayoutIntrinsicMinRun minimum;
         float separator_width = 0.0f;
-        bool pending_separator = false;
+        DomNode* pending_separator = nullptr;
         for (int index = 0; index < box->node_count; index++) {
             DomNode* node = box->nodes[index];
             if (!box->element && layout_intrinsic_node_is_collapsible_space_only(node)) {
                 if (!pending_separator && box->sizes.max_content > 0.0f) {
                     separator_width = layout_intrinsic_collapsed_space_width(context, node);
-                    pending_separator = true;
+                    pending_separator = node;
                 }
-                layout_intrinsic_break_min_run(&minimum);
                 continue;
             }
             IntrinsicSizes sizes = calculate_node_intrinsic_widths(context, node);
@@ -461,7 +515,8 @@ static void ruby_measure_level(LayoutContext* context, LayoutRubyLevel* level, S
                 layout_intrinsic_node_has_forced_break_at_edge(node, true));
             if (pending_separator && sizes.max_content > 0.0f) {
                 box->sizes.max_content += separator_width;
-                pending_separator = false;
+                layout_intrinsic_append_min_space(context, &minimum, pending_separator, separator_width);
+                pending_separator = nullptr;
             }
             box->sizes.max_content += sizes.max_content;
             layout_intrinsic_append_min_run(context, &minimum, node, sizes, false);
@@ -498,7 +553,9 @@ static void ruby_minimum_last_source(LayoutIntrinsicMinRun* run, LayoutRubyBox* 
 static void ruby_append_minimum(LayoutContext* context, LayoutIntrinsicMinRun* run,
         LayoutRubyBox* base, const IntrinsicSizes& widths) {
     if (base && base->node_count > 0) {
-        layout_intrinsic_append_min_run(context, run, base->nodes[0], widths, false);
+        // a leading wbr or atom describes only the first source. The
+        // measured group already includes its following segments.
+        layout_intrinsic_append_min_group(context, run, base->nodes[0], widths);
         ruby_minimum_last_source(run, base);
     } else layout_intrinsic_append_min_segments(run, widths, false);
 }
@@ -525,7 +582,7 @@ static void ruby_segment_break_run(LayoutContext* context, LayoutRubySegment* se
     for (int column = 0; column < segment->column_count; column++) {
         LayoutRubyBox* base = ruby_box_in_column(&segment->base, column);
         if (base && base->whitespace) {
-            layout_intrinsic_break_min_run(run);
+            layout_intrinsic_append_min_space(context, run, base->nodes[0], segment->columns[column].max_content);
             continue;
         }
         if (!segment->columns[column].present) continue;
@@ -557,8 +614,45 @@ static void ruby_segment_break_run(LayoutContext* context, LayoutRubySegment* se
     }
 }
 
-static IntrinsicSizes ruby_measure_model(LayoutContext* context, DomElement* ruby,
-        LayoutRubyModel* model, ScratchScope* scope) {
+static bool ruby_restore_unwrapped_spaces(LayoutContext* context, LayoutRubyLevel* base, bool minimum) {
+    bool changed = false;
+    for (LayoutRubyBox* box = base->first; box; box = box->next) {
+        LayoutRubyTextFragment* fragment = box->fragment;
+        if (!fragment) continue;
+        // the plan already excludes a terminal space at the end of the line.
+        // within a line it belongs to the first source that contributed it.
+        const LayoutTextBreakPlan& plan = fragment->plan;
+        float width = plan.width;
+        float leading = plan.leading_space.next_advance;
+        float end = plan.points[plan.count - 1].advance;
+        if (leading == 0.0f && width <= end) continue;
+        if (minimum && width > end) {
+            // a trailing space can end the line when the next common owner wraps.
+            DomNode* owner = nullptr;
+            layout_adjacent_inline_codepoint(fragment->runs[fragment->run_count - 1].source,
+                false, LAYOUT_INLINE_TEXT_FIND_LINE_CONTENT, &owner);
+            if (owner && get_text_wrap_mode_value(owner, context) != CSS_VALUE_NOWRAP) width = end;
+        }
+        if (leading > 0.0f) {
+            DomNode* first = fragment->runs[0].source;
+            uint32_t before = layout_adjacent_inline_codepoint(first, true, LAYOUT_INLINE_TEXT_FIND_LINE_CONTENT);
+            DomNode* previous = nullptr;
+            uint32_t edge = layout_adjacent_inline_codepoint(first, true,
+                LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE, nullptr, &previous);
+            if (!before || before == '\n' ||
+                (minimum && get_text_wrap_mode_value(first, context) != CSS_VALUE_NOWRAP) ||
+                (is_space(edge) && previous && layout_white_space_collapses(get_white_space_value(previous))))
+                width -= leading;
+        }
+        if (width <= box->sizes.max_content) continue;
+        box->sizes.max_content = width;
+        changed = true;
+    }
+    return changed;
+}
+
+static IntrinsicSizes ruby_measure_model(LayoutContext* context,
+        LayoutRubyModel* model, ScratchScope* scope, bool intrinsic) {
     for (LayoutRubySegment* segment = model->first; segment; segment = segment->next) {
         ruby_measure_level(context, &segment->base, scope);
         for (LayoutRubyLevel* level = segment->annotations; level; level = level->next) {
@@ -571,9 +665,15 @@ static IntrinsicSizes ruby_measure_model(LayoutContext* context, DomElement* rub
     LayoutIntrinsicMinRun minimum;
     LayoutIntrinsicMinRun used_breaks;
     for (LayoutRubySegment* segment = model->first; segment; segment = segment->next) {
-        sizes.max_content += segment->width;
+        if (intrinsic && ruby_restore_unwrapped_spaces(context, &segment->base, true))
+            ruby_resolve_segment_columns(segment, scope, &model->failed);
         ruby_segment_break_run(context, segment, &minimum, false);
         ruby_segment_break_run(context, segment, &used_breaks, true);
+        // CSS Ruby §2.5: max-content spans column boundaries. Reuse
+        // the solver so a wide reading can absorb the base separator.
+        if (intrinsic && ruby_restore_unwrapped_spaces(context, &segment->base, false))
+            ruby_resolve_segment_columns(segment, scope, &model->failed);
+        sizes.max_content += segment->width;
     }
     sizes.min_content = minimum.minimum;
     sizes.first_segment_min = minimum.first;
@@ -581,20 +681,15 @@ static IntrinsicSizes ruby_measure_model(LayoutContext* context, DomElement* rub
     sizes.interior_min_content = minimum.interior;
     sizes.has_min_content_break = minimum.has_break;
     sizes.has_used_content_break = used_breaks.has_used_break;
-    if (get_text_wrap_mode_value(ruby, context) == CSS_VALUE_NOWRAP) {
-        sizes.min_content = sizes.max_content;
-        sizes.first_segment_min = sizes.last_segment_min = sizes.min_content;
-        sizes.has_min_content_break = false;
-        sizes.has_used_content_break = false;
-    }
     return sizes;
 }
 
-IntrinsicSizes layout_ruby_intrinsic_sizes(LayoutContext* context, DomElement* ruby) {
+IntrinsicSizes layout_ruby_intrinsic_sizes(LayoutContext* context, DomElement* ruby,
+        const LayoutRubyRun* run) {
     ScratchScope scope(&context->scratch);
-    LayoutRubyModel model = layout_ruby_build_model(context, ruby, &scope);
+    LayoutRubyModel model = layout_ruby_build_model(context, ruby, &scope, true, run);
     if (model.failed) { log_error("ruby model: intrinsic normalization allocation failed"); return {}; }
-    return ruby_measure_model(context, ruby, &model, &scope);
+    return ruby_measure_model(context, &model, &scope, true);
 }
 
 bool ruby_has_text_box_trim_ancestor(const ViewSpan* ruby, uint8_t trim) {
@@ -610,9 +705,7 @@ bool ruby_has_text_box_trim_ancestor(const ViewSpan* ruby, uint8_t trim) {
 }
 
 void layout_apply_ruby_column_geometry(ViewSpan* span) {
-    if (!span || !span->fragment_geometry() || !span->fragment_geometry()->has_ruby_column_geometry ||
-        (span->display.inner != CSS_VALUE_RUBY &&
-         !css_display_is_ruby_internal(span->display.inner))) return;
+    if (!span || !span->fragment_geometry() || !span->fragment_geometry()->has_ruby_column_geometry) return;
     // the inset is relative to freshly collected child bounds, so line alignment
     // can translate the whole ruby without stale absolute column anchors.
     span->x += span->fragment_geometry()->ruby_column_start_offset;
@@ -640,30 +733,91 @@ static BoxEdges ruby_unit_margin_edges(View* view) {
     DomElement* element = view ? view->as_element() : nullptr;
     if (!element) return {};
     BoxEdges margin = layout_line_relative_box_edges(
-        layout_boundary_margin_edges(element->bound), layout_nearest_block_ancestor(view->parent_view()));
+        layout_boundary_margin_edges(view_inline_edge_style(element)),
+        layout_nearest_block_ancestor(view->parent_view()));
     CssEnum role = ruby_node_role(view);
     // ordinary inline content contributes inline margins inside its anonymous ruby unit.
     if (role != CSS_VALUE_RUBY_BASE && role != CSS_VALUE_RUBY_TEXT) margin.top = margin.bottom = 0.0f;
     return margin;
 }
 
+static bool ruby_text_em_extents(ViewText* text, const TextRect* fragment, float em,
+        float* before, float* after) {
+    if (!text || !text->font || !text->font->font_handle) return false;
+    const unsigned char* source = text->text_data();
+    if (!source) return false;
+    FontBox font = {lam::up(text->font.get()), em};
+    FontHandle* primary = font_box_handle(&font);
+    bool fallback = false, included_primary = false;
+    for (const TextRect* rect = fragment ? fragment : text->rect.get(); rect;
+            rect = fragment ? nullptr : rect->next.get()) {
+        if (rect->length <= 0 || rect->start_index < 0 ||
+                rect->start_index > text->length || rect->length > text->length - rect->start_index) continue;
+        const unsigned char* cursor = source + rect->start_index;
+        const unsigned char* end = cursor + rect->length;
+        TextGraphemeCluster unit = {};
+        while (cursor < end && text_get_glyph_unit(cursor, end, &unit, true)) {
+            cursor += unit.bytes;
+            if (text_codepoint_has_zero_advance(unit.first)) continue;
+            bool color = unit.emoji && unit.color_presentation;
+            if (included_primary && !color && font_has_codepoint(primary, unit.first)) continue;
+            FontHandle* face = text_unit_face(&font, unit.first, color);
+            if (!face) continue;
+            included_primary |= face == primary;
+            fallback |= face != primary;
+            TypoMetrics typo = get_os2_typo_metrics(face);
+            font_handle_release(face);
+            float total = typo.ascender + typo.descender;
+            if (!typo.valid || total <= 0.0f) return false;
+            float ascent = em * typo.ascender / total;
+            *before = max(*before, ascent);
+            *after = max(*after, em - ascent);
+        }
+    }
+    return fallback;
+}
+
 // interlinear stacking uses the face's typographic em box. Keep extra cell
 // leading in the source DOM rect, and retain the full box for decorations.
-static Rect ruby_interlinear_bounds(View* view, Rect bounds) {
+static Rect ruby_interlinear_bounds(View* view, Rect bounds, const TextRect* fragment) {
     if (bounds.height <= 0.0f) return bounds;
     const FontProp* font = nullptr;
-    if (ViewText* text = lam::view_as<RDT_VIEW_TEXT>(view)) {
+    ViewText* text = lam::view_as<RDT_VIEW_TEXT>(view);
+    if (text) {
         font = text->font;
     } else if (ViewSpan* span = lam::view_as<RDT_VIEW_INLINE>(view)) {
         LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(span);
         if (edges.top != 0.0f || edges.bottom != 0.0f) return bounds;
+        // an atomic-only reading stacks its own box. The wrapper's font descender
+        // still belongs to its DOM rect, even when the child has a bottom-edge baseline.
+        View* child = layout_single_in_flow_child(span);
+        text = lam::view_as<RDT_VIEW_TEXT>(child);
+        if (layout_ruby_annotation_node(span) && child && child->is_element() && child->height > bounds.height &&
+                layout_intrinsic_element_is_atomic_inline(child->as_element())) {
+            bounds.y = child->y - ruby_relative_offset(child).y;
+            bounds.height = child->height;
+            return bounds;
+        }
         font = span->font;
     }
     if (!font || !font->font_handle) return bounds;
     float em = font_prop_used_size(font);
-    if (em <= 0.0f || bounds.height <= em) return bounds;
+    if (em <= 0.0f) return bounds;
     float ascent = 0.0f, descent = 0.0f;
     font_get_content_area_split(font->font_handle, &ascent, &descent);
+    // the source cell still belongs to the primary font. Trim only the space
+    // outside the em boxes of all glyph faces on this side of the column.
+    float over = 0.0f, under = 0.0f;
+    if (text && text->font && text->font->font_handle == font->font_handle &&
+            ruby_text_em_extents(text, fragment, em, &over, &under)) {
+        float top = floorf(max(0.0f, ascent - over));
+        float bottom = floorf(max(0.0f, descent - under));
+        if (bounds.height >= top + bottom) {
+            bounds.y += top;
+            bounds.height -= top + bottom;
+        }
+        return bounds;
+    }
     // trim only internal leading. A short ascent or descent cannot shrink the em itself.
     float leading = min(bounds.height, ascent + descent) - em;
     if (leading <= 0.0f) return bounds;
@@ -676,8 +830,8 @@ static Rect ruby_interlinear_bounds(View* view, Rect bounds) {
     return bounds;
 }
 
-static Rect ruby_flow_bounds(View* view, Rect bounds, bool trim_leading) {
-    if (trim_leading) bounds = ruby_interlinear_bounds(view, bounds);
+static Rect ruby_flow_bounds(View* view, Rect bounds, bool trim_leading, const TextRect* fragment = nullptr) {
+    if (trim_leading) bounds = ruby_interlinear_bounds(view, bounds, fragment);
     RdtLogicalPoint relative = ruby_relative_offset(view);
     BoxEdges margin = ruby_unit_margin_edges(view);
     // column constraints and level stacking use outer normal-flow bounds, not visual border boxes.
@@ -701,6 +855,9 @@ static void ruby_publish_geometry(DomElement* element, float start, float width,
         width = max(0.0f, width - margin.left - margin.right);
     }
     ext->has_ruby_column_geometry = false;
+    // an empty span keeps its existing origin on each bounds refresh. Seed
+    // it with the allocated edge so the margin cannot accumulate as a delta.
+    span->x = start;
     ruby_refresh_inline_bounds(span, 0);
     ext->ruby_column_start_offset = start - span->x;
     ext->ruby_column_end_offset = start + width - (span->x + span->width);
@@ -747,7 +904,7 @@ static Rect ruby_box_bounds(LayoutRubyBox* box, bool trim_leading = false, bool*
                 for (TextRect* rect = text->rect; rect; rect = rect->next)
                     if (rect->line_number == box->fragment_line)
                         ruby_include_bounds(&result, &found, ruby_flow_bounds(text,
-                            {rect->x, rect->y, rect->width, rect->height}, trim_leading));
+                            {rect->x, rect->y, rect->width, rect->height}, trim_leading, rect));
             } else if (leaf && view->is_element() &&
                     layout_intrinsic_element_is_atomic_inline(view->as_element()) &&
                     view->inline_line_number == box->fragment_line) {
@@ -764,6 +921,10 @@ static Rect ruby_box_bounds(LayoutRubyBox* box, bool trim_leading = false, bool*
         View* view = static_cast<View*>(box->nodes[index]);
         if (view->view_type == RDT_VIEW_NONE || layout_view_is_out_of_flow(view) ||
             (view->view_type == RDT_VIEW_TEXT && view_is_collapsed_whitespace_text(view))) continue;
+        // a discarded separator's wrapper has no aligned baseline. Do not stack
+        // readings against its provisional origin. Explicit empty bases still count.
+        if (trim_leading && !box->element && view->view_type == RDT_VIEW_INLINE &&
+                view->width == 0.0f && layout_intrinsic_node_is_collapsible_space_only(view)) continue;
         // column constraints use normal flow; relative offsets affect visual publication only.
         ruby_include_bounds(&result, &found, ruby_flow_bounds(view,
             {view->x, view->y, view->width, view->height}, trim_leading));
@@ -792,7 +953,8 @@ static Rect ruby_level_bounds(LayoutRubyLevel* level, ViewSpan* stacking_root = 
         bool* has_explicit_box = nullptr) {
     // inline readings can share the line's internal leading. A block ruby owns
     // its line and must enclose both complete boxes, including the first reading.
-    bool trim_leading = stacking_root && stacking_root->view_type == RDT_VIEW_INLINE;
+    bool trim_leading = stacking_root && (stacking_root->view_type == RDT_VIEW_INLINE ||
+        stacking_root->display.inner != CSS_VALUE_RUBY);
     Rect result = {};
     bool found = false;
     if (has_explicit_box) *has_explicit_box = false;
@@ -808,6 +970,14 @@ static Rect ruby_level_bounds(LayoutRubyLevel* level, ViewSpan* stacking_root = 
         ruby_include_bounds(&result, &found, bounds);
     }
     return result;
+}
+
+static Rect ruby_inline_base_content_bounds(ViewSpan* ruby) {
+    // the anonymous base uses the inherited font box inside the container's
+    // border and padding, both during measurement and after line alignment.
+    LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(ruby);
+    return {ruby->x, ruby->y + edges.top, ruby->width,
+        max(0.0f, ruby->height - edges.top - edges.bottom)};
 }
 
 static Rect ruby_base_level_bounds(ViewSpan* ruby, LayoutRubyLevel* level, Rect empty_base,
@@ -826,20 +996,23 @@ static bool ruby_level_has_visible_boxes(LayoutRubyLevel* level) {
     return false;
 }
 
-static void ruby_align_box(LayoutRubyBox* box, DomElement* inheritance_parent,
-                           float start, float width) {
-    float shift = start - box->natural_start;
-    for (int index = 0; index < box->node_count; index++) {
-        if (box->fragmented) layout_shift_inline_fragment(box->nodes[index], box->fragment_line, shift, 0.0f);
-        else layout_shift_inline_flow(static_cast<View*>(box->nodes[index]), shift, 0.0f);
-    }
+struct RubyDistribution {
+    TextRect* first_rect;
+    TextRect* last_rect;
+    View* first_leaf;
+    View* last_leaf;
+    float leading, trailing, per_gap;
+};
+
+static RubyDistribution ruby_distribution(LayoutRubyBox* box, DomElement* inheritance_parent, float width) {
     float extra = max(0.0f, width - box->natural_width);
     View* first_leaf = nullptr;
     View* last_leaf = nullptr;
     TextRect* first_rect = nullptr;
     TextRect* last_rect = nullptr;
     auto collect = [&](View* view, bool leaf, int) {
-        if (!leaf) return;
+        // a collapsed separator cannot absorb alignment space and become visible again.
+        if (!leaf || view_is_collapsed_whitespace_text(view)) return;
         if (!first_leaf) first_leaf = view;
         last_leaf = view;
         if (view->view_type == RDT_VIEW_TEXT) {
@@ -854,7 +1027,7 @@ static void ruby_align_box(LayoutRubyBox* box, DomElement* inheritance_parent,
     ruby_walk_box(box, collect, no_leave);
     int opportunities = 0;
     auto count = [&](View* view, bool, int) {
-        if (view->view_type != RDT_VIEW_TEXT) return;
+        if (view->view_type != RDT_VIEW_TEXT || view_is_collapsed_whitespace_text(view)) return;
         ViewText* text = lam::view_require_text(view);
         for (TextRect* rect = text->rect; rect; rect = rect->next) {
             if (box->fragmented && rect->line_number != box->fragment_line) continue;
@@ -873,32 +1046,66 @@ static void ruby_align_box(LayoutRubyBox* box, DomElement* inheritance_parent,
             leading = trailing = extra * 0.5f;
         }
     } else trailing = extra;
-    bool leading_on_text = first_leaf && first_leaf->view_type == RDT_VIEW_TEXT;
-    bool trailing_on_text = last_leaf && last_leaf->view_type == RDT_VIEW_TEXT;
-    float offset = leading_on_text ? 0.0f : leading;
+    return {first_rect, last_rect, first_leaf, last_leaf, leading, trailing, per_gap};
+}
+
+static void ruby_align_box(LayoutRubyBox* box, DomElement* inheritance_parent,
+                           float start, float width) {
+    float shift = start - box->natural_start;
+    for (int index = 0; index < box->node_count; index++) {
+        if (box->fragmented) layout_shift_inline_fragment(box->nodes[index], box->fragment_line, shift, 0.0f);
+        else layout_shift_inline_flow(static_cast<View*>(box->nodes[index]), shift, 0.0f);
+    }
+    const RubyDistribution spacing = ruby_distribution(box, inheritance_parent, width);
+    bool leading_on_text = spacing.first_leaf && spacing.first_leaf->view_type == RDT_VIEW_TEXT;
+    bool trailing_on_text = spacing.last_leaf && spacing.last_leaf->view_type == RDT_VIEW_TEXT;
+    ViewElement* leading_owner = leading_on_text ? nullptr : layout_parent_box(spacing.first_leaf);
+    ViewElement* trailing_owner = trailing_on_text ? nullptr : layout_parent_box(spacing.last_leaf);
+    float offset = leading_on_text ? 0.0f : spacing.leading;
     auto align_view = [&](View* view, bool leaf, int) {
-        if (!leaf) return;
+        if (!leaf || view_is_collapsed_whitespace_text(view)) return;
         if (view->view_type != RDT_VIEW_TEXT) {
-            layout_shift_inline_flow(view, offset, 0.0f);
+            // an empty unit is the column itself. Moving it as its own
+            // centered content would reapply that inset on every bounds pass.
+            if (view != box->element) layout_shift_inline_flow(view, offset, 0.0f);
             return;
         }
         ViewText* text = lam::view_require_text(view);
         for (TextRect* rect = text->rect; rect; rect = rect->next) {
             if (box->fragmented && rect->line_number != box->fragment_line) continue;
             rect->x += offset;
-            float before = rect == first_rect && leading_on_text ? leading : 0.0f;
-            float after = rect == last_rect && trailing_on_text ? trailing : 0.0f;
-            float justified = (float)count_rendered_justify_opportunities(text, rect, rect == last_rect) * per_gap;
+            float before = rect == spacing.first_rect && leading_on_text ? spacing.leading : 0.0f;
+            float after = rect == spacing.last_rect && trailing_on_text ? spacing.trailing : 0.0f;
+            float justified = spacing.per_gap * count_rendered_justify_opportunities(text, rect, rect == spacing.last_rect);
             float added = before + justified + after;
             rect->width += added;
             rect->ruby_alignment_offset += before;
             rect->ruby_alignment_advance += added;
-            if (per_gap > 0.0f) rect->justification_spacing = per_gap;
+            if (spacing.per_gap > 0.0f) rect->justification_spacing = spacing.per_gap;
             offset += added;
         }
         adjust_text_bounds(text);
     };
-    ruby_walk_box(box, align_view, ruby_refresh_inline_bounds);
+    auto refresh = [&](View* view, int depth) {
+        ruby_refresh_inline_bounds(view, depth);
+        if (box->fragmented || view == box->element || view->view_type != RDT_VIEW_INLINE ||
+                view->as_element()->display.outer == CSS_VALUE_CONTENTS) return;
+        if (view->width <= 0.0f) {
+            // a zero-area atom supplies no bounds to union. Its surrounding
+            // inlines still receive the column's distributed space.
+            if ((spacing.leading || spacing.trailing) && spacing.first_leaf && spacing.first_leaf == spacing.last_leaf &&
+                    spacing.first_leaf->is_element() && layout_intrinsic_element_is_atomic_inline(spacing.first_leaf->as_element()) &&
+                    view_geometry_dom_is_descendant(spacing.first_leaf, view, false))
+                ruby_publish_geometry(view->as_element(), start, width, true);
+            return;
+        }
+        // TextRect carries distributed spacing for text. At an atomic edge the
+        // surrounding inline owns that space and the child's border box stays intact.
+        float before = leading_owner == view ? spacing.leading : 0.0f;
+        float after = trailing_owner == view ? spacing.trailing : 0.0f;
+        if (before || after) ruby_publish_geometry(view->as_element(), view->x - before, view->width + before + after);
+    };
+    ruby_walk_box(box, align_view, refresh);
     if (box->element && !box->fragmented) ruby_publish_geometry(box->element, start, width, true);
 }
 
@@ -914,11 +1121,18 @@ static void ruby_measure_used_level(LayoutRubyLevel* level) {
 struct RubySourceFlowOrigin {
     float advance;
     float exclusion_start;
+    float exclusion_end;
     int line_number;
     explicit RubySourceFlowOrigin(LayoutContext* context)
         : advance(context->line.advance_x),
           exclusion_start(context->line.has_float_intrusion ? context->line.effective_left : context->line.left),
+          exclusion_end(context->line.has_float_intrusion ? context->line.effective_right : context->line.right),
           line_number(context->block.line_number) {}
+
+    bool changed_exclusion(const LayoutContext* context) const {
+        return context->line.has_float_intrusion && line_number == context->block.line_number &&
+            (context->line.effective_left != exclusion_start || context->line.effective_right != exclusion_end);
+    }
 };
 
 static float ruby_base_flow_start(LayoutContext* context, LayoutRubyLevel* base,
@@ -941,25 +1155,29 @@ static float ruby_column_range_width(LayoutRubySegment* segment, int first, int 
     return width;
 }
 
+static void ruby_place_collapsed_inline(DomElement* element, float start) {
+    if (!element) return;
+    // a skipped reading line still has observable source boxes. Discard
+    // the preceding layout's extent when the last visible reading collapses.
+    element->view_type = RDT_VIEW_INLINE;
+    element->content_width = element->content_height = 0.0f;
+    layout_set_view_geometry(element, start, 0.0f, 0.0f, 0.0f);
+}
+
 static void ruby_place_level(LayoutRubySegment* segment, LayoutRubyLevel* level,
                               DomElement* ruby, float start) {
     for (LayoutRubyBox* box = level->first; box; box = box->next) {
         float box_start = start + ruby_column_range_width(segment, 0, box->column);
         if (box->hidden) {
-            // CSS Ruby §2.4 keeps the paired box, with no ink or advance.
-            // its zero-area origin is observable even when every reading collapsed.
-            if (box->element) {
-                box->element->view_type = RDT_VIEW_INLINE;
-                layout_set_view_geometry(box->element, box_start, 0.0f, 0.0f, 0.0f);
-            }
+            ruby_place_collapsed_inline(box->element, box_start);
             continue;
         }
         float width = ruby_column_range_width(segment, box->column, box->span);
         ruby_align_box(box, level->element ? level->element : ruby, box_start, width);
     }
-    if (level->element && ruby_level_has_visible_boxes(level) &&
-            (!level->first || !level->first->fragmented))
-        ruby_publish_geometry(level->element, start, segment->width, true);
+    if (!level->element || (level->first && level->first->fragmented)) return;
+    if (ruby_level_has_visible_boxes(level)) ruby_publish_geometry(level->element, start, segment->width, true);
+    else if (level->annotation) ruby_place_collapsed_inline(level->element, start);
 }
 
 static void ruby_shift_level(LayoutRubyLevel* level, float offset_y, bool contents_only = false) {
@@ -1009,11 +1227,13 @@ static void ruby_position_annotation_levels(ViewSpan* ruby, LayoutRubySegment* s
         ruby_shift_level(level, target - annotation.y, preserve_box);
         // anchor empty columns at the adjoining base edge, independently of
         // the baseline of a visible reading in the same level.
+        float edge = block_after ? after_edge : before_edge;
+        if (level->element && !ruby_level_has_visible_boxes(level))
+            level->element->y = edge;
         for (LayoutRubyBox* box = level->first; box; box = box->next) {
             DomElement* element = box->element;
             if (!element || element->height != 0.0f ||
                 (box->fragmented && element->inline_line_number != line_number)) continue;
-            float edge = block_after ? after_edge : before_edge;
             layout_shift_inline_flow(element, 0.0f, edge - element->y);
         }
         annotation.y = target;
@@ -1068,10 +1288,21 @@ static void ruby_contribute_line_metrics(LayoutContext* context, const Linebox* 
     }
     // CSS Ruby §3.6 reserves repeated-line spacing; annotations may overflow their own line box.
     float extra = max(0.0f, bounds.height + over + under - base_line_height);
-    if (extra <= 0.0f) return;
     float half_leading = max(0.0f, (base_line_height - bounds.height) * 0.5f);
     float over_excess = max(0.0f, over - half_leading);
     float under_excess = max(0.0f, under - half_leading);
+    if (base_line->has_baseline_shift || (context->block.line_height_is_normal &&
+            base_line->max_normal_line_height > context->block.line_height)) {
+        // normal leading follows the actual faces. Neither a shifted baseline nor
+        // a deeper fallback descent can make room for a reading on the other side.
+        float shift = base_line->has_baseline_shift ? vertical_align_baseline_shift(context,
+            context->line.vertical_align, context->line.vertical_align_offset) : 0.0f;
+        float ascent = ruby_base_content_baseline(context, base, bounds) + shift;
+        over_excess = max(0.0f, ascent + over - base_baseline);
+        under_excess = max(0.0f, bounds.height - ascent + under - (base_line_height - base_baseline));
+        extra = over_excess + under_excess;
+    }
+    if (extra <= 0.0f) return;
     float excess = over_excess + under_excess;
     if (excess <= 0.0f) {
         // a visible zero-height annotation still pairs with the base's physical font box.
@@ -1089,9 +1320,18 @@ static void ruby_contribute_line_metrics(LayoutContext* context, const Linebox* 
     }
     float before = base_baseline + over_leading;
     float after = max(0.0f, base_line_height - base_baseline) + under_leading;
+    bool over_at_end = layout_line_over_is_block_end(context->block.flow_box);
+    float end_growth = over_at_end ? before - context->line.max_ascender : after - context->line.max_descender;
+    context->line.ruby_annotation_end_shift += max(0.0f, min(end_growth,
+        over_at_end ? over_leading : under_leading));
     context->line.max_ascender = max(context->line.max_ascender, before);
     context->line.max_descender = max(context->line.max_descender, after);
     context->line.ruby_annotation_min_line_height = max(context->line.ruby_annotation_min_line_height, before + after);
+}
+
+static bool ruby_level_has_content(const LayoutRubyLevel* level, Rect bounds) {
+    // a zero-font reading can have atomic content even without a line to stack.
+    return bounds.width > 0.0f || bounds.height > 0.0f || level->line.max_atomic_inline_height > 0.0f;
 }
 
 static void ruby_place_annotation_levels(LayoutContext* context, ViewSpan* ruby, LayoutRubySegment* segment,
@@ -1100,7 +1340,7 @@ static void ruby_place_annotation_levels(LayoutContext* context, ViewSpan* ruby,
     bool visible = false;
     bool over_at_end = layout_line_over_is_block_end(context->block.flow_box);
     auto contribute = [&](LayoutRubyLevel* level, Rect annotation, bool is_under) {
-        visible |= annotation.width > 0.0f || annotation.height > 0.0f;
+        visible |= ruby_level_has_content(level, annotation);
         bool block_after = is_under != over_at_end;
         if (ruby_has_text_box_trim_ancestor(ruby, block_after ? TEXT_BOX_TRIM_END : TEXT_BOX_TRIM_START) ||
                 annotation.height <= 0.0f) return;
@@ -1115,10 +1355,44 @@ static void ruby_place_annotation_levels(LayoutContext* context, ViewSpan* ruby,
         baseline, line_height, base, over, under);
 }
 
+static void ruby_record_anonymous_base_gaps(LayoutContext* context, LayoutRubySegment* segment, float start) {
+    if (!segment->annotations || segment->base.element) return;
+    // CSS Ruby §2.3.2: the DOM walk has no node for an implicit empty base.
+    // retain each omitted range before the next base or the first annotation.
+    LayoutRubyBox* base = segment->base.first;
+    float cursor = start;
+    for (int column = 0; column < segment->column_count;) {
+        int end = base ? base->column : segment->column_count;
+        if (end > column) {
+            float width = ruby_column_range_width(segment, column, end - column);
+            if (width > 0.0f) {
+                LayoutRubyLevel* level = segment->annotations;
+                DomNode* before = base ? base->nodes[0] : level->element;
+                if (!before && level->first) before = level->first->nodes[0];
+                if (!before) return;
+                auto* gap = (LayoutRubyBaseGap*)arena_calloc(context->pass_arena, sizeof(LayoutRubyBaseGap));
+                if (!gap) { log_error("ruby bidi: cannot retain an empty base range"); return; }
+                gap->before = lam::up(before);
+                gap->start = cursor;
+                gap->width = width;
+                gap->next = context->line.ruby_base_gaps;
+                context->line.ruby_base_gaps = lam::up(gap);
+            }
+            cursor += width;
+        }
+        if (!base) break;
+        cursor += ruby_column_range_width(segment, base->column, base->span);
+        column = base->column + base->span;
+        base = base->next;
+    }
+}
+
 static bool ruby_place_segment(LayoutContext* context, ViewSpan* ruby, LayoutRubySegment* segment,
         float start, Rect empty_base, const Linebox* base_line, float baseline, float line_height,
         bool finish_annotations = true) {
     ruby_place_level(segment, &segment->base, ruby, start);
+    if (ruby->display.inner == CSS_VALUE_RUBY)
+        ruby_record_anonymous_base_gaps(context, segment, start);
     bool has_base = false;
     Rect base = ruby_base_level_bounds(ruby, &segment->base, empty_base, &has_base);
     for (LayoutRubyLevel* level = segment->annotations; level; level = level->next)
@@ -1207,9 +1481,11 @@ bool layout_ruby_in_annotation_level(LayoutContext* context) {
 bool layout_ruby_annotation_outside_line(LayoutContext* context, ViewSpan* span) {
     // paired readings format in their own line. Neither baseline alignment
     // nor empty-inline repair may use the base line's strut for a reading.
-    if (!layout_ruby_annotation_role(span->display.inner) || !layout_ruby_has_annotation_parent(span))
-        return false;
+    if (!layout_ruby_annotation_role(span->display.inner)) return false;
     LayoutRubyLevel* level = context->active_ruby_level.get();
+    if (!layout_ruby_has_annotation_parent(span) &&
+        !(span->fragment_geometry() && span->fragment_geometry()->has_ruby_column_geometry))
+        return false;
     if (!level || !level->annotation) return true;
     if (level->element == span) return false;
     for (LayoutRubyBox* box = level->first; box; box = box->next)
@@ -1220,8 +1496,9 @@ bool layout_ruby_annotation_outside_line(LayoutContext* context, ViewSpan* span)
 static void ruby_flow_sources(LayoutContext* context, LayoutRubyModel* model, int first, int end) {
     for (int index = first; index < end; index++) {
         DomNode* node = model->nodes[index];
-        if (model->discarded[index]) { layout_suppress_ignorable_container_text(node); continue; }
-        if (layout_ruby_annotation_node(node)) continue;
+        RubySourceFlow flow = model->source_flow[index];
+        if (flow == RubySourceFlow::Discard) { layout_suppress_ignorable_container_text(node); continue; }
+        if (flow == RubySourceFlow::Annotation || layout_ruby_annotation_node(node)) continue;
         LayoutRubyLevel* base = nullptr;
         if (ruby_node_role(node) == CSS_VALUE_RUBY_BASE_CONTAINER) {
             for (LayoutRubySegment* segment = model->first; segment; segment = segment->next) {
@@ -1278,8 +1555,15 @@ static void ruby_finalize_annotation_line(LayoutContext* context, LayoutRubyLeve
     if (level->element) view_vertical_align(context, level->element);
     else for (LayoutRubyBox* box = level->first; box; box = box->next) {
         if (box->hidden) continue;
-        for (int index = 0; index < box->node_count; index++)
-            view_vertical_align(context, box->nodes[index]);
+        for (int index = 0; index < box->node_count; index++) {
+            DomNode* node = box->nodes[index];
+            view_vertical_align(context, node);
+            // CSS Ruby §2.5: an anonymous separator is a direct DOM child
+            // of the ruby. The later base-line walk must preserve its baseline.
+            if (!box->whitespace || node->view_type != RDT_VIEW_TEXT) continue;
+            for (TextRect* rect = lam::view_require_text(node)->rect; rect; rect = rect->next)
+                rect->ruby_annotation_aligned = true;
+        }
     }
 }
 
@@ -1315,12 +1599,16 @@ static void ruby_layout_annotation_level(LayoutContext* context, LayoutRubyLevel
     ruby_measure_used_level(level);
 }
 
+static void ruby_select_level_line(LayoutRubyLevel* level, int line_number) {
+    for (LayoutRubyBox* box = level->first; box; box = box->next) {
+        box->fragmented = true;
+        box->fragment_line = line_number;
+    }
+}
+
 static void ruby_select_segment_line(LayoutRubySegment* segment, int line_number) {
     ruby_for_each_level(segment, [&](LayoutRubyLevel* level) {
-        for (LayoutRubyBox* box = level->first; box; box = box->next) {
-            box->fragmented = true;
-            box->fragment_line = line_number;
-        }
+        ruby_select_level_line(level, line_number);
     });
 }
 
@@ -1332,7 +1620,8 @@ static void ruby_align_annotation_model(ViewSpan* ruby, LayoutRubyModel* model,
         if (segment == previous) continue;
         previous = segment;
         if (selected && (!segment->placed || segment->line_number != line_number)) continue;
-        if (ruby->fragment_geometry() && ruby->fragment_geometry()->has_ruby_parallel_fragments)
+        if (model->run ? model->run->fragmented :
+                ruby->fragment_geometry() && ruby->fragment_geometry()->has_ruby_parallel_fragments)
             ruby_select_segment_line(segment, line_number);
         bool on_line = false;
         for (LayoutRubyBox* box = segment->base.first; box; box = box->next) {
@@ -1405,10 +1694,76 @@ static void ruby_resolve_break_groups(LayoutContext* context, LayoutRubyModel* m
     }
 }
 
-static float ruby_start_overhang(LayoutRubySegment* segment, float space) {
-    if (!segment || !segment->base.first) return 0.0f;
-    float extra = segment->columns[0].max_content - segment->base.first->natural_width;
-    return min(max(0.0f, extra * 0.5f), space);
+static bool ruby_crosses_isolate(DomNode* node, DomNode* common) {
+    for (DomNode* parent = node->parent; parent && parent != common; parent = parent->parent) {
+        if (!parent->is_element() || layout_resolved_display(parent).outer == CSS_VALUE_CONTENTS) continue;
+        if (layout_unicode_bidi_isolate(layout_inline_boundary_keyword(parent->as_element(),
+                CSS_PROPERTY_UNICODE_BIDI, CSS_VALUE_NORMAL, CSS_VALUE_NORMAL))) return true;
+    }
+    return false;
+}
+
+static float ruby_edge_overhang(LayoutContext* context, ViewSpan* ruby, LayoutRubySegment* segment,
+        const RubySourceFlowOrigin& origin, bool before, float preceding_space = 0.0f,
+        bool internal_edge = false, DomNode* edge = nullptr) {
+    if (!segment || !segment->annotations || (!edge && ruby->view_type != RDT_VIEW_INLINE))
+        return 0.0f;
+    // the neighbors of an anonymous container are adjacent to its source range.
+    if (!edge) edge = ruby;
+    // an internal float has changed the available band. Keep the full column
+    // until the neighboring glyph's placement in that band is known.
+    if (origin.changed_exclusion(context)) return 0.0f;
+    LayoutRubyBox* base = before ? segment->base.first : segment->base.last;
+    if (!base || base->column >= segment->column_count) return 0.0f;
+    float width = segment->columns[base->column].max_content;
+    if (width <= base->natural_width) return 0.0f;
+    // CSS Ruby permits only the unused edge of the aligned base to overlap.
+    RubyDistribution distribution = ruby_distribution(base,
+        segment->base.element ? segment->base.element : ruby, width);
+    float room = before ? distribution.leading : distribution.trailing;
+    if (room <= 0.0f) return 0.0f;
+    float available = internal_edge ? preceding_space : 0.0f;
+    if (available <= 0.0f) {
+        // ordinary inline wrappers share their surrounding text, while
+        // atomic inlines and bidi isolates (including other ruby) do not.
+        DomNode* common = nullptr;
+        DomNode* neighbor = nullptr;
+        uint32_t cp = layout_adjacent_inline_codepoint(edge, before,
+            LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE, &common, &neighbor);
+        if (!cp || !neighbor || !neighbor->is_text() || ruby_crosses_isolate(edge, common) ||
+            ruby_crosses_isolate(neighbor, common)) return 0.0f;
+        DomElement* owner = neighbor->parent ? neighbor->parent->as_element() : nullptr;
+        LayoutFontScope font_scope(context, owner ? owner->font.get() : nullptr);
+        FontProp* font = context->font.style;
+        if (!font || !font_box_handle(&context->font) ||
+            font_prop_used_size(font) > font_prop_used_size(ruby->fontp())) return 0.0f;
+        if (is_space(cp)) {
+            // a trailing separator occupies space only if inline content follows it.
+            // leading space must already have survived the line's collapse pass.
+            if (before) {
+                if (preceding_space <= 0.0f) return 0.0f;
+            } else {
+                uint32_t next = layout_adjacent_inline_codepoint(edge, false, LAYOUT_INLINE_TEXT_FIND_LINE_CONTENT);
+                if (!next || next == '\n') return 0.0f;
+            }
+            available = layout_intrinsic_collapsed_space_width(context, neighbor);
+        } else {
+            available = layout_measure_glyph_advance(context, font_box_handle(&context->font), font, cp);
+        }
+    }
+    // adjacent readings can share a single glyph. Reserve half for each side
+    // and cap the overlap at half an em of the outermost reading on this edge.
+    for (LayoutRubyLevel* level = segment->annotations; level; level = level->next) {
+        LayoutRubyBox* box = before ? level->first : level->last;
+        if (!box || box->hidden) continue;
+        // ruby-overhang applies to the annotation container. Only an
+        // anonymous level always takes its setting from the ruby itself.
+        if (css_prop_compute_cascaded_keyword(level->element ? level->element : ruby,
+                CSS_PROPERTY_RUBY_OVERHANG, CSS_VALUE_AUTO) == CSS_VALUE_NONE) return 0.0f;
+        DomElement* owner = box->element ? box->element : level->element;
+        if (owner) available = min(available, font_prop_used_size(owner->fontp()));
+    }
+    return min(room, max(0.0f, available * 0.5f));
 }
 
 static void ruby_annotation_line_membership(LayoutRubySegment* segment, int line_number) {
@@ -1424,6 +1779,25 @@ static void ruby_annotation_line_membership(LayoutRubySegment* segment, int line
     }
 }
 
+static void ruby_record_line_run(LayoutContext* context, const LayoutRubyRun* range,
+        float start, float baseline_offset, float base_height, bool fragmented) {
+    // each line owns its copy of the source interval. Multiple selected
+    // columns on this line contribute a single advance to the parent bidi pass.
+    LayoutRubyRun* selected = context->line.anonymous_ruby_runs;
+    if (!selected || selected->first != range->first) {
+        selected = (LayoutRubyRun*)arena_calloc(context->pass_arena, sizeof(LayoutRubyRun));
+        if (!selected) { log_error("ruby run: cannot retain the line's anonymous source range"); return; }
+        *selected = *range;
+        selected->start = start;
+        selected->baseline_offset = baseline_offset;
+        selected->base_height = base_height;
+        selected->fragmented = fragmented;
+        selected->next = context->line.anonymous_ruby_runs;
+        context->line.anonymous_ruby_runs = lam::up(selected);
+    }
+    selected->width = context->line.advance_x - selected->start;
+}
+
 static bool ruby_finish_segment_flow(LayoutContext* context, ViewSpan* ruby,
         LayoutRubyModel* model, LayoutRubySegment* segment, ScratchScope* scope,
         const RubySourceFlowOrigin& origin, bool source_fragments, float preceding_space = 0.0f) {
@@ -1437,11 +1811,19 @@ static bool ruby_finish_segment_flow(LayoutContext* context, ViewSpan* ruby,
     if (model->failed) return false;
     float height = 0.0f;
     float baseline = line_baseline_position(context, &height);
-    float overhang = source_fragments ? 0.0f : ruby_start_overhang(segment, preceding_space);
+    float overhang = source_fragments || origin.line_number != context->block.line_number ||
+        (segment != model->first && !preceding_space)
+        ? 0.0f : ruby_edge_overhang(context, ruby, segment, origin, true, preceding_space, segment != model->first,
+            model->run ? model->run->first.get() : nullptr);
+    float end_overhang = !source_fragments && segment == model->last
+        ? ruby_edge_overhang(context, ruby, segment, origin, false, 0.0f, false,
+            model->run ? model->run->last.get() : nullptr) : 0.0f;
     ruby_place_segment(context, ruby, segment, start - overhang, {}, &base_line, baseline, height,
         !segment->flow_source);
-    context->line.advance_x = start - overhang + segment->width;
-    if (ruby->view_type == RDT_VIEW_INLINE)
+    context->line.advance_x = start - overhang + segment->width - end_overhang;
+    if (model->run)
+        ruby_record_line_run(context, model->run, start, -baseline, height, true);
+    else if (ruby->view_type == RDT_VIEW_INLINE)
         layout_inline_record_advance(context, ruby, start, context->line.advance_x);
     // selected source rectangles already carry their own line membership, including older fragments.
     if (!source_fragments) ruby_annotation_line_membership(segment, context->block.line_number);
@@ -1546,7 +1928,7 @@ static void ruby_flow_unbroken_segments(LayoutContext* context, ViewSpan* ruby,
         source = segment->source_end;
     }
     ruby_flow_sources(context, model, source, model->node_count);
-    if (ruby->view_type != RDT_VIEW_INLINE) {
+    if (!model->run && ruby->view_type != RDT_VIEW_INLINE) {
         ruby_finish_block_line(context);
         // block Ruby is outside the ordinary inline ancestor callback chain.
         for (LayoutRubySegment* segment = model->first; segment; segment = segment->next) {
@@ -1724,8 +2106,9 @@ static bool ruby_prepare_column_flow_units(LayoutContext* context, LayoutRubyMod
         LayoutRubyModel* target, ScratchScope* scope) {
     // units borrow normalized source ranges; splitting flow must not split DOM owners or spanning readings.
     target->nodes = source->nodes;
+    target->run = source->run;
     target->node_count = source->node_count;
-    target->discarded = source->discarded;
+    target->source_flow = source->source_flow;
     RubyBuildContext build = {context, scope, target, false};
     for (LayoutRubySegment* segment = source->first; segment; segment = segment->next) {
         bool supported = true;
@@ -1807,11 +2190,11 @@ static void ruby_select_source_intervals(LayoutRubyTextFragment* fragment) {
 static bool ruby_flow_parallel_text(LayoutContext* context, ViewSpan* ruby,
         LayoutRubyModel* model, ScratchScope* scope) {
     // inline callbacks finalize selected readings; block ruby has a separate completion protocol.
-    if (ruby->view_type != RDT_VIEW_INLINE || !model->first ||
+    if ((!model->run && ruby->view_type != RDT_VIEW_INLINE) || !model->first ||
             context->block.direction != CSS_VALUE_LTR || context->block.first_line_style_active ||
             layout_element_writing_mode(ruby) != WM_HORIZONTAL_TB ||
             !layout_inline_allows_soft_wrap(context, ruby) ||
-            dom_element_has_before_content(ruby) || dom_element_has_after_content(ruby)) return false;
+            (!model->run && (dom_element_has_before_content(ruby) || dom_element_has_after_content(ruby)))) return false;
     // replaying a source float/positioned child per fragment would corrupt its single placement.
     for (int index = 0; index < model->node_count; index++)
         if (!ruby_node_in_flow(model->nodes[index])) return false;
@@ -1856,8 +2239,10 @@ static bool ruby_flow_parallel_text(LayoutContext* context, ViewSpan* ruby,
         });
     ruby_resolve_break_groups(context, model, true, true);
     LayoutRubyFlowScope selected(context, ruby, model);
-    if (DomFragmentGeometry* geometry = ruby->ensure_fragment_geometry())
-        geometry->has_ruby_parallel_fragments = true;
+    if (!model->run) {
+        if (DomFragmentGeometry* geometry = ruby->ensure_fragment_geometry())
+            geometry->has_ruby_parallel_fragments = true;
+    }
     LayoutRubySegment* previous = nullptr;
     int source = 0;
     for (LayoutRubySegment* segment = model->first; segment; segment = segment->next) {
@@ -1898,9 +2283,10 @@ static bool ruby_flow_parallel_text(LayoutContext* context, ViewSpan* ruby,
             });
             // a final piece reserves the first legal paired prefix of any forbidden following group.
             bool full = remaining + tail <= available + kTextLayoutSubpixelEpsilon;
-            if (full && reaches_end && !layout_inline_boundary_allows_soft_wrap(context, ruby))
-                full = layout_following_inline_content_fits(context, ruby,
-                    remaining + tail + layout_inline_end_edge(ruby));
+            DomNode* edge = model->run ? model->run->last.get() : ruby;
+            if (full && reaches_end && !layout_inline_boundary_allows_soft_wrap(context, edge))
+                full = layout_following_inline_content_fits(context, edge,
+                    remaining + tail + (model->run ? 0.0f : layout_inline_end_edge(ruby)));
             if (!full && (!segment->can_fragment_text || !ruby_select_fragment(segment, available, false))) {
                 if (!context->line.is_line_start && ((base && base->emitted) || boundary)) {
                     ruby_finalize_flow_line(context, ruby, model);
@@ -1975,13 +2361,14 @@ static void ruby_prepare_unbroken_float_band(LayoutContext* context, ViewSpan* r
     }
 }
 
-void layout_ruby_children(LayoutContext* context, ViewSpan* ruby) {
+static void ruby_layout_children(LayoutContext* context, ViewSpan* ruby, LayoutRubyRun* run) {
     ScratchScope scope(&context->scratch);
-    LayoutRubyModel model = layout_ruby_build_model(context, ruby, &scope);
+    LayoutRubyModel model = layout_ruby_build_model(context, ruby, &scope, true, run);
     if (model.failed) { log_error("ruby model: used normalization allocation failed"); return; }
-    DomFragmentGeometry* ext = ruby->ensure_fragment_geometry();
-    ruby_clear_element_geometry(ruby);
-    bool inline_root = ruby->view_type == RDT_VIEW_INLINE;
+    // an anonymous run borrows inherited style only. Its parent keeps its own box and line.
+    DomFragmentGeometry* ext = run ? nullptr : ruby->ensure_fragment_geometry();
+    if (!run) ruby_clear_element_geometry(ruby);
+    bool inline_root = !run && ruby->view_type == RDT_VIEW_INLINE;
     float start = context->line.advance_x;
     RubySourceFlowOrigin origin(context);
     float preceding_space = context->line.has_space
@@ -1996,16 +2383,27 @@ void layout_ruby_children(LayoutContext* context, ViewSpan* ruby) {
     }
     bool parallel_wraps = true;
     if (has_annotations) {
-        IntrinsicSizes sizes = ruby_measure_model(context, ruby, &model, &scope);
+        IntrinsicSizes sizes = ruby_measure_model(context, &model, &scope, false);
         parallel_wraps = sizes.has_used_content_break;
         if (model.failed) return;
-        ruby_prepare_unbroken_float_band(context, ruby, &model, sizes);
+        if (!run) ruby_prepare_unbroken_float_band(context, ruby, &model, sizes);
         start = context->line.advance_x;
         origin = RubySourceFlowOrigin(context);
-        if (parallel_wraps && ruby_flow_parallel_text(context, ruby, &model, &scope)) return;
-        if (parallel_wraps && ruby_has_unbroken_segments(context, &model)) {
-            ruby_flow_unbroken_segments(context, ruby, &model, &scope);
-            return;
+        if (parallel_wraps) {
+            bool flowed = ruby_flow_parallel_text(context, ruby, &model, &scope);
+            if (!flowed && ruby_has_unbroken_segments(context, &model)) {
+                ruby_flow_unbroken_segments(context, ruby, &model, &scope);
+                flowed = true;
+            }
+            if (flowed) {
+                // an unpaired reading can extend beyond the last base. When all
+                // columns fit one line, publish the line's complete allocated advance.
+                Rect bounds;
+                if (inline_root && !inline_span_has_multiple_line_fragments(ruby) &&
+                        layout_inline_line_bounds(context, ruby, context->block.line_number, &bounds))
+                    ruby_publish_geometry(ruby, bounds.x, bounds.width);
+                return;
+            }
         }
     }
     {
@@ -2015,42 +2413,59 @@ void layout_ruby_children(LayoutContext* context, ViewSpan* ruby) {
     }
     // without annotation levels, base flow already owns each line's widths and cursors.
     if (!has_annotations) {
-        if (!inline_root) ruby_finish_block_line(context);
+        if (!inline_root && !run) ruby_finish_block_line(context);
         return;
     }
-    start = model.first ? ruby_base_flow_start(context, &model.first->base, origin) : start;
-    float natural_advance = context->line.advance_x - start;
     if (inline_root) compute_span_bounding_box(ruby, false, font_box_handle(&context->font));
     float font_height = font_get_cell_height(font_box_handle(&context->font));
-    float base_top = inline_root ? ruby->y : context->block.advance_y + context->block.lead_y;
-    float base_height = inline_root ? ruby->height : font_height;
+    Rect base_content = inline_root ? ruby_inline_base_content_bounds(ruby)
+        : Rect{start, context->block.advance_y + context->block.lead_y, 0.0f, font_height};
+    float base_top = base_content.y;
+    float base_height = base_content.height;
     Linebox base_line = context->line;
-    bool base_has_content = false, annotations_have_content = false;
+    bool base_has_content = false, annotations_have_content = false, has_reading = false;
     for (LayoutRubySegment* segment = model.first; segment; segment = segment->next) {
-        ruby_measure_used_level(&segment->base);
-        Rect bounds = ruby_level_bounds(&segment->base);
-        base_has_content |= bounds.width > 0.0f || bounds.height > 0.0f;
         for (LayoutRubyLevel* level = segment->annotations; level; level = level->next) {
             ruby_layout_annotation_level(context, level, &base_line, segment->width);
-            annotations_have_content |= level->line.start_view.get() != nullptr ||
-                level->line.max_atomic_inline_height > 0.0f;
+            has_reading |= level->first != nullptr;
+            // an empty rt can start an inline line without contributing any size.
+            annotations_have_content |= ruby_level_has_content(level, ruby_level_bounds(level));
         }
     }
-    if (!base_has_content && annotations_have_content) {
-        // CSS Ruby §2.3.1/§3.1.2 supplies an empty base, with the inherited font strut.
+    // an empty reading places no restriction on base wrapping. Earlier lines
+    // have already been aligned, and their union is not the final column's width.
+    bool fragmented_base = inline_root && !annotations_have_content &&
+        origin.line_number != context->block.line_number && inline_span_has_multiple_line_fragments(ruby);
+    start = model.first ? ruby_base_flow_start(context, &model.first->base, origin) : start;
+    for (LayoutRubySegment* segment = model.first; segment; segment = segment->next) {
+        if (fragmented_base) ruby_select_level_line(&segment->base, context->block.line_number);
+        ruby_measure_used_level(&segment->base);
+        Rect bounds = ruby_level_bounds(&segment->base);
+        if (bounds.width > 0.0f || bounds.height > 0.0f) {
+            if (fragmented_base && !base_has_content) start = bounds.x;
+            base_has_content = true;
+        }
+    }
+    float natural_advance = context->line.advance_x - start;
+    // pairing creates a base even when its reading is empty. Only the base
+    // contributes the strut and a completed fragment must not start another line.
+    bool needs_empty_base = !base_has_content && (annotations_have_content ||
+        (has_reading && origin.line_number == context->block.line_number));
+    if (needs_empty_base) {
         contribute_inline_strut(context, ruby, inline_root ? ruby : nullptr);
-        if (!context->line.start_view) context->line.start_view = lam::up(inline_root
-            ? static_cast<View*>(ruby) : ruby->first_placed_child());
+        if (!context->line.start_view) context->line.start_view = lam::up(run
+            ? static_cast<View*>(run->first.get()) : inline_root
+                ? static_cast<View*>(ruby) : ruby->first_placed_child());
         context->line.is_line_start = false;
     }
     base_line = context->line;
     float base_line_height = 0.0f;
     float base_baseline = line_baseline_position(context, &base_line_height);
-    if (!base_has_content && annotations_have_content) {
+    if (needs_empty_base) {
         float ascender = 0.0f, descender = 0.0f;
         font_get_content_area_split(font_box_handle(&context->font), &ascender, &descender);
         base_top = layout_inline_font_box_y(context, ruby, context->block.line_height,
-            ascender, descender, base_baseline, 0.0f, 0.0f);
+            ascender, descender, base_baseline, 0.0f);
         if (inline_root) {
             LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(ruby);
             ruby->y = base_top - edges.top;
@@ -2059,7 +2474,11 @@ void layout_ruby_children(LayoutContext* context, ViewSpan* ruby) {
     }
     layout_ruby_resolve_columns(&model, &scope);
     if (model.failed) { log_error("ruby model: used-layout scratch allocation failed"); return; }
-    float overhang = ruby_start_overhang(model.first, preceding_space);
+    float overhang = origin.line_number != context->block.line_number ? 0.0f
+        : ruby_edge_overhang(context, ruby, model.first, origin, true, preceding_space, false,
+            run ? run->first.get() : nullptr);
+    float end_overhang = ruby_edge_overhang(context, ruby, model.last, origin, false,
+        0.0f, false, run ? run->last.get() : nullptr);
     float cursor = start - overhang;
     bool has_base = false;
     for (LayoutRubySegment* segment = model.first; segment; segment = segment->next) {
@@ -2068,13 +2487,18 @@ void layout_ruby_children(LayoutContext* context, ViewSpan* ruby) {
             &base_line, base_baseline, base_line_height);
         cursor += segment->width;
     }
-    float advance = cursor - start;
+    float advance = cursor - start - end_overhang;
     context->line.advance_x += advance - natural_advance;
     if (ext) {
         ext->has_empty_ruby_base = !has_base;
         ext->ruby_empty_base_block_size = font_height;
     }
-    if (inline_root) {
+    if (run) {
+        // the base line can still move when a taller neighbor arrives.
+        ruby_record_line_run(context, run, start, base_top - context->block.advance_y - base_baseline,
+            max(base_height, font_height), false);
+    } else if (inline_root) {
+        if (fragmented_base) return;
         // column geometry owns both decorations; margins remain external to the inline's border box.
         bool rtl = context->block.direction == CSS_VALUE_RTL;
         float before = layout_inline_span_edge_extent(ruby, rtl, true, false);
@@ -2094,6 +2518,82 @@ void layout_ruby_children(LayoutContext* context, ViewSpan* ruby) {
     }
 }
 
+void layout_ruby_children(LayoutContext* context, ViewSpan* ruby) {
+    ruby_layout_children(context, ruby, nullptr);
+}
+
+static bool ruby_improper_child(CssEnum role, CssEnum parent) {
+    if (parent == CSS_VALUE_RUBY || !css_display_is_ruby_internal(role)) return false;
+    if (role == CSS_VALUE_RUBY_BASE) return parent != CSS_VALUE_RUBY_BASE_CONTAINER;
+    if (role == CSS_VALUE_RUBY_TEXT) return parent != CSS_VALUE_RUBY_TEXT_CONTAINER;
+    return true;
+}
+
+// CSS Ruby §2.2 applies to the box tree. Whitespace and non-participating
+// sources can separate internals but cannot begin or end a generated box.
+enum class RubyRunItem : uint8_t { Internal, Separator, Boundary };
+
+static RubyRunItem ruby_run_item(DomNode* node, CssEnum parent_role) {
+    if (node->is_text())
+        return layout_text_node_has_content(node) ? RubyRunItem::Boundary : RubyRunItem::Separator;
+    if (!node->is_element()) return RubyRunItem::Separator;
+    DisplayValue display = layout_resolved_display(node);
+    if (layout_display_is_none(display) || !ruby_node_in_flow(node)) return RubyRunItem::Separator;
+    if (display.outer != CSS_VALUE_CONTENTS)
+        return ruby_improper_child(display.inner, parent_role) ? RubyRunItem::Internal : RubyRunItem::Boundary;
+    // only consume a wrapper here when its entire projection belongs to this run.
+    RubyRunItem result = RubyRunItem::Separator;
+    for (DomNode* child = layout_paint_first_child(node->as_element()); child; child = layout_paint_next(child)) {
+        RubyRunItem item = ruby_run_item(child, parent_role);
+        if (item == RubyRunItem::Boundary) return item;
+        if (item == RubyRunItem::Internal) result = item;
+    }
+    return result;
+}
+
+bool layout_ruby_find_run(DomNode* first, LayoutRubyRun* run) {
+    if (!first || !first->is_element()) return false;
+    DisplayValue display = layout_resolved_display(first);
+    if (display.outer != CSS_VALUE_CONTENTS && !css_display_is_ruby_internal(display.inner)) return false;
+    ViewSpan* parent = lam::view_as_element(first->parent);
+    if (!parent) return false;
+    CssEnum parent_role = ruby_node_role(parent);
+    if (ruby_run_item(first, parent_role) != RubyRunItem::Internal) return false;
+    run->first = lam::up(first);
+    run->last = run->first;
+    run->owner = lam::up(parent);
+    for (DomNode* node = layout_formatting_next_child(parent, first); node;
+            node = layout_formatting_next_child(parent, node)) {
+        RubyRunItem item = ruby_run_item(node, parent_role);
+        if (item == RubyRunItem::Boundary) break;
+        if (item == RubyRunItem::Internal) run->last = lam::up(node);
+    }
+    return true;
+}
+
+DomNode* layout_flow_run(LayoutContext* context, DomNode* first) {
+    LayoutRubyRun range = {};
+    if (layout_ruby_find_run(first, &range)) {
+        ruby_layout_children(context, range.owner, &range);
+        return range.last;
+    }
+    layout_flow_node(context, first);
+    return first;
+}
+
+void layout_ruby_align_anonymous_runs(LayoutContext* context, ViewSpan* owner) {
+    float baseline = context->block.advance_y + line_baseline_position(context, nullptr);
+    for (LayoutRubyRun* run = context->line.anonymous_ruby_runs; run; run = run->next) {
+        if (run->aligned || (owner && run->owner != owner)) continue;
+        ScratchScope scope(&context->scratch);
+        LayoutRubyModel model = layout_ruby_build_model(context, run->owner, &scope, false, run);
+        if (model.failed) { log_error("ruby run: final alignment allocation failed"); continue; }
+        Rect empty = {0.0f, baseline + run->baseline_offset, 0.0f, run->base_height};
+        ruby_align_annotation_model(run->owner, &model, empty, context->block.line_number);
+        run->aligned = true;
+    }
+}
+
 void layout_ruby_align_annotations_after_line(LayoutContext* context, ViewSpan* ruby) {
     for (LayoutRubyFlowScope* flow = context->active_ruby_flow.get(); flow; flow = flow->previous) {
         if (flow->ruby != ruby) continue;
@@ -2103,8 +2603,7 @@ void layout_ruby_align_annotations_after_line(LayoutContext* context, ViewSpan* 
     ScratchScope scope(&context->scratch);
     LayoutRubyModel model = layout_ruby_build_model(context, ruby, &scope, false);
     if (model.failed) { log_error("ruby model: final alignment scratch allocation failed"); return; }
-    ruby_align_annotation_model(ruby, &model,
-        {ruby->x, ruby->y, ruby->width, ruby->height}, context->block.line_number);
+    ruby_align_annotation_model(ruby, &model, ruby_inline_base_content_bounds(ruby), context->block.line_number);
 }
 
 static void ruby_remove_box_alignment(LayoutRubyBox* box) {

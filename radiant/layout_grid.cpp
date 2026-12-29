@@ -80,6 +80,7 @@ static GridTrackList* grid_scratch_clone_track_list(ScratchArena* scratch,
     }
 
     copy->track_count = source->track_count;
+    copy->subgrid = source->subgrid;
     copy->is_repeat = source->is_repeat;
     copy->repeat_count = source->repeat_count;
     for (int i = 0; i < source->track_count; i++) {
@@ -229,12 +230,54 @@ static void cleanup_grid_container(LayoutContext* lycon) {
     scratch_restore(&lycon->scratch, mark);
 }
 
+static bool grid_share_parent_rows(GridContainerLayout* grid, GridContainerLayout* parent) {
+    ViewBlock* item = grid->container;
+    if (!grid_item_shares_rows(parent, item)) return true;
+    GridItemProp* placement = grid_item_prop(item);
+    if (!placement || !parent->computed_rows) return true;
+    int start = placement->computed_grid_row_start - 1;
+    int end = placement->computed_grid_row_end - 1;
+    if (start < 0 || end <= start || end > parent->computed_row_count) return true;
+    // an intrinsic probe can enter a descendant before its immediate parent has a grid pass.
+    int index = 0;
+    while (index < parent->item_count && parent->grid_items[index] != item) index++;
+    if (index == parent->item_count) return true;
+    grid->shared_rows = true;
+    if (!grid->row_gap_specified) grid->row_gap = parent->row_gap;
+    GridTrackList* rows = grid->grid_template_rows;
+    ScratchArena* scratch = &grid->lycon->scratch;
+    int count = end - start;
+    rows->track_count = rows->allocated_tracks = count;
+    rows->tracks = lam::own_arr((GridTrackSize**)scratch_calloc(scratch, sizeof(GridTrackSize*) * (size_t)count));
+    if (!rows->tracks) return false;
+    for (int i = 0; i < parent->line_name_count; i++) {
+        const GridLineName& line = parent->line_names[i];
+        if (line.is_row && line.line_number > start && line.line_number <= end + 1)
+            add_grid_line_name(grid, line.name, line.line_number - start, true);
+    }
+    // placement needs the span even during the parent's intrinsic pass. Only the
+    // final pass has used track sizes, with child gutters centered on parent gutters.
+    if (!parent->rows_final) return true;
+    GridRowInsets insets = grid_shared_row_insets(grid, parent);
+    for (int i = 0; i < count; i++) {
+        GridTrackSize* size = (GridTrackSize*)scratch_calloc(scratch, sizeof(GridTrackSize));
+        if (!size) return false;
+        float parent_size = (*parent->computed_rows)[start + i].base_size;
+        size->type = GRID_TRACK_SIZE_LENGTH;
+        size->value = fmaxf(0.0f, parent_size - insets.sum(i == 0, i + 1 == count));
+        rows->tracks[i] = size;
+    }
+    return true;
+}
+
 GridLayoutScope::GridLayoutScope(LayoutContext* l, ViewBlock* container)
     : lycon(l), saved(l ? l->grid_container : NULL), container(container), active(l != NULL) {
     if (lycon && container) {
         // allocation failure must not present the saved parent as the new pass.
         lycon->grid_container = nullptr;
         init_grid_container(lycon, container);
+        if (lycon->grid_container && !grid_share_parent_rows(lycon->grid_container, saved))
+            cleanup_grid_container(lycon);
     }
 }
 
@@ -435,6 +478,20 @@ void layout_grid_container(LayoutContext* lycon, ViewBlock* container, bool intr
             grid_layout->computed_row_count = prev_row_count;
             grid_layout->implicit_row_count = prev_implicit_rows;
         }
+    }
+    if (grid_layout->shared_rows) {
+        // subgrids cannot grow implicit tracks. Placement is clamped to the shared span.
+        int count = grid_layout->grid_template_rows->track_count;
+        int offset = grid_layout->negative_implicit_row_count;
+        for (int i = 0; i < item_count; i++) {
+            GridItemProp* gi = grid_item_prop(items[i]);
+            if (!gi) continue;
+            gi->computed_grid_row_start = min(count, max(1, gi->computed_grid_row_start - offset));
+            gi->computed_grid_row_end = min(count + 1, max(gi->computed_grid_row_start + 1,
+                gi->computed_grid_row_end - offset));
+        }
+        grid_layout->computed_row_count = grid_layout->explicit_row_count = count;
+        grid_layout->negative_implicit_row_count = grid_layout->implicit_row_count = 0;
     }
     // Phase 5.6: CSS Grid §11.7.1 — Adjust orthogonal flow items' width contributions.
     // For grid items with a vertical writing mode, the physical min-content width

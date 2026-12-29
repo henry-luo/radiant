@@ -624,7 +624,7 @@ static float layout_scroll_aligned_position(float target_start, float target_siz
 
 float layout_scroll_spacing_used(LayoutContext* lycon, DomElement* owner,
                                  const ScrollSpacingValue& spacing,
-                                 float scrollport_size) {
+                                 float scrollport_size, bool allow_negative) {
     if (spacing.expression && lycon && owner) {
         View* saved_view = lycon->view;
         DomNode* saved_element = lycon->elmt;
@@ -644,7 +644,7 @@ float layout_scroll_spacing_used(LayoutContext* lycon, DomElement* owner,
         lycon->font.style = lam::up(saved_font);
         lycon->elmt = lam::up(saved_element);
         lycon->view = lam::up(saved_view);
-        return isfinite(resolved) && resolved >= 0.0f ? resolved : 0.0f;
+        return isfinite(resolved) && (allow_negative || resolved >= 0.0f) ? resolved : 0.0f;
     }
     return spacing.pixels + spacing.percent * scrollport_size;
 }
@@ -685,7 +685,7 @@ static float layout_scroll_into_view_axis(LayoutContext* lycon,
         optimal_current, optimal_size, align) - padding_start;
 }
 
-static DomElement* layout_nearest_scroll_container(DomElement* target,
+DomElement* layout_nearest_scroll_container(DomElement* target,
                                                    DomElement* root) {
     if (!target) return nullptr;
     for (DomNode* cur = target->parent; cur; cur = cur->parent) {
@@ -1666,6 +1666,13 @@ bool layout_element_is_replaced(DomElement* element) {
         (view && view->form_control());
 }
 
+bool layout_block_uses_replaced_content(ViewBlock* block) {
+    // buttons keep their authored children. other widgets export their own
+    // baseline even when an inline-table display would normally use a row.
+    return block->display.inner == RDT_DISPLAY_REPLACED ||
+        (block->tag() != MARKUP_NAME_BUTTON && layout_element_is_replaced(block->as_element()));
+}
+
 bool layout_element_is_css_replaced(DomElement* element) {
     // button widgets contain a CSS formatting context; their UI role is not replaced content.
     return layout_element_is_replaced(element) &&
@@ -2120,17 +2127,17 @@ CssValue inherit_line_height(LayoutContext* lycon, ViewBlock* block) {
     }
 }
 
-static bool block_has_declared_line_height(ViewBlock* block) {
-    if (!block) return false;
-    DomNode* node = lam::view_dom_node(block);
-    if (!node || !node->is_element()) return false;
-    DomElement* elem = lam::dom_require<DOM_NODE_ELEMENT>(node);
-    return elem && layout_style_declares_line_height(elem->specified_style);
-}
-
 bool layout_style_declares_line_height(StyleTree* style) {
     return style && (style_tree_get_declaration(style, CSS_PROPERTY_LINE_HEIGHT) ||
                      style_tree_get_declaration(style, CSS_PROPERTY_FONT));
+}
+
+bool layout_element_has_line_height(DomElement* element) {
+    if (!element) return false;
+    if (layout_style_declares_line_height(element->specified_style)) return true;
+    // a local UA value stops implicit inheritance just like an authored value.
+    return element->blk && css_value_keyword_equals(element->block()->line_height, CSS_VALUE_NORMAL) &&
+        layout_html_ua_normal_line_height(element);
 }
 
 CssValue layout_cascaded_line_height(LayoutContext* lycon, ViewBlock* block) {
@@ -2139,13 +2146,9 @@ CssValue layout_cascaded_line_height(LayoutContext* lycon, ViewBlock* block) {
     normal_value.data.keyword = CSS_VALUE_NORMAL;
     if (!block) return normal_value;
 
-    bool has_declared_line_height = block_has_declared_line_height(block);
     if (block->blk && block->block_mut()->line_height) {
-        bool button_ua_normal = block->tag() == MARKUP_NAME_BUTTON &&
-            !has_declared_line_height &&
-            block->block()->line_height->type == CSS_VALUE_TYPE_KEYWORD &&
-            block->block()->line_height->data.keyword == CSS_VALUE_NORMAL;
-        if ((!has_declared_line_height && !button_ua_normal) ||
+        DomNode* node = lam::view_dom_node(block);
+        if (!layout_element_has_line_height(lam::dom_as<DOM_NODE_ELEMENT>(node)) ||
             (block->block()->line_height->type == CSS_VALUE_TYPE_KEYWORD &&
              block->block()->line_height->data.keyword == CSS_VALUE_INHERIT)) {
             return inherit_line_height(lycon, block);
@@ -3172,7 +3175,7 @@ static float inline_content_box_y(LayoutContext* lycon, CssEnum align, float ali
 float layout_inline_font_box_y(LayoutContext* lycon, ViewSpan* span,
                                float span_line_height,
                                float ascender, float descender,
-                               float baseline_pos, float border_top, float padding_top) {
+                               float baseline_pos, float top_decoration) {
     layout_apply_dominant_font_baseline(lycon->block.flow_box, &ascender, &descender);
     // CSS Ruby §3.3 excludes an annotation's line-height from its own font box.
     if (span->display.inner == CSS_VALUE_RUBY_TEXT) span_line_height = ascender + descender;
@@ -3184,7 +3187,7 @@ float layout_inline_font_box_y(LayoutContext* lycon, ViewSpan* span,
     float line_height = max(lycon->block.line_height,
                             lycon->line.max_ascender + lycon->line.max_descender);
     return inline_content_box_y(lycon, align, align_offset, span_line_height,
-        ascender + descender, ascender, baseline_pos, line_height) - border_top - padding_top;
+        ascender + descender, ascender, baseline_pos, line_height) - top_decoration;
 }
 
 bool layout_inline_span_has_content_on_line(View* view, int line_number) {
@@ -3195,11 +3198,11 @@ bool layout_inline_span_has_content_on_line(View* view, int line_number) {
     if (view->view_type == RDT_VIEW_TEXT) {
         ViewText* text = lam::view_require<RDT_VIEW_TEXT>(view);
         for (TextRect* rect = text->rect; rect; rect = rect->next) {
-            // collapsed whitespace has line membership but no inline content;
-            // non-collapsible spaces and combining marks still participate.
+            // a collapsed sequence can leave one rendered separator. Its owner
+            // must align on this line even if every source character was whitespace.
             if (rect->line_number == line_number &&
-                layout_text_rect_content_kind(text, rect) !=
-                    LAYOUT_TEXT_RECT_COLLAPSED_WHITESPACE) {
+                (rect->width > 0.0f || layout_text_rect_content_kind(text, rect) !=
+                    LAYOUT_TEXT_RECT_COLLAPSED_WHITESPACE)) {
                 return true;
             }
         }
@@ -3268,7 +3271,7 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
             static_cast<DomNode*>(text_view), &initial_letter);
         TextRect* rect = text_view->rect;
         while (rect) {
-            if (rect->line_number != lycon->block.line_number) {
+            if (rect->line_number != lycon->block.line_number || rect->ruby_annotation_aligned) {
                 rect = rect->next;
                 continue;
             }
@@ -3374,8 +3377,7 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
         bool vertical_inline_parent = inline_parent &&
             layout_block_inline_axis_is_vertical(inline_parent);
         bool is_inline_table = view->view_type == RDT_VIEW_TABLE &&
-            (block->display.outer == CSS_VALUE_INLINE ||
-             block->display.outer == CSS_VALUE_INLINE_BLOCK);
+            !layout_block_uses_replaced_content(block);
         bool overflow_visible = !block->scroller ||
             (block->scroll()->overflow_x == CSS_VALUE_VISIBLE &&
              block->scroll()->overflow_y == CSS_VALUE_VISIBLE);
@@ -3529,15 +3531,19 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
     }
     else if (view->view_type == RDT_VIEW_INLINE) {
         ViewSpan* span = lam::view_require<RDT_VIEW_INLINE>(view);
-        if (span->has_collapsed_line_fragment_union() &&
-            layout_span_children_have_no_line_content(span)) {
+        if (layout_span_uses_collapsed_fragment(span)) {
             // CSS Inline 3: a collapsed zero-content fragment already carries
             // its line position; later-line alignment must not move it.
             return;
         }
         bool has_content_on_line = layout_inline_span_has_content_on_line(
             static_cast<View*>(span), lycon->block.line_number);
-        if (!has_content_on_line) {
+        // a discarded separator retains the inline strut on its source line.
+        // empty annotation content has no independent line to align.
+        bool strut_on_line = !has_content_on_line && span->inline_line_number == lycon->block.line_number &&
+            span->content_height > 0.0f && layout_span_children_have_no_line_content(span) &&
+            !layout_ruby_annotation_content(span);
+        if (!has_content_on_line && !strut_on_line) {
             // CSS 2.1 §10.8.1: a split inline's previous-line fragment must
             // not be realigned against a later line box.
             return;
@@ -3585,23 +3591,12 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
                     ruby_content_height = ruby_ascender + ruby_descender;
                 }
                 if (ruby_content_height > 0.0f) {
-                    float border_top = 0.0f, border_bottom = 0.0f;
-                    float padding_top = 0.0f, padding_bottom = 0.0f;
-                    if (span->bound) {
-                        if (span->boundary()->border) {
-                            border_top = span->boundary()->border->width.top;
-                            border_bottom = span->boundary()->border->width.bottom;
-                        }
-                        padding_top = max(span->boundary()->padding.top, 0.0f);
-                        padding_bottom = max(span->boundary()->padding.bottom, 0.0f);
-                    }
+                    LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(span);
                     float baseline_pos = line_baseline_position(lycon, nullptr);
                     span->y = layout_inline_font_box_y(
                         lycon, span, span->content_height,
-                        ruby_ascender, ruby_descender, baseline_pos,
-                        border_top, padding_top);
-                    span->height = ruby_content_height + border_top + border_bottom +
-                        padding_top + padding_bottom;
+                        ruby_ascender, ruby_descender, baseline_pos, edges.top);
+                    span->height = ruby_content_height + edges.top + edges.bottom;
                 }
             }
         }
@@ -3629,16 +3624,8 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
         if ((span->content_height > 0.0f || span->width > 0.0f) && (span_fh || span->font)) {
             // finalized child bounds cannot replace the inline's font box, including zero leading/font size.
             float content_area = layout_inline_content_area_height(lycon, span);
-            float bt = 0, bb = 0, pt = 0, pb = 0;
-            if (span->bound) {
-                if (span->boundary()->border) {
-                    bt = span->boundary()->border->width.top;
-                    bb = span->boundary()->border->width.bottom;
-                }
-                pt = span->boundary()->padding.top > 0 ? span->boundary()->padding.top : 0;
-                pb = span->boundary()->padding.bottom > 0 ? span->boundary()->padding.bottom : 0;
-            }
-            float expected_height = content_area + bt + pt + pb + bb;
+            LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(span);
+            float expected_height = content_area + edges.top + edges.bottom;
             ViewBlock* anonymous_inline_table =
                 layout_inline_span_anonymous_inline_table_child(span);
             bool preserve_anonymous_table_line_origin = anonymous_inline_table &&
@@ -3661,7 +3648,7 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
             // a later line alignment must retain offsets already applied to this inline chain.
             auto font_box_y = [&]() {
                 return layout_inline_font_box_y(lycon, span, span->content_height,
-                    span_asc, span_desc, baseline_pos, bt, pt) +
+                    span_asc, span_desc, baseline_pos, edges.top) +
                     layout_applied_inline_relative_offset(span).y;
             };
 
@@ -3681,7 +3668,7 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
                         span_asc + span_desc);
                     float span_half_leading = (span_content_height -
                         span_asc - span_desc) / 2.0f;
-                    float span_baseline_offset = bt + pt + span_asc + span_half_leading;
+                    float span_baseline_offset = edges.top + span_asc + span_half_leading;
                     span->y = anonymous_inline_table->y + table_baseline -
                         span_baseline_offset;
                     span->height = expected_height;
@@ -3707,6 +3694,9 @@ void view_vertical_align(LayoutContext* lycon, View* view) {
                 }
             }
         }
+        // an outer ruby stacks against the completed envelope of this inline's
+        // anonymous readings. Block-owned runs finish at line completion.
+        if (lycon->line.anonymous_ruby_runs) layout_ruby_align_anonymous_runs(lycon, span);
         if (span->display.inner == CSS_VALUE_RUBY) {
             layout_ruby_align_annotations_after_line(lycon, span);
         }
@@ -3804,6 +3794,8 @@ bool layout_shift_span_current_line(LayoutContext* context, float offset, ViewSp
     auto shift_view = [&](View* view) -> bool {
         return shift_inline_flow_view(offset,0.0f,line_number,view);
     };
+    // an empty isolate is itself the fragment that bidi must place.
+    if (!span->first_child) return shift_view(span);
     bool shifted = layout_walk_inline_views(
         static_cast<View*>(span->first_child), shift_view,
         recompute_inline_view_bounds_after_line_layout);
@@ -5088,7 +5080,7 @@ void layout_flow_children(LayoutContext* lycon, DomNode* first_child,
     if (!lycon) return;
     for (DomNode* child = first_child; child; child = child->next_sibling) {
         if (prepare_child) prepare_child(lycon, child);
-        layout_flow_node(lycon, child);
+        child = layout_flow_run(lycon, child);
     }
     if (finalize_line) {
         if (!lycon->line.is_line_start) line_break(lycon, true);
@@ -5271,12 +5263,8 @@ void layout_html_root(LayoutContext* lycon, DomNode* elmt) {
         return;
     }
 
-    // CSS Display 3: the root element's display type is blockified, so
-    // display:contents on <html> establishes the root block formatting box.
-    if (html->display.outer == CSS_VALUE_CONTENTS) {
-        html->display.outer = CSS_VALUE_BLOCK;
-        html->display.inner = CSS_VALUE_FLOW;
-    } else html->display = blockify_display(html->display);
+    // the cascade can refresh the cached display after the root bypasses flow dispatch.
+    html->display = blockify_root_or_top_layer_display(html->display);
 
     // a principal mode propagated from the body still needs per-pass geometry
     // state when the root has no declarations that allocate BlockProp.
@@ -5534,8 +5522,8 @@ void layout_html_root(LayoutContext* lycon, DomNode* elmt) {
     if (elmt->is_element()) {
         child = lam::dom_require_element(elmt)->first_child;
     }
-    bool root_is_flex_or_grid = html->display.inner == CSS_VALUE_FLEX ||
-        html->display.inner == CSS_VALUE_GRID;
+    bool root_formats_children = html->display.inner == CSS_VALUE_FLEX ||
+        html->display.inner == CSS_VALUE_GRID || html->display.inner == CSS_VALUE_RUBY;
     if (is_multicol_container(html)) {
         // CSS Multicol §3: the root establishes its own column formatting
         // context, just like an ordinary block container.
@@ -5552,9 +5540,9 @@ void layout_html_root(LayoutContext* lycon, DomNode* elmt) {
                 }
             }
         }
-    } else if (root_is_flex_or_grid) {
-        // CSS Flexbox/Grid: the root's formatting context must lay out its
-        // children; treating them as ordinary blocks loses auto cross sizing.
+    } else if (root_formats_children) {
+        // root blockification preserves the inner formatting context. Independent
+        // child layout would lose both cross sizing and Ruby column pairing.
         for (DomNode* root_child = elmt->is_element()
                  ? lam::dom_require_element(elmt)->first_child : nullptr;
              root_child; root_child = root_child->next_sibling) {
@@ -5565,29 +5553,29 @@ void layout_html_root(LayoutContext* lycon, DomNode* elmt) {
         }
         if (html->display.inner == CSS_VALUE_FLEX) {
             layout_flex_content(lycon, html);
-        } else {
+        } else if (html->display.inner == CSS_VALUE_GRID) {
             layout_grid_content(lycon, html);
+        } else {
+            layout_ruby_children(lycon, html);
         }
     } else {
         while (child) {
             if (child->is_element()) {
-                const char* tag_name = child->node_name();
+                if (child->tag() == MARKUP_NAME_BODY) body_node = child;
                 DisplayValue child_display = layout_resolved_display(child);
                 // page controls and running elements leave the page flow, and a
                 // hidden root child still assigns its named strings there
                 bool skipped = lycon->paged && paged_flow_skips_element(lycon, child->as_element());
                 if (skipped) child->view_type = RDT_VIEW_NONE;
                 if (!skipped) {
-                    if (layout_display_is_none(child_display) || child_display.outer == CSS_VALUE_CONTENTS) {
-                        // the shared dispatcher clears hidden retained boxes and
-                        // flattens boxless descendants into the root flow.
-                        layout_flow_node(lycon, child);
+                    if (layout_display_is_none(child_display) || child_display.outer == CSS_VALUE_CONTENTS ||
+                            css_display_is_ruby_role(child_display.inner)) {
+                        // a level directly under the root needs the same generated
+                        // base strut and independent annotation line as any other run.
+                        child = layout_flow_run(lycon, child);
                     } else {
                         layout_block(lycon, child, child_display);
                     }
-                }
-                if (strcmp(tag_name, "body") == 0) {
-                    body_node = child;
                 }
             } else if (child->is_text()) {
                 // document fragments can put anonymous inline runs directly in the root box.
@@ -6449,6 +6437,7 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
     size_t container_pass = 0;
     size_t visibility_pass = 0;
     size_t flow_pass = 0;
+    bool sampled_views = false;
     for (;;) {
         // convergence diagnostics must survive a root that never finishes layout.
         uint64_t flow_start = lycon.profiler.enabled ? time_now_ns() : 0;
@@ -6494,7 +6483,13 @@ static void layout_html_document(UiContext* uicon, DomDocument* doc, DocumentLay
                 log_error("content visibility: cannot retain post-scroll relevance");
                 return;
             }
-            if (!visibility_changed && !anchor_pass.settle(&lycon, doc->view_tree->root)) break;
+            if (!visibility_changed && !anchor_pass.settle(&lycon, doc->view_tree->root)) {
+                // sample settled scrollports once. A size effect gets one more layout
+                // using that sample, without feeding its geometry back into this frame.
+                if (sampled_views || !css_animation_update_view_timelines(doc, &lycon)) break;
+                sampled_views = true;
+                if (container_dependencies) container_pass = 0;
+            }
         }
         if (visibility_changed && ++visibility_pass > doc->view_tree->max_content_visibility_passes) {
             log_error("content visibility: relevance dependencies failed to converge after %zu passes", visibility_pass);

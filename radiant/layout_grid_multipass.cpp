@@ -2,6 +2,7 @@
 #include "event.hpp"
 #include "grid_enhanced_adapter.hpp"
 #include "tagged.hpp"
+#include "lib/recursion_guard.hpp"
 
 extern "C" {
 #include "lib/log.h"
@@ -167,7 +168,7 @@ static bool grid_grow_rows_from_final_content(LayoutContext* lycon, GridContaine
     for (int index = 0; index < grid->item_count; index++) {
         ViewBlock* item = grid->grid_items[index];
         GridItemProp* placement = grid_item_prop(item);
-        if (!placement) continue;
+        if (!placement || grid_item_shares_rows(grid, item)) continue;
         int row = placement->computed_grid_row_start - 1;
         if (row < 0 || row >= grid->computed_row_count ||
             placement->computed_grid_row_end - 1 != row + 1 || row_maximums[row] < 0.0f) continue;
@@ -205,16 +206,12 @@ static bool grid_grow_rows_from_final_content(LayoutContext* lycon, GridContaine
 void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container) {
     if (!grid_container) return;
     // grid scratch is pass-owned now; count direct grid recursion in the shared DOM stack guard.
-    if (lycon->depth >= MAX_LAYOUT_DEPTH) {
+    lam::RecursionGuard nesting(&lycon->depth, MAX_LAYOUT_DEPTH);
+    if (!nesting) {
         log_error("layout_grid_content: max depth %d exceeded, skipping nested grid %s",
                   MAX_LAYOUT_DEPTH, grid_container->node_name());
         return;
     }
-    struct GridDepthGuard {
-        LayoutContext* lycon;
-        GridDepthGuard(LayoutContext* lycon) : lycon(lycon) { lycon->depth++; }
-        ~GridDepthGuard() { lycon->depth--; }
-    } depth_guard(lycon);
 
     log_enter();
 
@@ -229,7 +226,9 @@ void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container) {
     radiant::KnownDimensions known_dims = radiant::layout_known_dimensions_from_context(lycon);
     // Try cache lookup
     radiant::SizeF cached_size;
-    if (radiant::layout_pass_cache_get(lycon, dom_elem, known_dims, &cached_size, "GRID")) {
+    // the same total height can contain different inherited row boundaries.
+    bool shared_rows = grid_item_shares_rows(lycon->grid_container, grid_container);
+    if (!shared_rows && radiant::layout_pass_cache_get(lycon, dom_elem, known_dims, &cached_size, "GRID")) {
         grid_container->width = cached_size.width;
         grid_container->height = cached_size.height;
         log_leave();
@@ -274,9 +273,17 @@ void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container) {
     layout_grid_container(lycon, grid_container);
     // PASS 3: Final Content Layout
     GridContainerLayout* grid_layout = lycon->grid_container;
+    if (grid_layout->storage_failed) { log_leave(); return; }
+    grid_layout->rows_final = true;
     layout_final_grid_content(lycon, grid_layout);
     if (grid_grow_rows_from_final_content(lycon, grid_layout)) {
         position_grid_items(grid_layout, grid_container, &lycon->scratch);
+        // a sibling can grow the final track after intrinsic projection.
+        for (int i = 0; i < grid_layout->item_count; i++) {
+            ViewBlock* item = grid_layout->grid_items[grid_layout->order.position(i)];
+            if (grid_item_shares_rows(grid_layout, item))
+                layout_grid_item_final_content_multipass(lycon, grid_layout, item);
+        }
     }
     // Re-align items after content is laid out (now items have final heights)
     // This is needed for align-items: center/end to work correctly
@@ -334,14 +341,22 @@ void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container) {
     layout_grid_absolute_children(lycon, grid_container);
     // CACHE STORE: Save computed result for future lookups
     radiant::SizeF result = radiant::size_f(grid_container->width, grid_container->height);
-    radiant::layout_pass_cache_store(lycon, dom_elem, known_dims, result, "GRID");
+    if (!shared_rows) radiant::layout_pass_cache_store(lycon, dom_elem, known_dims, result, "GRID");
     if (lycon->paged) paged_grid_rows(lycon, grid_container, lycon->grid_container);
     // Cleanup and restore parent context
     grid_scope.close();
 
     log_leave();
 }
-float measure_grid_height_at_width(LayoutContext* lycon, ViewBlock* container, float width) {
+struct GridRowProjection {
+    GridContainerLayout* parent;
+    size_t first;
+    const radiant::grid::TrackArray& tracks;
+    radiant::grid::ContribArray& contributions;
+    bool complete;
+};
+
+static float measure_grid_at_width(LayoutContext* lycon, ViewBlock* container, float width, GridRowProjection* project) {
     if (!lycon || !container || width < 0.0f) return 0.0f;
     // row contributions must share placement and solved columns; equal column
     // guesses preserve provisional percentage widths and inflate enclosing flexes.
@@ -361,8 +376,41 @@ float measure_grid_height_at_width(LayoutContext* lycon, ViewBlock* container, f
     GridLayoutScope grid_scope(lycon, container);
     if (!lycon->grid_container || !prepare_grid_items(lycon, container)) return 0.0f;
     measure_grid_items(lycon, lycon->grid_container);
-    layout_grid_container(lycon, container);
-    return lycon->grid_container->content_height;
+    layout_grid_container(lycon, container, project != nullptr);
+    GridContainerLayout* nested = lycon->grid_container;
+    if (project && nested->shared_rows && !nested->storage_failed) {
+        auto children = radiant::grid_adapter::collect_item_contributions(nested, nested->grid_items,
+            nested->item_count, false, project->tracks, project->first);
+        if (nested->storage_failed) return 0.0f;
+        GridRowInsets insets = grid_shared_row_insets(nested, project->parent);
+        size_t limit = project->first + nested->explicit_row_count;
+        for (auto& child : children) {
+            float edges = insets.sum(child.track_start == project->first, child.track_start + child.track_span == limit);
+            child.minimum_contribution += edges;
+            child.min_content_contribution += edges;
+            child.max_content_contribution += edges;
+            if (!project->contributions.push_back(child)) return 0.0f;
+        }
+        project->complete = true;
+    }
+    return nested->content_height;
+}
+
+float measure_grid_height_at_width(LayoutContext* lycon, ViewBlock* container, float width) {
+    return measure_grid_at_width(lycon, container, width, nullptr);
+}
+
+bool radiant::grid_adapter::project_subgrid_rows(GridContainerLayout* parent, ViewBlock* item,
+        size_t first, const TrackArray& tracks, ContribArray& contributions) {
+    LayoutContext* lycon = parent->lycon;
+    lam::RecursionGuard nesting(&lycon->depth, MAX_LAYOUT_DEPTH);
+    if (!nesting) return false;
+    float span = grid_item_column_span_size(parent, grid_item_prop(item));
+    if (span < 0.0f) return false;
+    LayoutContainingBlockScope column_scope(lycon, LAYOUT_AXIS_X, span);
+    GridRowProjection project = {parent, first, tracks, contributions, false};
+    measure_grid_at_width(lycon, item, grid_item_content_width(lycon, item, span), &project);
+    return project.complete;
 }
 
 IntrinsicSizes measure_grid_intrinsic_widths(LayoutContext* lycon, ViewBlock* container) {

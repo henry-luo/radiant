@@ -1284,10 +1284,11 @@ static inline bool is_quirky_margin_tag(NameId tag) {
     static const NameId quirky_tags[] = {
         MARKUP_NAME_P, MARKUP_NAME_H1, MARKUP_NAME_H2, MARKUP_NAME_H3,
         MARKUP_NAME_H4, MARKUP_NAME_H5, MARKUP_NAME_H6, MARKUP_NAME_UL,
-        MARKUP_NAME_OL, MARKUP_NAME_BLOCKQUOTE, MARKUP_NAME_PRE, MARKUP_NAME_DL,
+        MARKUP_NAME_OL, MARKUP_NAME_BLOCKQUOTE, MARKUP_NAME_DL,
         MARKUP_NAME_FIGURE, MARKUP_NAME_HR, MARKUP_NAME_FIELDSET,
         MARKUP_NAME_MENU, MARKUP_NAME_DIR};
-    return layout_tag_in_list(tag, quirky_tags, sizeof(quirky_tags) / sizeof(*quirky_tags));
+    return layout_tag_is_preformatted_block(tag) ||
+        layout_tag_in_list(tag, quirky_tags, sizeof(quirky_tags) / sizeof(*quirky_tags));
 }
 
 static inline bool has_quirky_margin(ViewBlock* block, bool top) {
@@ -4166,9 +4167,10 @@ void layout_store_last_remembered_size(LayoutContext* lycon, ViewBlock* block, b
             log_error("content visibility: cannot remove the selected view's remembered size");
         }
     }
-    // skipped descendants retain their prior geometry and cannot refresh sizing memory.
+    // CSSWG #7807: a visible size-contained box remembers its used size.
+    // only skipping freezes the size when the fallback changes off screen.
     if ((!remember[LAYOUT_AXIS_X] && !remember[LAYOUT_AXIS_Y]) ||
-        block->block()->containment().contain_size || block->block()->containment().content_visibility_skipped) return;
+        block->block()->containment().content_visibility_skipped) return;
     float remembered_width = block->width;
     float remembered_height = block->height;
     LayoutFragmentBox* fragment = element->layout_fragment_list();
@@ -4229,6 +4231,12 @@ void finalize_block_flow(LayoutContext* lycon, ViewBlock* block, CssEnum display
         !is_multicol_container(block) && !defer_vertical_geometry;
     block->content_width = lycon->block.max_width + block_box.padding.right;
     block->content_height = lycon->block.advance_y + block_box.padding.bottom;
+    // the last reading can occupy padding. Float clearance still floors the content edge.
+    if (!project_scroll_extents && lycon->block.annotation_end_space > 0.0f &&
+        lycon->block.advance_y == lycon->block.annotation_line_end) {
+        float available = max(0.0f, lycon->block.advance_y - max(0.0f, lycon->block.saved_clear_y));
+        block->content_height -= min(block_box.padding.bottom, min(available, lycon->block.annotation_end_space));
+    }
     flow_width = block->content_width + block_box.border.right;
     flow_height = block->content_height + block_box.border.bottom;
     float scroll_flow_width = flow_width;
@@ -4520,10 +4528,7 @@ void finalize_block_flow(LayoutContext* lycon, ViewBlock* block, CssEnum display
         }
     }
     if (block->tag_id == MARKUP_NAME_LEGEND && display != CSS_VALUE_INLINE_BLOCK) {
-        ViewElement* parent_view = block->parent_view();
-        while (parent_view && parent_view->display.outer == CSS_VALUE_CONTENTS) {
-            parent_view = parent_view->parent_view();
-        }
+        ViewElement* parent_view = layout_parent_box(block);
         ViewBlock* fieldset_parent = parent_view &&
             parent_view->tag_id == MARKUP_NAME_FIELDSET
             ? lam::view_as_block(static_cast<View*>(parent_view)) : nullptr;
@@ -5224,20 +5229,112 @@ static FramesetTrack frameset_parse_track(const char* cur, const char* end) {
     return {value, FRAMESET_PIXELS};
 }
 
-static FramesetTrack* frameset_size_tracks(ScratchScope* scratch, const char* text,
-                                            float extent, size_t* count) {
+static void frameset_destroy(DomDocumentResourceData* data) {
+    auto* grid = static_cast<FramesetLayout*>(data);
+    for (FramesetAxis& axis : grid->axes) {
+        mem_free(axis.lines.get());
+        mem_free(axis.definition.get());
+    }
+    mem_free(grid);
+}
+
+static FramesetLayout* frameset_layout(ViewBlock* block, bool create = false) {
+    if (!block || !block->doc || block->tag() != MARKUP_NAME_FRAMESET) return nullptr;
+    DomNodeRef owner = dom_node_ref(block);
+    for (DomDocumentResource* entry = block->doc->resources; entry; entry = entry->next) {
+        if (entry->destroy != frameset_destroy) continue;
+        auto* grid = static_cast<FramesetLayout*>(entry->data.get());
+        if (!dom_node_ref_identity_compare(grid->owner, owner)) return grid;
+    }
+    if (!create) return nullptr;
+    auto* grid = (FramesetLayout*)mem_calloc(1, sizeof(FramesetLayout), MEM_CAT_LAYOUT);
+    if (!grid) return nullptr;
+    grid->owner = owner;
+    if (!dom_document_add_resource(block->doc, grid, frameset_destroy)) {
+        frameset_destroy(grid);
+        return nullptr;
+    }
+    return grid;
+}
+
+const FramesetLayout* layout_frameset_geometry(ViewBlock* block) { return frameset_layout(block); }
+
+bool layout_frameset_hit(ViewBlock* block, RdtLogicalPoint local, FramesetDrag* drag) {
+    const FramesetLayout* grid = layout_frameset_geometry(block);
+    if (!grid || !drag || !view_geometry_rect_contains_point({0, 0, block->width, block->height}, local)) return false;
+    *drag = {};
+    for (unsigned i = 0; i < 2; i++) {
+        const FramesetAxis& axis = grid->axes[i];
+        float pos = i ? local.y : local.x;
+        for (size_t j = 1; j < axis.count; j++) {
+            const FramesetLine& line = axis.lines[j];
+            if (!line.locked && line.visible && pos >= line.start && pos < line.start + axis.gap) {
+                drag->line[i] = j;
+                drag->initial[i] = line.adjustment;
+                break;
+            }
+        }
+    }
+    return drag->line[0] || drag->line[1];
+}
+
+bool layout_frameset_resize(ViewBlock* block, const FramesetDrag& drag, float dx, float dy) {
+    FramesetLayout* grid = frameset_layout(block);
+    if (!grid) return false;
+    bool changed = false;
+    for (unsigned i = 0; i < 2; i++) {
+        FramesetAxis& axis = grid->axes[i];
+        size_t j = drag.line[i];
+        if (!j || j >= axis.count) continue;
+        FramesetLine& line = axis.lines[j];
+        if (line.locked || !line.visible || !axis.gap) continue;
+        float before = axis.lines[j - 1].start + (j > 1 ? axis.gap : 0);
+        float after = axis.lines[j + 1].start - axis.gap;
+        float delta = drag.initial[i] + (i ? dy : dx) - line.adjustment;
+        delta = fmaxf(before - line.start, fminf(after - line.start, delta));
+        line.adjustment += delta;
+        line.start += delta;
+        changed |= delta != 0;
+    }
+    if (changed) doc_state_request_reflow(block->doc->state);
+    return changed;
+}
+
+static bool frameset_has_border(DomElement* element, bool inherited) {
+    const char* value = element->get_attribute("frameborder");
+    return value ? *value == '1' || *value == 'y' || *value == 'Y' : inherited;
+}
+
+static FramesetTrack* frameset_size_tracks(ScratchScope* scratch, FramesetAxis& axis, const char* text,
+                                            float origin, float extent, float border) {
     if (!text) text = "";
     const char* end = text + strlen(text);
     if (end > text && end[-1] == ',') end--;
-    *count = 1;
+    size_t count = 1;
     for (const char* cur = text; cur < end; cur++) {
-        if (*cur == ',') (*count)++;
+        if (*cur == ',') count++;
     }
-    FramesetTrack* tracks = scratch->array<FramesetTrack>(*count);
+    // divider adjustments survive reflow until the authored track definition changes.
+    if (!axis.definition || strcmp(axis.definition, text) != 0) {
+        auto* lines = (FramesetLine*)mem_calloc(count + 1, sizeof(FramesetLine), MEM_CAT_LAYOUT);
+        char* definition = mem_strdup(text, MEM_CAT_LAYOUT);
+        if (!lines || !definition) { mem_free(lines); mem_free(definition); return nullptr; }
+        mem_free(axis.lines.get());
+        mem_free(axis.definition.get());
+        axis.lines = lam::own_arr(lines);
+        axis.definition = lam::own(definition);
+        axis.count = count;
+    }
+    for (size_t i = 0; i <= count; i++) {
+        axis.lines[i].locked = axis.lines[i].visible = false;
+    }
+    axis.gap = count > 1 ? fminf(border, extent / (count - 1)) : 0.0f;
+    extent -= axis.gap * (count - 1);
+    FramesetTrack* tracks = scratch->array<FramesetTrack>(count);
     if (!tracks) return nullptr;
     double totals[FRAMESET_UNIT_COUNT] = {};
     const char* start = text;
-    for (size_t i = 0; i < *count; i++) {
+    for (size_t i = 0; i < count; i++) {
         const char* stop = start;
         while (stop < end && *stop != ',') stop++;
         tracks[i] = frameset_parse_track(start, stop);
@@ -5257,21 +5354,37 @@ static FramesetTrack* frameset_size_tracks(ScratchScope* scratch, const char* te
         factor[unit] = allotted / totals[unit];
         remaining -= allotted;
     }
-    for (size_t i = 0; i < *count; i++) tracks[i].size *= factor[tracks[i].unit];
+    axis.lines[0].start = origin;
+    float cursor = origin;
+    for (size_t i = 0; i < count; i++) {
+        float size = tracks[i].size * factor[tracks[i].unit];
+        FramesetLine& line = axis.lines[i + 1];
+        float shift = fmaxf(-size, fminf(line.adjustment - axis.lines[i].adjustment,
+            origin + extent - cursor - size));
+        tracks[i].size = size + shift;
+        cursor += tracks[i].size;
+        line.adjustment = axis.lines[i].adjustment + shift;
+        line.start = cursor + i * axis.gap;
+    }
     return tracks;
 }
 
-static void layout_frameset_panes(LayoutContext* lycon, ViewBlock* block,
-                                  LayoutContentBox surface) {
+static FramesetLayout* layout_frameset_panes(LayoutContext* lycon, ViewBlock* block,
+        LayoutContentBox surface, bool inherited = true, float thickness = 6.0f, Color color = Color{0xffc0c0c0u}) {
     lam::RecursionGuard nesting(&lycon->depth, MAX_LAYOUT_DEPTH);
-    if (!nesting) return;
+    FramesetLayout* grid = nesting ? frameset_layout(block, true) : nullptr;
+    if (!grid) return nullptr;
+    bool borders = frameset_has_border(block, inherited);
+    thickness = html_pixel_dimension_or_default(block, "border", thickness, true);
+    const char* border_color = block->get_attribute("bordercolor");
+    grid->color = border_color ? parse_html_color(border_color) : color;
+    float gap = borders ? thickness : 0.0f;
     ScratchScope scratch(&lycon->scratch);
-    size_t row_count, col_count;
-    const FramesetTrack* rows = frameset_size_tracks(&scratch, block->get_attribute("rows"),
-        surface.height, &row_count);
-    const FramesetTrack* cols = frameset_size_tracks(&scratch, block->get_attribute("cols"),
-        surface.width, &col_count);
-    if (!rows || !cols) return;
+    const FramesetTrack* rows = frameset_size_tracks(&scratch, grid->axes[1], block->get_attribute("rows"),
+        surface.offset_y, surface.height, gap);
+    const FramesetTrack* cols = frameset_size_tracks(&scratch, grid->axes[0], block->get_attribute("cols"),
+        surface.offset_x, surface.width, gap);
+    if (!rows || !cols) return nullptr;
 
     size_t row = 0, col = 0;
     float x = surface.offset_x, y = surface.offset_y;
@@ -5280,7 +5393,7 @@ static void layout_frameset_panes(LayoutContext* lycon, ViewBlock* block,
         DomElement* element = child->as_element();
         NameId tag = element->tag();
         if (tag != MARKUP_NAME_FRAME && tag != MARKUP_NAME_FRAMESET) continue;
-        if (row >= row_count) {
+        if (row >= grid->axes[1].count) {
             child->view_type = RDT_VIEW_NONE;
             continue;
         }
@@ -5293,19 +5406,30 @@ static void layout_frameset_panes(LayoutContext* lycon, ViewBlock* block,
         pane->content_height = height;
         // A nested frameset owns only its assigned cell. Leaf frames share the
         // iframe loader's embedded-document lifetime and navigation policies.
+        FramesetLayout* nested = nullptr;
         if (tag == MARKUP_NAME_FRAMESET) {
-            layout_frameset_panes(lycon, pane, {width, height, 0.0f, 0.0f});
+            nested = layout_frameset_panes(lycon, pane, {width, height, 0.0f, 0.0f}, borders, thickness, grid->color);
         } else if (width > 0.0f && height > 0.0f) {
             layout_ensure_iframe_document(lycon, pane, width, height);
         }
-        x += width;
-        if (++col == col_count) {
+        // noresize protects only the edges touched by that frame, including in nested sets.
+        for (unsigned axis = 0; axis < 2; axis++) {
+            for (unsigned far = 0; far < 2; far++) {
+                FramesetLine& line = grid->axes[axis].lines[(axis ? row : col) + far];
+                const FramesetLine* edge = nested ? &nested->axes[axis].lines[far ? nested->axes[axis].count : 0] : nullptr;
+                line.locked |= edge ? edge->locked : element->has_attribute("noresize");
+                line.visible |= edge ? edge->visible : frameset_has_border(element, borders);
+            }
+        }
+        x += width + grid->axes[0].gap;
+        if (++col == grid->axes[0].count) {
             col = 0;
             x = surface.offset_x;
-            y += height;
+            y += height + grid->axes[1].gap;
             row++;
         }
     }
+    return grid;
 }
 
 static void layout_apply_svg_animated_dimensions(LayoutContext* lycon, ViewBlock* block) {
@@ -6368,7 +6492,7 @@ static void layout_normal_flow_children(LayoutContext* lycon, ViewBlock* block, 
             layout_can_shift_clean_block(lycon, block, child)) {
             layout_shift_clean_block(lycon, child);
         } else {
-            layout_flow_node(lycon, child);
+            child = layout_flow_run(lycon, child);
         }
         if (child == static_cast<DomNode*>(rendered_legend)) {
             // HTML Rendering: the legend is outside the anonymous content's baseline set.
@@ -6558,12 +6682,7 @@ void layout_block_inner_content(LayoutContext* lycon, ViewBlock* block,
             block->set_display_list_item(false);
         }
     }
-    // Buttons are form controls for intrinsic sizing but their CSS flow inner
-    // box still owns authored children; treating them as replaced drops that subtree.
-    bool is_replaced_element = block->display.inner == RDT_DISPLAY_REPLACED ||
-        (block->tag() != MARKUP_NAME_BUTTON &&
-         layout_element_is_replaced(block->as_element()));
-    if (is_replaced_element || (block->form_control() && block->tag() != MARKUP_NAME_BUTTON)) {
+    if (layout_block_uses_replaced_content(block)) {
         layout_replaced_block_content(lycon, block);
         return;
     }
@@ -10232,6 +10351,8 @@ void layout_block(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
             // intrinsic sums and placed edges can differ by one float roundoff.
             if (!layout_edge_at_or_before(lycon->line.advance_x + margin_box_width, effective_right) &&
                 boundary_allows_wrap) {
+                if (!has_prior_flow_content)
+                    has_prior_flow_content = layout_wrap_leading_bidi_scopes(lycon, block);
                 if (!lycon->line.is_line_start && has_prior_flow_content) {
                     // a wrapped pending box must not alter the preceding line's shape band or alignment.
                     lycon->line = previous_float_band;
@@ -10313,7 +10434,8 @@ void layout_block(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
             block->inline_line_number = lycon->block.line_number;
             layout_commit_inline_boxes(lycon);
             bool has_explicit_valign = (block->in_line && block->inl()->vertical_align);
-            bool is_inline_table = (display.inner == CSS_VALUE_TABLE);
+            bool is_inline_table = display.inner == CSS_VALUE_TABLE &&
+                !layout_block_uses_replaced_content(block);
             BoxMetrics inline_block_box = layout_box_metrics(block);
             // CSS 2.1 §17.5.1: inline-table baseline = baseline of the first row
             float table_baseline = -1;

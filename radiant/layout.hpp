@@ -116,9 +116,10 @@ bool layout_overflow_establishes_scroll_container(CssEnum overflow);
 bool layout_block_establishes_scroll_container(ViewBlock* block);
 float layout_scroll_document_coord(DomElement* element, bool horizontal);
 float layout_scrollport_start(DomElement* element, bool horizontal);
+DomElement* layout_nearest_scroll_container(DomElement* target, DomElement* root);
 float layout_scroll_spacing_used(LayoutContext* lycon, DomElement* owner,
                                  const ScrollSpacingValue& spacing,
-                                 float scrollport_size);
+                                 float scrollport_size, bool allow_negative = false);
 bool layout_block_inline_axis_is_vertical(ViewBlock* block);
 bool layout_details_needs_default_summary(ViewBlock* block);
 float layout_list_item_marker_line_height(LayoutContext* lycon);
@@ -290,12 +291,16 @@ struct LayoutIntrinsicMinRun {
     DomNode* previous = nullptr;
 };
 void layout_intrinsic_break_min_run(LayoutIntrinsicMinRun* run);
+void layout_intrinsic_append_min_space(LayoutContext* context, LayoutIntrinsicMinRun* run,
+    DomNode* source, float width);
 void layout_intrinsic_append_min_segments(LayoutIntrinsicMinRun* run,
     const IntrinsicSizes& widths, bool boundary_break);
 void layout_intrinsic_add_min_segment_edges(IntrinsicSizes* widths, float start, float end,
     DomElement* element);
 void layout_intrinsic_append_min_run(LayoutContext* lycon, LayoutIntrinsicMinRun* run,
     DomNode* child, const IntrinsicSizes& widths, bool separator = false);
+void layout_intrinsic_append_min_group(LayoutContext* lycon, LayoutIntrinsicMinRun* run,
+    DomNode* first, const IntrinsicSizes& segments, bool separator = false);
 bool layout_intrinsic_boundary_break(LayoutContext* context, DomNode* previous,
     DomNode* child, bool separator = false, bool used_breaks = false);
 bool layout_intrinsic_node_has_forced_break_at_edge(DomNode* node, bool end);
@@ -1181,11 +1186,10 @@ typedef BoxEdges LayoutInlineDecorationEdges;
 
 inline LayoutInlineDecorationEdges layout_inline_decoration_edges(ViewSpan* span) {
     LayoutInlineDecorationEdges edges = {};
-    // CSS Display 3: display:contents suppresses the principal box, including
-    // its inline-axis border and padding decorations.
-    if (!span || !span->bound || span->display.outer == CSS_VALUE_CONTENTS) return edges;
-    BoxEdges border = layout_boundary_border_edges(span->boundary());
-    BoxEdges padding = layout_boundary_padding_edges(span->boundary());
+    const BoundaryProp* boundary = view_inline_edge_style(span);
+    if (!boundary) return edges;
+    BoxEdges border = layout_boundary_border_edges(boundary);
+    BoxEdges padding = layout_boundary_padding_edges(boundary);
     for (int side = CSS_BOX_SIDE_TOP; side <= CSS_BOX_SIDE_LEFT; side++) {
         edges.values[side] = border.values[side] + fmaxf(padding.values[side], 0.0f);
     }
@@ -1901,9 +1905,15 @@ void layout_text_reset_kerning_context(LayoutContext* context);
 bool view_is_collapsed_whitespace_text(View* view);
 bool layout_intrinsic_node_is_collapsible_space_only(DomNode* node);
 float layout_intrinsic_collapsed_space_width(LayoutContext* context, DomNode* source);
+// facts encountered while scanning for the nearest base character at a min-content boundary.
+struct LayoutRubyTextEdge {
+    DomElement* container = nullptr;
+    bool ends_in_reading = false;
+    bool explicit_break = false;
+};
 uint32_t layout_inline_text_edge_codepoint(DomNode* node, bool backwards,
     LayoutInlineTextEdgeMode mode = LAYOUT_INLINE_TEXT_SKIP_ASCII_SPACE,
-    DomNode** source = nullptr);
+    DomNode** source = nullptr, LayoutRubyTextEdge* ruby_edge = nullptr);
 uint32_t layout_adjacent_inline_codepoint(DomNode* node, bool backwards,
     LayoutInlineTextEdgeMode mode = LAYOUT_INLINE_TEXT_SKIP_ASCII_SPACE,
     DomNode** common_ancestor = nullptr, DomNode** source = nullptr);
@@ -1936,6 +1946,8 @@ struct TextGraphemeCluster {
 };
 bool text_get_grapheme_cluster(const unsigned char* start, const unsigned char* end,
     TextGraphemeCluster* cluster);
+bool text_get_glyph_unit(const unsigned char* start, const unsigned char* end,
+    TextGraphemeCluster* cluster, bool include_scalar);
 bool text_get_emoji_cluster(const unsigned char* start, const unsigned char* end,
     TextGraphemeCluster* cluster);
 TextGlyphOrientation text_glyph_orientation(TextOrientationPolicy policy, uint32_t codepoint);
@@ -1960,6 +1972,8 @@ struct TextGlyphSegment {
     bool ignored;
 };
 typedef bool (*TextGlyphSegmentFn)(void* context, const TextGlyphSegment* segment);
+// returns a retained face, including the actual fallback selected for this unit.
+FontHandle* text_unit_face(const FontBox* font, uint32_t first, bool color);
 bool text_visit_glyph_segments(const FontBox* font, TextOrientationPolicy policy,
     const unsigned char* start, const unsigned char* end, FontTextDirection direction,
     TextGlyphSegmentFn visitor, void* context);
@@ -2488,6 +2502,8 @@ typedef struct BlockContext {
     float advance_y;
     float inline_block_start; // initial surrogate block edge of this inline formatting context
     float annotation_start_space; // available padding/adjoining margins above this formatting context
+    float annotation_line_end; // untrimmed end of the last line with a trailing reading
+    float annotation_end_space; // part of that line allowed to share block-end padding
     float max_width;
     float max_height;
     float line_height;
@@ -2607,6 +2623,7 @@ typedef enum BreakKind {
     BRK_ZWJ,                    // zero-width joiner U+200D (suppresses break, joins emoji sequences)
     // Break opportunities (CSS Text 3 §5)
     BRK_ZERO_WIDTH_BREAK,       // ZWSP U+200B (invisible, breakable)
+    BRK_WBR,                    // explicit HTML opportunity, also present in nowrap
     BRK_SOFT_HYPHEN,            // SHY U+00AD (invisible unless broken, then visible '-')
     BRK_AUTO_HYPHEN,             // automatic language-resource hyphenation opportunity
     BRK_HYPHEN,                 // explicit hyphen U+002D, U+2010 (break after, includes width)
@@ -2630,6 +2647,7 @@ typedef struct LineMetricsSnapshot {
     float max_css_baseline_ascender;
     float ruby_annotation_min_line_height;
     float ruby_annotation_over_shift;
+    float ruby_annotation_end_shift;
     float initial_letter_origin_advance;
     bool has_initial_letter;
     bool has_drop_initial_letter;
@@ -2679,6 +2697,15 @@ struct LayoutInlineAdvance {
     lam::Up<LayoutInlineAdvance> next;
 };
 
+// a column without a source base still occupies space in its line's bidi input.
+struct LayoutRubyBaseGap {
+    lam::Up<DomNode> before;
+    float start, width;
+    lam::Up<LayoutRubyBaseGap> next;
+};
+
+struct LayoutRubyRun;
+
 // tier-3: layout-transient, valid within pass
 typedef struct Linebox {
     float left, right;                // left and right bounds of the line
@@ -2688,12 +2715,15 @@ typedef struct Linebox {
     float float_query_height;         // selected exclusion band, independent of final line advance
     float advance_x;
     lam::Up<LayoutInlineAdvance> inline_advances; // consumed inline ranges can differ from overhanging ink
+    lam::Up<LayoutRubyBaseGap> ruby_base_gaps;
+    lam::Up<LayoutRubyRun> anonymous_ruby_runs;
     float max_ascender;
     float max_descender;
     float max_css_baseline_ascender; // font-table baseline for replaced inline alignment
     bool has_native_metrics; // native line stacking supplies the signed baseline and allocation
     float ruby_annotation_min_line_height; // block-side ruby annotation extent outside the base line
     float ruby_annotation_over_shift; // extra block-start space required by ruby annotations
+    float ruby_annotation_end_shift; // trailing space added beyond the base strut
     float initial_letter_origin_advance; // raised-cap displacement already applied to this line
     bool has_initial_letter; // line contains an initial whose origin line may need ruby metrics
     bool has_drop_initial_letter; // line contains a drop initial whose base level can be raised
@@ -2716,6 +2746,7 @@ typedef struct Linebox {
     CssEnum vertical_align;
     float vertical_align_offset;    // length/percentage vertical-align offset (px), positive = raise
     bool is_line_start;
+    uint32_t soft_wrap_after; // previous shaping context for an unbreakable run moved to this line
     bool pending_hyphenation_break; // retain terminal-mark anchors until the next in-flow content
     bool has_space;                 // whether last layout character is a space
     bool has_float_intrusion;       // true if floats affect this line
@@ -3080,6 +3111,7 @@ bool layout_tag_is_replaced_widget(NameId tag);
 bool layout_tag_is_css_replaced(NameId tag);
 bool layout_tag_is_non_caret_container(NameId tag, bool include_button = false);
 bool layout_tag_is_default_inline(NameId tag);
+bool layout_tag_is_preformatted_block(NameId tag);
 bool layout_tag_has_monospace_family_default(NameId tag);
 
 // HTML Rendering §15.3 element defaults, read by the default view's element defaults and
@@ -3097,6 +3129,7 @@ struct HtmlUaElementDefault {
 };
 bool layout_html_ua_is_ruby_reading(DomElement* element);
 bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result);
+bool layout_html_ua_normal_line_height(DomElement* element);
 CssEnum layout_html_ua_white_space(DomElement* element);
 // the cursor an element has before its own cursor declarations: its HTML UA default (an <a>'s pointer),
 // else its parent's computed cursor, as cursor inherits (CSS UI 4 §5.1)
@@ -3931,6 +3964,7 @@ typedef struct GridTrackList {
     int track_count;
     int allocated_tracks;
     GridLineNames line_names;
+    bool subgrid;
     bool is_repeat;
     int repeat_count;
 } GridTrackList;
@@ -3975,6 +4009,8 @@ typedef struct GridContainerLayout : GridProp {
     float content_width;
     float content_height;
     bool has_explicit_height;
+    bool shared_rows;
+    bool rows_final;
     bool is_shrink_to_fit_width;
     bool is_min_content_width;
     bool is_max_content_width;
@@ -4066,6 +4102,16 @@ bool copy_grid_template_areas(Pool* pool, GridProp* target, const GridProp* sour
 bool grid_serialize_used_tracks(StringBuf* output, const GridContainerLayout* grid, bool columns);
 bool grid_item_has_independent_preferred_size(LayoutContext* lycon, ViewBlock* item, bool horizontal);
 IntrinsicSizes calculate_grid_item_intrinsic_sizes(LayoutContext* lycon, ViewBlock* item, bool is_row_axis);
+float grid_item_column_span_size(GridContainerLayout* grid, GridItemProp* item);
+float grid_item_content_width(LayoutContext* lycon, ViewBlock* item, float column_span);
+bool grid_item_shares_rows(const GridContainerLayout* parent, ViewBlock* item);
+struct GridRowInsets {
+    float start, end, half_gap_delta;
+    float sum(bool first, bool last) const {
+        return (first ? start : half_gap_delta) + (last ? end : half_gap_delta);
+    }
+};
+GridRowInsets grid_shared_row_insets(const GridContainerLayout* grid, const GridContainerLayout* parent);
 void layout_grid_container(LayoutContext* lycon, ViewBlock* container,
     bool intrinsic_width_only = false);
 void layout_grid_content(LayoutContext* lycon, ViewBlock* grid_container);
@@ -4867,6 +4913,28 @@ void layout_viewport_overflow(DomDocument* doc, CssEnum* overflow_x, CssEnum* ov
 bool layout_iframe_content_size(DomDocument* doc, float* width, float* height);
 DomDocument* layout_ensure_iframe_document(LayoutContext* lycon, ViewBlock* block,
     float viewport_width, float viewport_height);
+Color parse_html_color(const char* color_str);
+float html_pixel_dimension_or_default(DomNode* element, const char* attribute,
+    float default_value, bool require_digit_start);
+struct FramesetLine { float start, adjustment; bool locked, visible; };
+struct FramesetAxis {
+    lam::OwnArr<FramesetLine> lines;
+    lam::Own<char> definition;
+    size_t count;
+    float gap;
+};
+struct FramesetLayout : DomDocumentResourceData {
+    DomNodeRef owner;
+    FramesetAxis axes[2];
+    Color color;
+};
+struct FramesetDrag {
+    size_t line[2];
+    float initial[2];
+};
+const FramesetLayout* layout_frameset_geometry(ViewBlock* block);
+bool layout_frameset_hit(ViewBlock* block, RdtLogicalPoint local, FramesetDrag* drag);
+bool layout_frameset_resize(ViewBlock* block, const FramesetDrag& drag, float dx, float dy);
 View* set_view(LayoutContext* lycon, ViewType type, DomNode* node);
 // Keyword Mapping: Lambda CSS strings → Lexbor enum values
 
@@ -5003,6 +5071,7 @@ void text_rect_trim_trailing_space(ViewText* text, TextRect* rect, float advance
 bool line_has_prior_flow_content(const Linebox* line);
 void line_align(LayoutContext* lycon);
 void layout_finalize_phantom_inline_line(LayoutContext* lycon);
+bool layout_wrap_leading_bidi_scopes(LayoutContext* lycon, View* pending);
 bool layout_inherited_direction_is_rtl(View* view);
 CssEnum inline_box_decoration_break_value(DomElement* parent);
 View* layout_inline_span_edge_leaf(ViewSpan* span, bool source_end,
@@ -5055,6 +5124,12 @@ DomNode* layout_paint_next(DomNode* node);
 DomNode* layout_paint_previous(DomNode* node);
 DomElement* layout_render_parent_element(DomNode* node);
 ViewElement* layout_render_parent(DomNode* node);
+// a display:contents ancestor carries style but contributes no inline edges.
+inline ViewElement* layout_parent_box(View* view) {
+    ViewElement* parent = view ? view->parent_view() : nullptr;
+    while (parent && parent->display.outer == CSS_VALUE_CONTENTS) parent = parent->parent_view();
+    return parent;
+}
 bool layout_shadow_suppresses_box(DomElement* element);
 bool layout_is_inline_math_box(DomNode* node);
 // CSS Shadow DOM: expose the host as the formatting parent of a direct
@@ -5171,6 +5246,9 @@ typedef struct LayoutFlattenedItemPolicy {
     LayoutFlattenedText text;
     lam::Up<DomElement> skipped_element;
     bool initialize_contents;
+    // an anonymous formatting box can own just a range of the container's children.
+    lam::Up<DomNode> first;
+    lam::Up<DomNode> last;
 } LayoutFlattenedItemPolicy;
 
 bool layout_text_has_collapsible_edge(DomText* text, bool trailing);
@@ -5587,6 +5665,11 @@ inline bool layout_span_children_have_no_line_content(ViewSpan* span) {
     return true;
 }
 
+inline bool layout_span_uses_collapsed_fragment(ViewSpan* span) {
+    return span && span->has_collapsed_line_fragment_union() &&
+        layout_span_children_have_no_line_content(span);
+}
+
 inline bool layout_view_has_only_out_of_flow_descendants(View* view) {
     if (!view || view->view_type == RDT_VIEW_NONE) return false;
     if (layout_view_is_out_of_flow(view)) return true;
@@ -5672,7 +5755,7 @@ bool layout_quirks_block_ignores_line_height(LayoutContext* lycon, ViewBlock* bl
 float layout_inline_font_box_y(LayoutContext* lycon, ViewSpan* span,
                                float span_line_height,
                                float ascender, float descender,
-                               float baseline_pos, float border_top, float padding_top);
+                               float baseline_pos, float top_decoration);
 float layout_inline_content_area_height(LayoutContext* lycon, ViewSpan* span);
 void layout_include_inline_box_metrics(LayoutContext* lycon, float ascender, float descender,
     float line_height, float normal_line_height, CssEnum align, float align_offset);
@@ -5698,6 +5781,7 @@ bool layout_quirky_container_ignores_child_margin_bottom(
 bool layout_element_was_inline(DomElement* element, bool include_replaced = true);
 bool layout_object_uses_default_size(DomElement* element);
 bool layout_element_is_replaced(DomElement* element);
+bool layout_block_uses_replaced_content(ViewBlock* block);
 bool layout_element_is_css_replaced(DomElement* element);
 bool is_form_control(DomElement* element);
 
@@ -5773,6 +5857,7 @@ inline bool layout_view_is_flex_item_box(View* view) {
 float layout_resolve_line_height_value(LayoutContext* lycon, const CssValue* value,
                                        DomElement* owner, float target_font_size);
 bool layout_style_declares_line_height(StyleTree* style);
+bool layout_element_has_line_height(DomElement* element);
 float layout_measure_space_advance(LayoutContext* lycon, struct FontHandle* handle,
                                    FontProp* style);
 float layout_measure_glyph_advance(LayoutContext* lycon, struct FontHandle* handle,

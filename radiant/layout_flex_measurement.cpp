@@ -77,7 +77,7 @@ float flex_resolve_inherited_line_height(LayoutContext* lycon, DomElement* targe
         ? target->fontp()->font_size : lycon->font.current_font_size;
 
     for (DomElement* elem = target; elem; ) {
-        bool has_declared_lh = layout_style_declares_line_height(elem->specified_style);
+        bool has_declared_lh = layout_element_has_line_height(elem);
         const CssValue* resolved_value = nullptr;
         ViewBlock* view = lam::view_as_block(elem);
         if (has_declared_lh && view && view->blk && view->block_mut()->line_height) {

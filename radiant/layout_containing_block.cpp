@@ -116,7 +116,9 @@ bool FlattenedItemCollector::append(DomNode* child) {
 
 bool FlattenedItemCollector::collect(DomElement* parent) {
     // a slot contributes its projected boxes to the same item order used by paint.
-    for (DomNode* child = layout_paint_first_child(parent); child; child = layout_paint_next(child)) {
+    DomNode* first = parent == container && policy.first ? policy.first.get() : layout_paint_first_child(parent);
+    DomNode* last = parent == container ? policy.last.get() : nullptr;
+    for (DomNode* child = first; child; child = child == last ? nullptr : layout_paint_next(child)) {
         if (lycon->paged && !paged_format_item_active(lycon, container, child)) continue;
         if (child->is_text()) {
             if (policy.text != LayoutFlattenedText::Ignore) {

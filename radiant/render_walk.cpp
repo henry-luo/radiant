@@ -105,27 +105,6 @@ static bool render_walk_block_effect_group(ViewBlock* block, float abs_x, float 
     return true;
 }
 
-static bool render_walk_inline_effect_group(ViewSpan* span, PaintEffectGroup* group) {
-    if (!span || !group) return false;
-    *group = {};
-    float opacity = render_walk_css_opacity(span->in_line);
-    CssEnum blend = (span->in_line &&
-                     render_walk_blend_mode_effective(span->inl()->mix_blend_mode))
-                    ? span->inl()->mix_blend_mode : (CssEnum)0;
-    bool has_filter = render_filter_effective(span->filter_prop());
-    bool has_backdrop_filter = render_effect_has_visible_backdrop(span, span->backdrop_filter_prop());
-    if (opacity >= 0.9995f && !blend && !has_filter && !has_backdrop_filter) {
-        return false;
-    }
-
-    group->opacity = opacity;
-    group->blend_mode = (int)blend; // INT_CAST_OK: CssEnum is serialized through PaintIR as an integer enum value.
-    group->filter = lam::up(has_filter ? span->filter_prop() : NULL);
-    group->backdrop = has_backdrop_filter;
-    group->backdrop_filter = lam::up(has_backdrop_filter ? span->backdrop_filter_prop() : NULL);
-    return true;
-}
-
 static bool render_walk_block_begin(RenderPaintBlockDriver* ctx, ViewBlock* block, void** phase) {
     RenderWalkBlockDriver* driver = static_cast<RenderWalkBlockDriver*>(ctx);
     if (!driver || !driver->backend || !driver->state || !block || !phase) return false;
@@ -426,7 +405,8 @@ void render_walk_inline(RenderBackend* backend, RenderWalkState* state, ViewSpan
         bool paint_layers = owns_stack && render_paint_phase_has_content(backend->ctx->paint_phase);
         ViewBlock* box = lam::unsafe_view_block_api_span(span);
         PaintEffectGroup group = {};
-        bool has_effect_group = render_walk_inline_effect_group(span, &group);
+        bool has_effect_group = render_walk_block_effect_group(box, state->x + span->x,
+            state->y + span->y, &group, state->ui_context);
         bool opened_effect_group = has_effect_group &&
                                    backend->begin_effect_group && backend->end_effect_group;
 

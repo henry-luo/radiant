@@ -38,9 +38,17 @@ bool grid_serialize_used_tracks(StringBuf* output, const GridContainerLayout* gr
     int negative = columns ? grid->negative_implicit_column_count : grid->negative_implicit_row_count;
     if (!tracks || !tracks->good()) return false;
     stringbuf_reset(output);
+    bool subgrid = !columns && grid->shared_rows;
+    if (subgrid) stringbuf_append_str(output, "subgrid");
     for (size_t line = 0; line <= tracks->size(); line++) {
+        size_t before = output->length;
         if (definitions && !grid_append_track_line_names(output, &definitions->line_names,
             static_cast<int>(line) - negative, output->length > 0)) return false; // INT_CAST_OK: bounded track index.
+        if (subgrid) {
+            // CSSOM lists local line names including empty slots, not inherited lengths.
+            if (before == output->length) stringbuf_append_str(output, " []");
+            continue;
+        }
         if (line < tracks->size() && !stringbuf_append_format(output, "%s%.6gpx",
             output->length ? " " : "", (*tracks)[line].base_size)) return false;
     }
@@ -114,6 +122,7 @@ GridTrackList* clone_grid_track_list(Pool* pool, const GridTrackList* source) {
         return nullptr;
     }
     copy->is_repeat = source->is_repeat;
+    copy->subgrid = source->subgrid;
     copy->repeat_count = source->repeat_count;
     for (int index = 0; index < source->track_count; index++) {
         copy->tracks[index] = clone_grid_track_size(pool, source->tracks[index]);
@@ -457,7 +466,30 @@ Rect layout_grid_area_rect(const GridContainerLayout* grid, float column_start,
     return {starts.x, starts.y, sizes.x, sizes.y};
 }
 
-static float grid_item_column_span_size(GridContainerLayout* grid, GridItemProp* item) {
+bool grid_item_shares_rows(const GridContainerLayout* parent, ViewBlock* item) {
+    GridProp* grid = item && item->embed ? item->embedp()->grid.get() : nullptr;
+    return parent && grid && item->display.inner == CSS_VALUE_GRID &&
+        grid->grid_template_rows && grid->grid_template_rows->subgrid &&
+        layout_block_inline_axis_is_vertical(item) == layout_block_inline_axis_is_vertical(parent->container) &&
+        !layout_block_has_size_containment_in_axis(item, layout_block_inline_axis_is_vertical(item));
+}
+
+GridRowInsets grid_shared_row_insets(const GridContainerLayout* grid, const GridContainerLayout* parent) {
+    // CSS Grid §9 uses the same edge adjustments for intrinsic contributions and used sizes.
+    const BoundaryProp* boundary = grid->container->bound;
+    LayoutAxis axis = layout_grid_track_axis(grid, false);
+    return {layout_axis_decoration_start(boundary, axis) + layout_axis_margin_start(boundary, axis),
+            layout_axis_decoration_end(boundary, axis) + layout_axis_margin_end(boundary, axis),
+            (grid->row_gap - parent->row_gap) * 0.5f};
+}
+
+float grid_item_content_width(LayoutContext* lycon, ViewBlock* item, float column_span) {
+    float width = layout_grid_item_border_box_size(lycon, item, column_span, true, false);
+    width = layout_apply_min_max_border_box_axis(item, width, true);
+    return layout_content_size_from_border_box(item, width, true);
+}
+
+float grid_item_column_span_size(GridContainerLayout* grid, GridItemProp* item) {
     if (!grid || !item || !grid->computed_columns) return -1.0f;
     int start = item->computed_grid_column_start - 1;
     int end = item->computed_grid_column_end - 1;
@@ -534,10 +566,7 @@ IntrinsicSizes calculate_grid_item_intrinsic_sizes(LayoutContext* lycon, ViewBlo
         if (solved_width) {
             // provisional percentages belong to the whole grid; row queries
             // must use the same solved area and preferred size as placement.
-            float border_width = layout_grid_item_border_box_size(
-                lycon, item, column_span, true, false);
-            border_width = layout_apply_min_max_border_box_axis(item, border_width, true);
-            width = layout_content_size_from_border_box(item, border_width, true);
+            width = grid_item_content_width(lycon, item, column_span);
         } else if (layout_axis_has_given_size(item, true) && !layout_css_size_is_automatic(item, true)) {
             width = layout_content_size_if_border_box(item, item->block()->given_width, true);
         } else if (is_row_axis && column_span >= 0.0f) {

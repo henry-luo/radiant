@@ -2514,23 +2514,9 @@ bool dom_selection_triple_click_range_for_node(DomNode* node,
         static_cast<DomNode*>(cell), out_start, out_end);
 }
 
-// True iff the HTML UA stylesheet implicitly sets `white-space: pre` on this
-// element by virtue of its tag (`<pre>`, `<listing>`, `<xmp>`, `<plaintext>`,
-// `<textarea>`). Mirrors the layout-time defaults applied in
-// resolve_htm_style.cpp MARKUP_NAME_PRE/LISTING/XMP and the textarea / plaintext
-// behavior baked into the parser.
+// preserve the same source whitespace as layout, including textarea values.
 static bool tag_implies_white_space_pre(const DomElement* e) {
-    if (!e) return false;
-    switch ((int)e->tag_id) {
-        case MARKUP_NAME_PRE:
-        case MARKUP_NAME_LISTING:
-        case MARKUP_NAME_XMP:
-        case MARKUP_NAME_PLAINTEXT:
-        case MARKUP_NAME_TEXTAREA:
-            return true;
-        default:
-            return false;
-    }
+    return e && (layout_tag_is_preformatted_block(e->tag()) || e->tag() == MARKUP_NAME_TEXTAREA);
 }
 
 // True iff `t`'s parent (or some ancestor) has a white-space value that

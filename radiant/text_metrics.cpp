@@ -197,6 +197,16 @@ bool text_get_grapheme_cluster(const unsigned char* start, const unsigned char* 
     return true;
 }
 
+bool text_get_glyph_unit(const unsigned char* start, const unsigned char* end,
+        TextGraphemeCluster* cluster, bool include_scalar) {
+    if (text_get_grapheme_cluster(start, end, cluster)) return true;
+    const unsigned char* cursor = start;
+    if (!include_scalar || !cluster || !layout_utf8_next_codepoint(&cursor, end, &cluster->first)) return false;
+    cluster->bytes = (size_t)(cursor - start);
+    cluster->emoji = cluster->color_presentation = utf_is_emoji_presentation_default(cluster->first);
+    return true;
+}
+
 bool text_get_emoji_cluster(const unsigned char* start, const unsigned char* end,
         TextGraphemeCluster* cluster) {
     return text_get_grapheme_cluster(start, end, cluster) && cluster->emoji;
@@ -239,7 +249,7 @@ static bool text_segment_face_covers_unit(FontHandle* face,
     return font_visit_face_text(face, &request, nullptr, nullptr, &metrics);
 }
 
-static FontHandle* text_unit_face(const FontBox* font, uint32_t first, bool color) {
+FontHandle* text_unit_face(const FontBox* font, uint32_t first, bool color) {
     FontHandle* primary = font_box_handle(font);
     if (!color && font_has_codepoint(primary, first)) return font_handle_retain(primary);
     FontStyleDesc style = font_style_desc_from_prop(font->style);
@@ -316,12 +326,7 @@ bool text_visit_glyph_unit(const FontBox* font, const unsigned char* start,
         uint32_t width_feature) {
     if (!font || !font->style || !start || !end || start >= end || !bytes || !advance) return false;
     TextGraphemeCluster cluster = {};
-    if (!text_get_grapheme_cluster(start, end, &cluster)) {
-        const unsigned char* cursor = start;
-        if (!include_scalar || !layout_utf8_next_codepoint(&cursor, end, &cluster.first)) return false;
-        cluster.bytes = (size_t)(cursor - start);
-        cluster.emoji = cluster.color_presentation = utf_is_emoji_presentation_default(cluster.first);
-    }
+    if (!text_get_glyph_unit(start, end, &cluster, include_scalar)) return false;
     // horizontal cursive scripts require a contextual run; upright units are isolated (Writing Modes §5.1).
     if (mode == TEXT_SHAPE_HORIZONTAL_CLUSTER && !cluster.emoji &&
         utf_requires_contextual_shaping(cluster.first)) return false;

@@ -1,4 +1,5 @@
 #include "layout.hpp"
+#include "layout_bidi.hpp"
 #include "layout_text_context.hpp"
 #include "layout_ruby.hpp"
 #include "page_document.hpp"
@@ -545,16 +546,50 @@ static inline CssEnum get_text_spacing_trim(LayoutContext* lycon, DomNode* text_
 }
 
 static inline bool is_line_break_op(uint32_t cp);
+static inline bool is_text_spacing_fullwidth_closing(uint32_t cp);
 
-static float text_spacing_trim_halt_advance(FontHandle* handle, uint32_t codepoint,
-                                            CssEnum trim, bool at_line_start) {
+static inline bool text_spacing_fullwidth_range(uint32_t cp) {
+    return (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF01 && cp <= 0xFF60);
+}
+
+static inline bool is_text_spacing_fullwidth_opening(uint32_t cp) {
+    return text_spacing_fullwidth_range(cp) && is_line_break_op(cp);
+}
+
+static float text_spacing_trim_halt_advance(LayoutContext* context, uint32_t codepoint,
+        CssEnum trim, float advance, bool wraps, bool first, float* opening_trim) {
+    FontHandle* handle = font_box_handle(&context->font);
     if (!handle || trim == CSS_VALUE_SPACE_ALL) return 0.0f;
-    float adjustment = font_get_halt_adjustment(handle, codepoint);
-    if (trim == CSS_VALUE_TRIM_START && at_line_start && is_line_break_op(codepoint)) {
-        // css text 4 §8.5: trim-start kerns opening punctuation flush at each line start.
-        return adjustment;
+    float primary = font_get_halt_adjustment(handle, codepoint) * 0.5f;
+    if (is_text_spacing_fullwidth_opening(codepoint)) {
+        const Linebox& line = context->line;
+        // CSS Text 4 §8.5 pairs closing and opening punctuation. An unbreakable
+        // run keeps its shaping context when the whole run moves to the next line.
+        uint32_t previous = line.is_line_start && !wraps ? line.soft_wrap_after : line.prev_text_spacing_codepoint;
+        bool trim_start = first && line.is_line_start && (trim == CSS_VALUE_TRIM_START ||
+            (trim == CSS_VALUE_SPACE_FIRST && line.soft_wrap_after));
+        if (!trim_start) {
+            if (!is_text_spacing_fullwidth_closing(previous)) return first ? 0.0f : primary;
+            // the primary face apportions halt across the pair. A second
+            // full-cell lookup on the opening would count that space twice.
+            if (primary != 0.0f || font_get_halt_adjustment(handle, previous) != 0.0f) return primary;
+        }
+        FontHandle* face = text_unit_face(&context->font, codepoint, false);
+        if (!face) return 0.0f;
+        float adjustment = font_get_halt_adjustment(face, codepoint);
+        if (adjustment == 0.0f) {
+            // some fallback faces have no halt lookup. Only remove a half-cell
+            // if the opening glyph leaves that much space before its ink.
+            GlyphInfo info = font_get_glyph(face, codepoint);
+            if (info.id && info.bearing_x >= info.advance_x * 0.5f)
+                adjustment = -advance * 0.5f;
+        }
+        font_handle_release(face);
+        *opening_trim = max(0.0f, -adjustment);
+        return -*opening_trim;
     }
-    return adjustment * 0.5f;
+    return primary;
 }
 
 // unresolved properties continue at the parent, including explicit inherit and unset.
@@ -791,10 +826,7 @@ static inline bool is_line_break_cl(uint32_t cp) {
 
 static inline bool is_text_spacing_fullwidth_closing(uint32_t cp) {
     // css text 4 §8.5: fullwidth closing punctuation participates in adjacent-pair collapse.
-    bool fullwidth_range = (cp >= 0x3000 && cp <= 0x303F) ||
-        (cp >= 0xFE30 && cp <= 0xFE6F) ||
-        (cp >= 0xFF01 && cp <= 0xFF60);
-    return fullwidth_range && is_line_break_cl(cp);
+    return text_spacing_fullwidth_range(cp) && is_line_break_cl(cp);
 }
 
 static float text_spacing_trim_adjacent_advance(FontHandle* handle, uint32_t previous,
@@ -993,10 +1025,16 @@ bool layout_measure_grapheme_cluster_advance(
 // nearest source character after collapsible ASCII whitespace; an object
 // replacement character marks a boundary that source context cannot cross.
 static uint32_t inline_text_edge_in_scope(DomNode* node, bool backwards,
-        LayoutInlineTextEdgeMode mode, DomNode** source, bool annotation_scope) {
+        LayoutInlineTextEdgeMode mode, DomNode** source, bool annotation_scope,
+        LayoutRubyTextEdge* ruby_edge = nullptr) {
     if (source) *source = nullptr;
     while (node) {
         if (node->is_text()) {
+            // discarded Ruby separators cannot give the surrounding line a soft break.
+            if (!annotation_scope && layout_ruby_space_outside_base(node)) {
+                node = backwards ? node->prev_sibling : node->next_sibling;
+                continue;
+            }
             size_t length;
             const unsigned char* text = node->text_data(&length);
             if (text && length) {
@@ -1046,6 +1084,11 @@ static uint32_t inline_text_edge_in_scope(DomNode* node, bool backwards,
             bool parallel_annotation = !annotation_scope &&
                 layout_ruby_annotation_role(display.inner) && node->parent &&
                 layout_resolved_display(node->parent).inner == CSS_VALUE_RUBY;
+            // FT-21: a trailing reading leaves the ordinary break after its
+            // base available, even through transparent inline wrappers.
+            if (backwards && parallel_annotation && ruby_edge && ruby_edge->container == node->parent &&
+                    display.outer != CSS_VALUE_NONE && !kind.floated && !kind.positioned)
+                ruby_edge->ends_in_reading = true;
             if (display.outer == CSS_VALUE_NONE || kind.floated || kind.positioned ||
                 parallel_annotation) {
                 node = backwards ? node->prev_sibling : node->next_sibling;
@@ -1080,10 +1123,14 @@ static uint32_t inline_text_edge_in_scope(DomNode* node, bool backwards,
                   display.outer == CSS_VALUE_CONTENTS)) &&
                 !layout_intrinsic_element_is_atomic_inline(elmt) &&
                 elmt->tag() != MARKUP_NAME_BR) {
+                if (ruby_edge) {
+                    if (elmt->tag() == MARKUP_NAME_WBR) ruby_edge->explicit_break = true;
+                    if (!ruby_edge->container && display.inner == CSS_VALUE_RUBY) ruby_edge->container = elmt;
+                }
                 DomNode* child = backwards ? elmt->last_child : elmt->first_child;
                 if (child) {
                     uint32_t cp = inline_text_edge_in_scope(child, backwards, mode, source,
-                        display.inner == CSS_VALUE_RUBY ? false : annotation_scope);
+                        display.inner == CSS_VALUE_RUBY ? false : annotation_scope, ruby_edge);
                     if (cp) return cp;
                 }
             } else {
@@ -1096,9 +1143,10 @@ static uint32_t inline_text_edge_in_scope(DomNode* node, bool backwards,
 }
 
 uint32_t layout_inline_text_edge_codepoint(DomNode* node, bool backwards,
-        LayoutInlineTextEdgeMode mode, DomNode** source) {
+        LayoutInlineTextEdgeMode mode, DomNode** source, LayoutRubyTextEdge* ruby_edge) {
+    if (ruby_edge) *ruby_edge = {};
     return inline_text_edge_in_scope(node, backwards, mode, source,
-        layout_ruby_annotation_content(node));
+        layout_ruby_annotation_content(node), ruby_edge);
 }
 
 uint32_t layout_adjacent_inline_codepoint(DomNode* node, bool backwards,
@@ -1165,8 +1213,15 @@ static float inline_fragment_edge_width(DomNode* node, bool start, bool at_sourc
     return width;
 }
 
+static bool line_at_explicit_wrap(LayoutContext* lycon) {
+    return lycon && lycon->line.last_space && lycon->line.last_space_kind == BRK_WBR &&
+        lycon->line.last_space_pos == lycon->line.advance_x && !layout_inline_flow_is_kept(lycon);
+}
+
 bool layout_atomic_inline_boundary_allows_soft_wrap(LayoutContext* lycon,
         DomNode* node, bool before) {
+    // a wbr at this cursor explicitly authorizes the break before the atom.
+    if (before && line_at_explicit_wrap(lycon)) return true;
     DomNode* ancestor = nullptr;
     uint32_t neighbor = layout_adjacent_inline_codepoint(node, before,
         LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE, &ancestor);
@@ -1857,8 +1912,25 @@ CssEnum get_white_space_value(DomNode* node) {
         DomElement* elem = lam::dom_require_element(current);
         bool has_specified_white_space = false;
         if (elem->specified_style) {
-            CssDeclaration* ws_decl = style_tree_get_declaration(
-                elem->specified_style, CSS_PROPERTY_WHITE_SPACE);
+            const CssPropertyCode sources[] = {CSS_PROPERTY_WHITE_SPACE, CSS_PROPERTY_WHITE_SPACE_COLLAPSE};
+            CssDeclaration* ws_decl = style_tree_get_component_declaration(
+                elem->specified_style, sources, sizeof(sources) / sizeof(*sources));
+            if (ws_decl && ws_decl->property_code == CSS_PROPERTY_WHITE_SPACE_COLLAPSE) {
+                // CSS Text 4: the collapse longhand changes space handling without
+                // resetting wrap mode. Inheritance follows the winning component.
+                const CssValue* value = ws_decl->value;
+                CssEnum collapse = value && value->type == CSS_VALUE_TYPE_KEYWORD ? value->data.keyword :
+                    css_prop_compute_cascaded_keyword(elem, CSS_PROPERTY_WHITE_SPACE_COLLAPSE, CSS_VALUE_COLLAPSE);
+                if (collapse == CSS_VALUE_INHERIT || collapse == CSS_VALUE_UNSET) {
+                    current = current->parent;
+                    continue;
+                }
+                if (collapse == CSS_VALUE_BREAK_SPACES) return CSS_VALUE_BREAK_SPACES;
+                if (collapse == CSS_VALUE_PRESERVE_BREAKS) return CSS_VALUE_PRE_LINE;
+                bool nowrap = get_text_wrap_mode_value(elem) == CSS_VALUE_NOWRAP;
+                if (collapse == CSS_VALUE_PRESERVE) return nowrap ? CSS_VALUE_PRE : CSS_VALUE_PRE_WRAP;
+                return nowrap ? CSS_VALUE_NOWRAP : CSS_VALUE_NORMAL;
+            }
             if (ws_decl && ws_decl->value && ws_decl->value->type == CSS_VALUE_TYPE_KEYWORD) {
                 has_specified_white_space = true;
                 CssEnum ws = ws_decl->value->data.keyword;
@@ -2203,7 +2275,8 @@ LineFillStatus span_has_line_filled(LayoutContext* lycon, DomNode* span,
         if (lycon->line.advance_x + *measured_width > line_right + kTextLayoutSubpixelEpsilon)
             return RDT_LINE_FILLED;
         // the first parallel opportunity ends this probe, including seams between nowrap children.
-        return sizes.has_min_content_break ? RDT_LINE_NOT_FILLED : RDT_NOT_SURE;
+        return sizes.has_min_content_break || layout_inline_boundary_allows_soft_wrap(lycon, span)
+            ? RDT_LINE_NOT_FILLED : RDT_NOT_SURE;
     }
     // lookahead reads the following inline's computed marker/font without committing flow state.
     LayoutViewScope view_scope(lycon);
@@ -2402,16 +2475,19 @@ void line_reset(LayoutContext* lycon) {
     lycon->line.has_leaders = false;
     lycon->line.max_ascender = lycon->line.max_descender =
         lycon->line.max_css_baseline_ascender = 0;
-    lycon->line.ruby_annotation_min_line_height =
-        lycon->line.ruby_annotation_over_shift = 0;
+    lycon->line.ruby_annotation_min_line_height = lycon->line.ruby_annotation_over_shift =
+        lycon->line.ruby_annotation_end_shift = 0;
     lycon->line.initial_letter_origin_advance = 0;
     lycon->line.has_initial_letter = false;
     lycon->line.has_drop_initial_letter = false;
     lycon->line.reset_space();
     lycon->line.is_line_start = true;
+    lycon->line.soft_wrap_after = 0;
     lycon->line.pending_hyphenation_break = false;
     lycon->line.start_view = NULL;
     lycon->line.inline_advances = nullptr;
+    lycon->line.ruby_base_gaps = nullptr;
+    lycon->line.anonymous_ruby_runs = nullptr;
     lycon->line.first_static_inline_position = NULL;
     lycon->line.last_static_inline_position = NULL;
     lycon->line.static_inline_alignment_offset_x = 0.0f;
@@ -2849,6 +2925,7 @@ void line_break(LayoutContext* lycon, bool forced_break) {
         }
     }
 
+    if (lycon->line.anonymous_ruby_runs) layout_ruby_align_anonymous_runs(lycon);
     line_align(lycon);
     layout_finalize_static_inline_positions(lycon);
     place_rtl_initial_letter_line(lycon);
@@ -2986,6 +3063,8 @@ void line_break(LayoutContext* lycon, bool forced_break) {
     }
 
     lycon->block.advance_y += used_line_height;
+    lycon->block.annotation_line_end = lycon->block.advance_y;
+    lycon->block.annotation_end_space = lycon->line.ruby_annotation_end_shift;
 
 
     // moving an empty line past floats preserves first-line indentation;
@@ -3051,7 +3130,9 @@ void line_break(LayoutContext* lycon, bool forced_break) {
         lycon->block.balance_wrap_owner == line_block) {
         layout_advance_text_balance_paragraph(lycon);
     }
+    uint32_t previous = lycon->block.is_line_after_forced_break ? 0 : lycon->line.prev_text_spacing_codepoint;
     line_reset(lycon);
+    lycon->line.soft_wrap_after = previous;
     if (block_font) {
         // css 2.1 §10.8.1: preserve a complete block strut for the next line.
         setup_font(lycon->ui_context, &lycon->line.line_start_font, block_font);
@@ -3353,6 +3434,10 @@ LineFillStatus text_has_line_filled(LayoutContext* lycon, DomNode* text_node,
             if (has_break_opportunity) return RDT_NOT_SURE;
             return RDT_LINE_FILLED;
         }
+        // once the first CJK unit fits, a following legal break ends the lookahead.
+        if (wrap_lines && codepoint >= 0x80 && str < text_end &&
+            layout_inline_text_boundary_break(lycon, text_node, codepoint, peek_codepoint(str, text_end), true))
+            return RDT_LINE_NOT_FILLED;
         if ((wrap_lines && codepoint == '-') ||
             (break_all && is_break_all_text_unit(codepoint) &&
             layout_text_allows_letter_break(codepoint, peek_codepoint(str, text_end),
@@ -3383,8 +3468,10 @@ LineFillStatus node_has_line_filled(LayoutContext* lycon, DomNode* node,
                 node = node->next_sibling;
                 continue;
             }
-            // starts on a new line, so it cannot contribute to filling the current line.
-            if (node->tag() == MARKUP_NAME_BR) {
+            // a wbr ends the unbroken run. Probing it as an empty span can
+            // break an already overflowing line before the opportunity itself.
+            if (node->tag() == MARKUP_NAME_BR ||
+                (node->tag() == MARKUP_NAME_WBR && !layout_inline_flow_is_kept(lycon))) {
                 lycon->line.advance_x = saved_advance_x;
                 return RDT_LINE_NOT_FILLED;
             }
@@ -3393,8 +3480,23 @@ LineFillStatus node_has_line_filled(LayoutContext* lycon, DomNode* node,
                 lycon->line.advance_x = saved_advance_x;
                 return RDT_LINE_NOT_FILLED;
             }
-            else if (outer_display == CSS_VALUE_INLINE &&
-                     !layout_intrinsic_element_is_atomic_inline(node->as_element())) {
+            bool atomic = layout_intrinsic_element_is_atomic_inline(node->as_element());
+            if (atomic && lycon->line.last_space_kind == BRK_WBR &&
+                !layout_inline_allows_soft_wrap(lycon, node->parent)) {
+                // a nonwrapping run includes the entire atomic margin box.
+                IntrinsicSizes sizes = layout_measure_intrinsic_widths(lycon, node->as_element());
+                layout_intrinsic_add_inline_margins(lycon, node->as_element(), &sizes, false);
+                lycon->line.advance_x += sizes.max_content;
+                float right = lycon->line.has_float_intrusion ? lycon->line.effective_right : lycon->line.right;
+                if (!layout_edge_at_or_before(lycon->line.advance_x, right)) {
+                    lycon->line.advance_x = saved_advance_x;
+                    return RDT_LINE_FILLED;
+                }
+                probe->trailing_collapsible_space = false;
+                node = node->next_sibling;
+                continue;
+            }
+            if (outer_display == CSS_VALUE_INLINE && !atomic) {
                 // an atomic box owns its edge-space trimming; outer lookahead must not enter its label.
                 result = span_has_line_filled(lycon, node, probe, &node_width);
             }
@@ -3403,7 +3505,10 @@ LineFillStatus node_has_line_filled(LayoutContext* lycon, DomNode* node,
             lycon->line.advance_x = saved_advance_x;
             return result;
         }
-        if (!inline_node_is_unbreakable_text(lycon, node)) {
+        // an indivisible ruby already supplied its full width. Continue through a
+        // prohibited seam (e.g. a closing mark) without probing the annotation text.
+        bool ruby = node->is_element() && layout_resolved_display(node).inner == CSS_VALUE_RUBY;
+        if (!ruby && !inline_node_is_unbreakable_text(lycon, node)) {
             lycon->line.advance_x = saved_advance_x;
             return RDT_NOT_SURE;
         }
@@ -3978,6 +4083,7 @@ static void copy_line_metrics(Target* target, const Source* source) {
     target->max_css_baseline_ascender = source->max_css_baseline_ascender;
     target->ruby_annotation_min_line_height = source->ruby_annotation_min_line_height;
     target->ruby_annotation_over_shift = source->ruby_annotation_over_shift;
+    target->ruby_annotation_end_shift = source->ruby_annotation_end_shift;
     target->initial_letter_origin_advance = source->initial_letter_origin_advance;
     target->has_initial_letter = source->has_initial_letter;
     target->has_drop_initial_letter = source->has_drop_initial_letter;
@@ -4002,6 +4108,52 @@ static void copy_line_metrics(Target* target, const Source* source) {
     target->max_top_bottom_height = source->max_top_bottom_height;
     target->max_top_height = source->max_top_height;
     target->max_bottom_height = source->max_bottom_height;
+}
+
+bool layout_wrap_leading_bidi_scopes(LayoutContext* lycon, View* pending) {
+    Linebox* line = &lycon->line;
+    if (!line->start_view || line->start_view == pending) return false;
+
+    // FT-22: closed bidi scopes contribute formatting controls before the atom.
+    // inspect only completed siblings, including those of an open inline wrapper.
+    View* start = layout_inline_fragment_root(line->start_view);
+    auto visit_prefix = [&](auto visit) {
+        for (View* item = pending; item && item->parent; item = item->parent_view()) {
+            View* parent = item->parent_view();
+            bool nested = parent->view_type == RDT_VIEW_INLINE;
+            View* first = nested ? parent->as_element()->first_child : start;
+            layout_walk_view_tree(first, visit, [](View*, int) {}, true, 0, false, item);
+            if (!nested || item == start) break;
+        }
+    };
+    bool has_controls = false;
+    visit_prefix([&](View* view, int) {
+        ViewSpan* span = lam::view_as<RDT_VIEW_INLINE>(view);
+        if (span && span->inline_line_number == lycon->block.line_number && span->blk &&
+            bidi_scope_controls(span->block()->unicode_bidi, lycon->block.direction).count) {
+            has_controls = true;
+        }
+        return span && !has_controls;
+    });
+    if (!has_controls) return false;
+    // inline-axis decorations create a real line and need the normal break path.
+    if (!line->is_line_start) return true;
+
+    layout_finalize_phantom_inline_line(lycon);
+    visit_prefix([&](View* view, int) {
+        ViewSpan* span = lam::view_as<RDT_VIEW_INLINE>(view);
+        if (span && span->inline_line_number == lycon->block.line_number) {
+            span->inline_line_number = -1;
+            span->content_height = 0.0f;
+        }
+        return span != nullptr;
+    });
+    // keep the first formatted line's indent and float band. Open inline
+    // ancestors replay their struts when the atomic box is committed.
+    LineMetricsSnapshot empty = {};
+    copy_line_metrics(line, &empty);
+    line->start_view = lam::up(pending);
+    return false;
 }
 
 static void capture_line_metrics(LineMetricsSnapshot* snapshot, const Linebox* line) {
@@ -4143,7 +4295,7 @@ static bool output_break_at_last_space(LayoutContext* lycon, DomNode* text_node,
             lycon->line.effective_right : lycon->line.right;
         if (rect->x + output_width + hyphenate_character_width > line_right + 0.001f
             && lycon->line.last_non_shy_space
-            && text_start <= lycon->line.last_non_shy_space
+            && text_start + rect->start_index <= lycon->line.last_non_shy_space
             && lycon->line.last_non_shy_space < str) {
             str = lycon->line.last_non_shy_space + 1;
             output_width = lycon->line.last_non_shy_space_pos;
@@ -4734,6 +4886,22 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
     }
     bool zwj_preceded = false;  // UAX #14: ZWJ suppresses break between adjacent characters
     bool prev_is_zwj_base = false;  // track if previous char is a ZWJ composition base
+    // a punctuation pair can span two paint fragments of the same source on
+    // one line. Only breaks in this fragment carry a width relative to its x.
+    const unsigned char* rect_start = text_start + rect->start_index;
+    auto move_fragment_to_next_line = [&]() {
+        // both glyph overflow and lookahead can move a paired opening away
+        // from its closing neighbor. Shape it again in the new line context.
+        if ((rect->opening_trim > 0.0f || line_at_explicit_wrap(lycon)) &&
+            !lycon->line.is_line_start) {
+            str = restart_text_on_next_line(lycon, text_view, rect, text_start);
+            return true;
+        }
+        line_break(lycon);
+        rect->x = lycon->line.advance_x;
+        rect->y = lycon->block.advance_y;
+        return false;
+    };
     do {
         bool source_linefeed = (str < text_end && layout_text_is_segment_break(*str));
         if (whitespace && ((source_linefeed && whitespace->linefeed == RADIANT_LINEFEED_IGNORE) ||
@@ -4974,9 +5142,20 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
                 }
                 if (glyph && trim_cjk_spacing) {
                     float base_wd = wd;
-                    wd += text_spacing_trim_halt_advance(
-                        font_box_handle(&lycon->font), codepoint, text_spacing_trim,
-                        lycon->line.is_line_start && rect->width == 0.0f);
+                    float opening_trim = 0.0f;
+                    float adjustment = text_spacing_trim_halt_advance(lycon, codepoint, text_spacing_trim,
+                        base_wd, wrap_lines, rect->width == 0.0f, &opening_trim);
+                    if (opening_trim > 0.0f) {
+                        // a fallback ink offset needs a separate paint origin.
+                        // keep earlier break candidates until this prefix fits.
+                        if (str > rect_start && (!wrap_lines || lycon->line.last_space == str - 1)) {
+                            output_text(lycon, text_view, rect, str - rect_start, rect->width);
+                            goto LAYOUT_TEXT;
+                        }
+                        if (rect->width == 0.0f) rect->opening_trim = opening_trim;
+                        else adjustment = 0.0f;
+                    }
+                    wd += adjustment;
                     wd += text_spacing_trim_adjacent_advance(
                         font_box_handle(&lycon->font), lycon->line.prev_text_spacing_codepoint,
                         codepoint, text_spacing_trim, base_wd);
@@ -5163,7 +5342,7 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
                 ? lycon->line.effective_right : lycon->line.right;
             bool has_prior_space = lycon->line.last_space &&
                 lycon->line.last_space_kind == BRK_SPACE &&
-                text_start <= lycon->line.last_space &&
+                rect_start <= lycon->line.last_space &&
                 lycon->line.last_space < next_ch;
             // CSS Text keeps an earlier ordinary-space break preferred unless
             // overflow-wrap is already permitting a break inside the word.
@@ -5230,7 +5409,7 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
             // CSS Text 3 §3 + §5.2: For break-spaces with break_all/line-break:anywhere,
             else if (((str < text_end && is_space(*str)) || codepoint == 0x3000) && white_space == CSS_VALUE_BREAK_SPACES
                      && break_all && lycon->line.last_space
-                     && text_start <= lycon->line.last_space && lycon->line.last_space < str) {
+                     && rect_start <= lycon->line.last_space && lycon->line.last_space < str) {
                 rect->width -= wd;  // undo the space width
                 str = lycon->line.last_space + 1;
                 float output_width = lycon->line.last_space_pos;
@@ -5260,7 +5439,7 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
                 // CSS Text 3 §3: For break-spaces, "a line breaking opportunity exists
                 if (white_space == CSS_VALUE_BREAK_SPACES && rect->width - wd > 0.01f) {
                     if (lycon->line.last_space
-                        && text_start <= lycon->line.last_space
+                        && rect_start <= lycon->line.last_space
                         && lycon->line.last_space < str) {
                         str = lycon->line.last_space + 1;
                         float output_width = lycon->line.last_space_pos;
@@ -5314,7 +5493,7 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
                     lycon->line.last_space == str;
                 // an overflowing first syllable still commits the boundary
                 // after its current glyph instead of advancing an empty line.
-                if (text_start <= lycon->line.last_space &&
+                if (rect_start <= lycon->line.last_space &&
                     (lycon->line.last_space < str || auto_break_after_current)) {
                     // CSS 2.1 §16.6.1: When wrapping at a collapsible space, the
                     // trailing space must be trimmed from the line box width.
@@ -5346,9 +5525,8 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
                     }
                     return;
                 }
-                else { // last_space outside the text
-                    // CSS Text 3 §5.2: overflow-wrap: break-word with last_space in
-                    if (break_word && !lycon->line.is_line_start) {
+                else { // last_space precedes this fragment
+                    if (break_word && !lycon->line.is_line_start && rect->opening_trim == 0.0f) {
                         float full_line_width = lycon->line.right - lycon->line.left;
                         if (rect->width - wd > full_line_width) {
                             commit_text_overflow_break(
@@ -5358,9 +5536,7 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
                         str = restart_text_on_next_line(lycon, text_view, rect, text_start);
                         goto LAYOUT_TEXT;
                     }
-                    line_break(lycon);
-                    rect->y = lycon->block.advance_y;
-                    rect->x = lycon->line.advance_x;
+                    if (move_fragment_to_next_line()) goto LAYOUT_TEXT;
                 }
             }
             // CSS 2.1 §9.5: "If a shortened line box is too small to contain any content,
@@ -5588,10 +5764,12 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
             record_fitting_text_break(lycon, text_node, rect, str, kind);
         }
     } while (str < text_end);
-    if (wrap_lines && lycon->line.last_space) { // need to check if line will fill up (only when wrapping)
+    // keep the first text after wbr with its nonwrapping suffix. Waiting for
+    // text lets empty boxes at the opportunity finish on the preceding line.
+    if ((wrap_lines && lycon->line.last_space) || line_at_explicit_wrap(lycon)) {
         float saved_advance_x = lycon->line.advance_x;  lycon->line.advance_x += rect->width;
         if (view_has_line_filled(lycon, text_view) == RDT_LINE_FILLED) {
-            if (text_start <= lycon->line.last_space && lycon->line.last_space < str) {
+            if (rect_start <= lycon->line.last_space && lycon->line.last_space < str) {
                 lycon->line.advance_x = saved_advance_x;
                 if (output_break_at_last_space(
                         lycon, text_node, text_view, rect, &str, text_start, text_end,
@@ -5604,8 +5782,7 @@ void layout_text(LayoutContext* lycon, DomNode *text_node) {
             }
             else { // last_space outside the text, break at start of text
                 lycon->line.advance_x = saved_advance_x;
-                line_break(lycon);
-                rect->x = lycon->line.advance_x;  rect->y = lycon->block.advance_y;
+                if (move_fragment_to_next_line()) goto LAYOUT_TEXT;
             }
         }
         else {

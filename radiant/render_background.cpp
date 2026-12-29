@@ -2299,7 +2299,9 @@ bool render_paint_text_background(PaintList* paint, UiContext* ui, DomElement* p
 }
 
 Rect render_text_inline_padding_box(const DomElement* parent, const TextRect* text_rect, float x, float y, float scale) {
-    const float* padding = parent->boundary()->padding.values;
+    const BoundaryProp* edges = view_inline_edge_style(parent);
+    if (!edges) return {x, y, text_rect->width * scale, text_rect->height * scale};
+    const float* padding = edges->padding.values;
     float top = padding[CSS_BOX_SIDE_TOP] * scale, right = padding[CSS_BOX_SIDE_RIGHT] * scale;
     float bottom = padding[CSS_BOX_SIDE_BOTTOM] * scale, left = padding[CSS_BOX_SIDE_LEFT] * scale;
     return {x - left, y - top, text_rect->width * scale + left + right, text_rect->height * scale + top + bottom};
@@ -2319,15 +2321,20 @@ bool render_paint_text_inline_box(PaintList* paint, UiContext* ui, DomElement* p
     if (!paint || !text_rect || !parent || parent->view_type != RDT_VIEW_INLINE || !parent->bound) return true;
     const BoundaryProp* source = parent->boundary();
     bool background = source->background && !background_has_text_clip(parent);
-    if (!background && !source->border) return true;
+    const BorderProp* used_border = view_inline_border(parent);
+    if (!background && !used_border) return true;
     BoundaryProp local = *source;
     // shadows and outlines belong to the element's own pass, not to its text fragments
     local.box_shadow = nullptr; local.outline = nullptr;
     if (!background) local.background = nullptr;
     BorderProp border = {};
     Rect box = render_text_inline_padding_box(parent, text_rect, x, y, 1.0f);
-    if (source->border) {
-        border = *source->border; local.border = lam::own(&border);
+    if (!view_inline_edge_style(parent)) {
+        local.padding = {};
+        local.border = nullptr;
+    }
+    if (used_border) {
+        border = *used_border; local.border = lam::own(&border);
         box = render_text_inline_border_box(box, &border, 1.0f);
     }
     if (box.width <= 0.0f || box.height <= 0.0f) return true;

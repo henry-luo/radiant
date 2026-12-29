@@ -71,11 +71,22 @@ struct CssMaskPaint {
     Rect content_box;
     RdtMatrix inverse;
     bool invertible;
+    bool fragmented;
 
     bool active() const { return bool(style); }
 };
 
-CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect, const RdtMatrix& frame);
+struct MaskFragment {
+    Rect clip;
+    CssMaskPaint paint;
+    lam::OwnArr<lam::Own<ImageSurface>> viewports;
+    size_t source;
+};
+
+CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect, const RdtMatrix& frame,
+    bool single_fragment = false);
+ImageSurface* render_css_svg_mask(UiContext* ui, DomDocument* document, const char* url,
+    Rect box, const MaskLayerOptions& options);
 
 struct BackgroundTilePlan {
     float origin_x;
@@ -3116,6 +3127,8 @@ void dl_replay_tile(DisplayList* dl, RdtVector* vec,
 // ===== retained_fields.hpp =====
 inline void radiant_retain_font_family(FontProp* font, lam::PoolPtr<char> family) {
     font->family = lam::up(family.get());
+    // a new family list supersedes the inherited UA fallback as well as the primary.
+    font->platform_fallback_family = nullptr;
 }
 
 // A built-in family name (a string literal). No GcPtr overload: retained props never
@@ -3123,10 +3136,12 @@ inline void radiant_retain_font_family(FontProp* font, lam::PoolPtr<char> family
 // literal's const here is safe.
 inline void radiant_retain_font_family(FontProp* font, lam::StaticPtr<const char> family) {
     font->family = lam::up(const_cast<char*>(family.get()));
+    font->platform_fallback_family = nullptr;
 }
 
 inline void radiant_clear_font_family(FontProp* font) {
     font->family = nullptr;
+    font->platform_fallback_family = nullptr;
 }
 
 inline void radiant_copy_font_spacing(FontProp* target, const FontProp* source, bool letter) {
@@ -3144,9 +3159,7 @@ inline void radiant_copy_font_spacing(FontProp* target, const FontProp* source, 
 
 inline void radiant_copy_font_values(FontProp* target, const FontProp* source) {
     if (!target || !source) return;
-    if (source->family) radiant_retain_font_family(
-        target, lam::PoolPtr<char>(source->family));
-    else radiant_clear_font_family(target);
+    radiant_copy_font_family(target, source);
     target->font_size = source->font_size;
     target->initial_letter_computed_font_size = source->initial_letter_computed_font_size;
     target->font_style = source->font_style;
@@ -3164,15 +3177,13 @@ inline void radiant_copy_font_values(FontProp* target, const FontProp* source) {
     target->text_underline_offset = source->text_underline_offset;
     radiant_copy_font_spacing(target, source, true);
     radiant_copy_font_spacing(target, source, false);
-    target->platform_fallback_family = source->platform_fallback_family;
 }
 
 inline void radiant_fill_missing_font_values(FontProp* target, const FontProp* source,
                                              bool preserve_zero_size) {
     if (!target || !source) return;
     if (!target->family && source->family) {
-        radiant_retain_font_family(target, lam::PoolPtr<char>(source->family));
-        target->platform_fallback_family = source->platform_fallback_family;
+        radiant_copy_font_family(target, source);
     }
     if (target->font_size <= 0.0f && !preserve_zero_size) {
         // zero is a valid authored size; only unresolved size inherits from the parent.

@@ -1,4 +1,5 @@
 #include "layout_bidi.hpp"
+#include "layout_ruby.hpp"
 #include "view.hpp"
 #include "lib/font/font.h"
 #include "tagged.hpp"
@@ -112,8 +113,9 @@ bool layout_text_run_has_uniform_rtl_order(const unsigned char* text, size_t len
 }
 
 static bool bidi_is_line_text_rect(ViewText* text, TextRect* rect, int line_number) {
-    return text && rect && rect->line_number == line_number && rect->length > 0 &&
-           text->text_data();
+    // anonymous inter-annotation space has already been positioned on its own line.
+    return text && rect && !rect->ruby_annotation_aligned && rect->line_number == line_number &&
+        rect->length > 0 && text->text_data();
 }
 
 static uint32_t bidi_marker_representative_codepoint(CssEnum direction) {
@@ -198,8 +200,11 @@ static bool bidi_span_combines_plain_text(ViewSpan* span) {
     return child && child->is_text() && !child->next_sibling && layout_text_combine_upright_applies(child);
 }
 
-static bool bidi_isolate_has_line_fragment(ViewSpan* span, int line_number) {
+static bool bidi_span_has_line_fragment(ViewSpan* span, int line_number) {
+    // an empty scope belongs only to its source line. Replaying its controls
+    // after a wrap would reanchor the aligned fragment to the next run.
     if (!span->first_child) return span->inline_line_number == line_number;
+    if (!layout_inline_span_isolate(span) || bidi_span_combines_plain_text(span)) return true;
     bool found = false;
     auto visit = [&](View* view, int) {
         if (found || layout_view_is_out_of_flow(view)) return false;
@@ -219,11 +224,41 @@ static bool bidi_isolate_has_line_fragment(ViewSpan* span, int line_number) {
     return found;
 }
 
-static void bidi_count_views(View* view, int line_number, int depth,
+static LayoutRubyBaseGap* bidi_ruby_gap_before(LayoutContext* context, View* view, DomElement* scope) {
+    if (!context->line.ruby_base_gaps || view->view_type == RDT_VIEW_NONE) return nullptr;
+    // a base gap substitutes for the excluded reading. In the reading's own
+    // bidi scope the real columns already supply that advance (CSS Ruby §3.5).
+    if (layout_ruby_annotation_node(scope)) return nullptr;
+    for (LayoutRubyBaseGap* gap = context->line.ruby_base_gaps; gap; gap = gap->next)
+        if (gap->before == view) return gap;
+    return nullptr;
+}
+
+static LayoutRubyRun* bidi_ruby_run(LayoutContext* context, DomNode* first) {
+    for (LayoutRubyRun* run = context->line.anonymous_ruby_runs; run; run = run->next)
+        if (run->first == first) return run;
+    return nullptr;
+}
+
+static void bidi_count_views(LayoutContext* lycon, View* view, int line_number, int depth,
                              CssEnum direction, BidiLineCounts* counts, DomElement* source_scope) {
+    DomNode* through = nullptr;
     auto visit = [&](View* current, int current_depth) -> bool {
-        if (layout_ruby_annotation_outside_scope(current, source_scope)) return false;
         if (counts->paragraph_ended) return false;
+        // CSS Ruby §3.5 isolates the generated ruby just like an authored container.
+        if (through) {
+            if (current == through) through = nullptr;
+            return false;
+        }
+        if (LayoutRubyRun* run = bidi_ruby_run(lycon, current)) {
+            if (current != run->last) through = run->last;
+            counts->chars++;
+            counts->has_bidi_layout_feature = true;
+            if (!counts->source_anchor) counts->source_anchor = current;
+            return false;
+        }
+        if (bidi_ruby_gap_before(lycon, current, source_scope)) counts->chars++;
+        if (layout_ruby_annotation_outside_scope(current, source_scope)) return false;
         if (bidi_ends_inline_paragraph(current)) {
             // retained block siblings delimit another anonymous inline context.
             counts->paragraph_ended = true;
@@ -289,8 +324,7 @@ static void bidi_count_views(View* view, int line_number, int depth,
         if (current->view_type == RDT_VIEW_INLINE) {
             ViewSpan* span = lam::view_require<RDT_VIEW_INLINE>(current);
             bool combines = bidi_span_combines_plain_text(span);
-            if (!combines && layout_inline_span_isolate(span) &&
-                !bidi_isolate_has_line_fragment(span,line_number)) return false;
+            if (!bidi_span_has_line_fragment(span, line_number)) return false;
             CssEnum used_direction = layout_text_used_direction(span);
             if (span->blk &&
                 (span->block()->unicode_bidi != CSS_VALUE_NORMAL ||
@@ -454,6 +488,20 @@ static void bidi_fill_views(LayoutContext* lycon, View* view, int line_number, i
                             CssEnum direction, bool use_fallback_metrics,
                             bool* paragraph_ended, DomElement* source_scope) {
     for (View* current = view; current && !*paragraph_ended; current = current->next()) {
+        if (LayoutRubyRun* run = bidi_ruby_run(lycon, current)) {
+            // the run owns the advance including both overhangs. Its first
+            // child's margins and offsets are internal to that advance.
+            BidiCharFragment* item = bidi_append_atomic_fragment(chars, char_cursor, nullptr, 0xFFFC, run->width);
+            item->atomic_view = current;
+            item->atomic_flow_x = run->start;
+            current = run->last;
+            continue;
+        }
+        if (LayoutRubyBaseGap* gap = bidi_ruby_gap_before(lycon, current, source_scope)) {
+            // the empty base is a neutral inline with an advance, but no DOM or paint owner.
+            BidiCharFragment* empty = bidi_append_atomic_fragment(chars, char_cursor, nullptr, 0xFFFC, gap->width);
+            empty->atomic_flow_x = gap->start;
+        }
         if (layout_ruby_annotation_outside_scope(current, source_scope)) continue;
         if (bidi_ends_inline_paragraph(current)) {
             *paragraph_ended = true;
@@ -535,8 +583,7 @@ static void bidi_fill_views(LayoutContext* lycon, View* view, int line_number, i
         }
         if (current->view_type == RDT_VIEW_INLINE) {
             ViewSpan* span = lam::view_require<RDT_VIEW_INLINE>(current);
-            if (!bidi_span_combines_plain_text(span) && layout_inline_span_isolate(span) &&
-                !bidi_isolate_has_line_fragment(span,line_number)) continue;
+            if (!bidi_span_has_line_fragment(span, line_number)) continue;
             BidiSpanInfo* span_info = &spans[(*span_cursor)++];
             span_info->span = lam::view_require<RDT_VIEW_INLINE>(current);
             span_info->logical_start = *char_cursor;
@@ -989,13 +1036,13 @@ static float bidi_line_origin(BidiCharFragment* chars, BidiSpanInfo* spans,
     // first source fragment. Synthesized bidi controls have no source box.
     int first = -1;
     for (int i = 0; i < char_count; i++) {
-        if (!chars[i].atomic_view && !chars[i].rect) continue;
+        if (chars[i].synthetic_control) continue;
         if (first < 0) first = i;
         if (chars[i].width > 0.0f) { first = i; break; }
     }
     if (first < 0) return 0.0f;
     const BidiCharFragment& source = chars[first];
-    float origin = source.atomic_view
+    float origin = !source.rect
         ? source.atomic_flow_x - source.atomic_margin_start - source.atomic_relative_x
         : source.rect->x;
     for (int index = 0; index < span_count; index++) {
@@ -1081,6 +1128,13 @@ static void bidi_place_visual_line(LayoutContext* lycon,
                 float atomic_shift = positioned ? 0.0f : placed_x - chars[logical].atomic_flow_x;
                 if (positioned) {
                     layout_place_bidi_static_inline(positioned, cursor, levels[logical]);
+                } else if (LayoutRubyRun* run = bidi_ruby_run(lycon, atomic_view)) {
+                    if (atomic_shift != 0.0f) {
+                        for (View* child = atomic_view; child; child = child->next()) {
+                            layout_shift_inline_fragment(child, lycon->block.line_number, atomic_shift, 0.0f);
+                            if (child == run->last) break;
+                        }
+                    }
                 } else if (atomic_view->view_type == RDT_VIEW_INLINE) {
                     // an isolate is atomic to bidi on this line, but its other line fragments stay put.
                     if (atomic_shift != 0.0f)
@@ -1286,7 +1340,7 @@ static void bidi_resolve_line(LayoutContext* lycon, View* root,
                                CssEnum root_mode,DomElement* source_scope) {
     if (!root) return;
     BidiLineCounts counts = {};
-    bidi_count_views(root, lycon->block.line_number, 0,
+    bidi_count_views(lycon, root, lycon->block.line_number, 0,
                      line_direction, &counts, source_scope);
     LayoutBidiParagraphCache* paragraphs = bidi_source_paragraphs(
         lycon,source_scope,line_direction,root_mode);
@@ -1475,17 +1529,23 @@ static void bidi_resolve_line(LayoutContext* lycon, View* root,
     bidi_scale_rect_widths(chars, rects, counts.rects, line_direction);
     bidi_update_span_visual_ranges(chars, visual_to_logical, spans, counts.spans,
                                    counts.chars);
+    // an isolate hides its atoms from the outer count, but their provisional
+    // RTL positions still need the line origin before text alignment.
+    bool has_atoms = counts.has_atomic_inline ||
+        (lycon->block.direction == CSS_VALUE_RTL && lycon->line.atomic_inline_count > 0);
     bidi_place_visual_line(lycon, chars, rects, counts.rects, spans, counts.spans,
                            visual_to_logical, counts.chars, counts.max_depth,
-                           levels, counts.has_atomic_inline && !isolated_paragraph);
+                           levels, has_atoms && !isolated_paragraph);
     bidi_publish_text_fragments(lycon, chars, rects, counts.rects, levels);
     float visual_left = FLT_MAX;
     float visual_right = -FLT_MAX;
     for (int i = 0; i < counts.chars; i++) {
         if (chars[i].width <= 0.0f) continue;
-        visual_left = min(visual_left, chars[i].visual_x);
-        visual_right = max(visual_right,
-                           chars[i].visual_x + chars[i].width);
+        // a forced break follows the advance of the atom, including signed margins.
+        float start = chars[i].visual_x - chars[i].atomic_margin_start;
+        float width = chars[i].atomic_view ? chars[i].advance_width : chars[i].width;
+        visual_left = min(visual_left, start);
+        visual_right = max(visual_right, start + width);
     }
     if (visual_left != FLT_MAX) {
         bidi_position_forced_breaks(
@@ -1511,8 +1571,7 @@ static void bidi_resolve_inline_isolates(LayoutContext* lycon, View* view) {
         if (current->view_type != RDT_VIEW_INLINE ||
             layout_view_is_out_of_flow(current)) continue;
         ViewSpan* span = lam::view_require<RDT_VIEW_INLINE>(current);
-        if (layout_inline_span_isolate(span) &&
-            !bidi_isolate_has_line_fragment(span,lycon->block.line_number)) continue;
+        if (!bidi_span_has_line_fragment(span, lycon->block.line_number)) continue;
         bidi_resolve_inline_isolates(lycon, span->first_child);
         if (!layout_inline_span_isolate(span)) continue;
         // CSS Writing Modes §2.2 gives an isolate its own bidi paragraph;
@@ -1539,7 +1598,11 @@ void layout_bidi_line(LayoutContext* lycon) {
     ViewBlock* block = lycon->block.flow_box;
     DomElement* source_scope = block ? block->as_element() : nullptr;
     for (DomNode* node = lycon->line.start_view; node && node != block; node = node->parent) {
-        if (layout_ruby_annotation_node(node)) { source_scope = node->as_element(); break; }
+        // an anonymous empty base starts at its reading's source position.
+        if (layout_ruby_annotation_node(node) && !bidi_ruby_run(lycon, node)) {
+            source_scope = node->as_element();
+            break;
+        }
     }
     bidi_resolve_line(lycon, root, lycon->line.inline_base_direction, false,
         block && block->blk ? block->block()->unicode_bidi : CSS_VALUE_NORMAL,source_scope);

@@ -7436,24 +7436,74 @@ static RdtSvgFilterProgram* svg_filter_compile(SvgInlineRenderContext* ctx, cons
     return program;
 }
 
-RdtSvgFilterProgram* render_css_svg_filter_compile(DomDocument* document, const char* url,
-    ScratchArena* scratch) {
+static SvgResourceReference svg_css_reference(DomDocument* document, const char* url,
+        ScratchArena* scratch, SvgInlineRenderContext& context, const char* base) {
     SvgPaintHostStyle* host = svg_host_style(document);
-    if (!host || !url || !scratch) return nullptr;
+    if (!host || !url || !scratch) return {};
     if (!host->animation_prepared) {
         svg_animation_prepare(document->root);
         host->animation_prepared = true;
     }
-    SvgInlineRenderContext context = {};
     context.svg_root = context.id_scope = lam::up(dom_element_backing(document->root));
     context.style_context = lam::up(&host->style);
     context.resource_scratch = lam::up(scratch);
     context.current_viewport_w = document->viewport.width;
     context.current_viewport_h = document->viewport.height;
     context.raster_scale = 1.0f;
+    context.source_path = lam::up(base);
+    return svg_resolve_reference(&context, url);
+}
+
+ImageSurface* render_css_svg_mask(UiContext* ui, DomDocument* document, const char* url,
+        Rect box, const MaskLayerOptions& options) {
+    if (!document || !document->view_tree || box.width <= 0 || box.height <= 0) return nullptr;
+    // SVG resources use the same host policy, fonts and recursion checks as an inline SVG.
+    RasterRenderContext bridge = {};
+    bridge.ui_context = lam::up(ui);
+    bridge.raster_scale = 1.0f;
+    bridge.block.clip = {0, 0, box.width, box.height};
+    // page publication can paint a mask while layout still owns the view-tree scratch scope.
+    MemContext* memory = (MemContext*)document->services.mem_ctx;
+    Arena* arena = mem_arena_create(memory, MEM_ROLE_RENDER, "render.svg.css_mask");
+    if (!arena) return nullptr;
+    mem_scratch_init(memory, &bridge.scratch, arena, MEM_ROLE_RENDER, "render.svg.css_mask");
+    RasterRenderContext* previous = g_svg_active_rdcon;
+    g_svg_active_rdcon = &bridge;
     lam::Temp<char> base(radiant_document_resource_base(document, MEM_CAT_RENDER));
-    context.source_path = lam::up(base.get());
-    SvgResourceReference reference = svg_resolve_reference(&context, url);
+    SvgInlineRenderContext context = {};
+    SvgResourceReference reference = svg_css_reference(document, url, &bridge.scratch, context, base.get());
+    ImageSurface* coverage = nullptr;
+    if (reference.element && svg_effect_resource_is(&context, &reference, "mask")) {
+        context.current_viewport_w = box.width;
+        context.current_viewport_h = box.height;
+        Bound bounds = {0, 0, box.width, box.height};
+        RdtMatrix frame = rdt_matrix_identity();
+        bool luminance = true, linear = false;
+        if (!svg_effect_coverage(&context, &reference, &bounds, &frame, &bounds, true,
+                &coverage, &luminance, &linear)) {
+            image_surface_destroy(coverage);
+            coverage = nullptr;
+        } else if (options.luminance || (!options.alpha && luminance)) {
+            // convert premultiplied luminance once, before bilinear sampling and layer composition.
+            for (int row = 0; row < coverage->height; row++) {
+                uint32_t* pixels = (uint32_t*)((uint8_t*)coverage->pixels + row * coverage->pitch);
+                for (int col = 0; col < coverage->width; col++)
+                    pixels[col] = (uint32_t)svg_mask_pixel_coverage(pixels[col], true, linear) << 24;
+            }
+        }
+    }
+    g_svg_active_rdcon = previous;
+    scratch_release(&bridge.scratch);
+    mem_arena_destroy(arena);
+    return coverage;
+}
+
+RdtSvgFilterProgram* render_css_svg_filter_compile(DomDocument* document, const char* url,
+    ScratchArena* scratch) {
+    if (!document) return nullptr;
+    lam::Temp<char> base(radiant_document_resource_base(document, MEM_CAT_RENDER));
+    SvgInlineRenderContext context = {};
+    SvgResourceReference reference = svg_css_reference(document, url, scratch, context, base.get());
     if (!reference.element || !svg_effect_resource_is(&context, &reference, "filter")) return nullptr;
     return svg_filter_compile(&context, &reference);
 }

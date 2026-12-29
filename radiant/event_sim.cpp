@@ -5458,7 +5458,7 @@ static void process_sim_event(EventSimContext* ctx, SimEvent* ev, UiContext* uic
                                                         0, false);
             DomElement* frame = frame_view && frame_view->is_element()
                 ? frame_view->as_element() : nullptr;
-            DomDocument* child = frame && frame->tag() == MARKUP_NAME_IFRAME &&
+            DomDocument* child = view_is_document_frame(frame) &&
                 frame->embed ? frame->embedp()->doc : nullptr;
             const char* actual = child && child->url ? url_get_href(child->url) : "";
             bool passed = sim_text_matches("assert_frame_url", actual, ev);

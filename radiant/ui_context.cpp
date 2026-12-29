@@ -88,7 +88,8 @@ void ui_context_init_default_fonts(UiContext* uicon) {
     if (!uicon) return;
     // isolated SVG HTML uses the same UA defaults without inheriting page font styles.
     uicon->default_font = ui_context_default_font(default_font_times_new_roman);
-    uicon->default_font.platform_fallback_family = lam::up(default_font_times);
+    // a web font can shadow the default family without covering its full repertoire.
+    uicon->default_font.platform_fallback_family = uicon->default_font.family;
     uicon->legacy_default_font = ui_context_default_font(default_font_times);
     uicon->minimum_logical_font_size = 6.0f;
     uicon->fallback_fonts = lam::up(::fallback_fonts);

@@ -2050,7 +2050,7 @@ void css_animation_finish(AnimationInstance* anim) {
                 "animationend", "animationName",
                 state->keyframes ? state->keyframes->name : "", elapsed);
         // expired effects must restore the cascade even if their last sample changed geometry.
-        if (state->element && state->element->doc)
+        if (!anim->view_driven && state->element && state->element->doc)
             doc_state_request_reflow(state->element->doc->state);
         log_debug("css-anim: animation '%s' finished for element %p",
                   state->keyframes ? state->keyframes->name : "?", state->element);
@@ -2082,6 +2082,46 @@ static void css_animation_restore_underlying_transform(CssAnimState* state) {
     }
 }
 
+static void css_animation_restore_underlying_paint(CssAnimState* state) {
+    if (state->image_applied && state->element && state->element->bound && state->element->bound->background &&
+        state->element->bound->background->image == state->sampled_image) {
+        CssAnimatedProp* underlying = find_underlying_prop(state, CSS_PROPERTY_BACKGROUND_IMAGE);
+        if (underlying) {
+            ViewTree* tree = state->element->doc ? state->element->doc->view_tree.get() : nullptr;
+            state->element->bound->background->image = underlying->value.image
+                ? pool_strdup(tree ? tree->prop_pool.get() : state->pool, underlying->value.image) : nullptr;
+        }
+    }
+    FilterProp* filter = state->element ? state->element->filter_prop() : nullptr;
+    if (state->filter_applied && filter && filter->functions_borrowed &&
+        filter->functions.get() == state->sampled_filter.get()) {
+        ViewTree* tree = state->element->doc ? state->element->doc->view_tree.get() : nullptr;
+        filter->functions = lam::own(radiant::clone_filter_list(tree ? tree->prop_pool.get() : state->pool, state->underlying_filter));
+        filter->functions_borrowed = false;
+    }
+    state->image_applied = state->filter_applied = false;
+}
+
+static void css_animation_clear_view_sample(AnimationInstance* anim) {
+    CssAnimState* state = (CssAnimState*)anim->state;
+    if (!state || !state->element) return;
+    // scrolling can leave either end of the active interval without a restyle.
+    css_animation_restore_underlying_paint(state);
+    state->presentation_sample_count = 0;
+    if (dom_element_is_svg(state->element)) dom_svg_invalidate_presentation(state->element);
+    css_animation_restore_underlying_transform(state);
+    for (int i = 0; i < state->underlying_count; i++) {
+        CssAnimatedProp& value = state->underlying[i];
+        if (!value.custom_name && value.value_type != ANIM_VAL_TRANSFORM &&
+            value.value_type != ANIM_VAL_IMAGE && value.value_type != ANIM_VAL_FILTER)
+            anim->layout_changed |= apply_animated_value(state->element, &value);
+    }
+    if (dom_element_clear_animation_custom_properties(state->element, state)) {
+        dom_invalidate_layout_subtree(state->element);
+        anim->layout_changed = true;
+    }
+}
+
 static void css_animation_cancel(AnimationInstance* anim) {
     CssAnimState* state = (CssAnimState*)anim->state;
     if (!state) return;
@@ -2105,22 +2145,7 @@ static void css_animation_cancel(AnimationInstance* anim) {
         radiant_event_host_css_event(state->ui_context, state->element,
             "animationcancel", "animationName", state->keyframes->name, elapsed);
     }
-    if (state->image_applied && state->element && state->element->bound && state->element->bound->background &&
-        state->element->bound->background->image == state->sampled_image) {
-        CssAnimatedProp* underlying = find_underlying_prop(state, CSS_PROPERTY_BACKGROUND_IMAGE);
-        if (underlying) {
-            ViewTree* tree = state->element->doc ? state->element->doc->view_tree.get() : nullptr;
-            state->element->bound->background->image = underlying->value.image
-                ? pool_strdup(tree ? tree->prop_pool.get() : state->pool, underlying->value.image) : nullptr;
-        }
-    }
-    FilterProp* filter = state->element ? state->element->filter_prop() : nullptr;
-    if (state->filter_applied && filter && filter->functions_borrowed &&
-        filter->functions.get() == state->sampled_filter.get()) {
-        ViewTree* tree = state->element->doc ? state->element->doc->view_tree.get() : nullptr;
-        filter->functions = lam::own(radiant::clone_filter_list(tree ? tree->prop_pool.get() : state->pool, state->underlying_filter));
-        filter->functions_borrowed = false;
-    }
+    css_animation_restore_underlying_paint(state);
     radiant::destroy_filter_list(state->pool, state->sampled_filter); state->sampled_filter = nullptr;
     radiant::destroy_filter_list(state->pool, state->underlying_filter); state->underlying_filter = nullptr;
     for (int i = 0; i < state->underlying_count; i++) {
@@ -2251,6 +2276,7 @@ AnimationInstance* css_animation_create(AnimationScheduler* scheduler,
     timing_function_assign(scheduler->pool, &inst->timing, &anim_prop->timing);
     inst->tick = css_animation_tick;
     inst->on_finish = css_animation_finish;
+    inst->on_clear_sample = css_animation_clear_view_sample;
     inst->on_cancel = css_animation_cancel;
 
     // set bounds from element's layout (absolute coordinates for dirty-region marking)
@@ -2741,6 +2767,154 @@ bool css_motion_sample_existing(DomElement* element, LayoutContext* lycon) {
     return sampled;
 }
 
+struct TimelineList {
+    CssPropertyCode property;
+    const CssValue* value;
+
+    CssViewTimelineParts at(int index) const {
+        CssViewTimelineParts parts = {};
+        if (value) css_view_timeline_parts(property, css_value_comma_at(value, index), &parts);
+        return parts;
+    }
+};
+
+static TimelineList timeline_list(Pool* pool, DomElement* element, CssPropertyCode property) {
+    CssPropertyCode sources[] = {property, CSS_PROPERTY_ALL, CSS_PROPERTY_ANIMATION, CSS_PROPERTY_ANIMATION_RANGE};
+    size_t count = 2;
+    if (property == CSS_PROPERTY_VIEW_TIMELINE_NAME || property == CSS_PROPERTY_VIEW_TIMELINE_AXIS)
+        sources[count++] = CSS_PROPERTY_VIEW_TIMELINE;
+    else if (property == CSS_PROPERTY_ANIMATION_TIMELINE) count = 3;
+    else if (property == CSS_PROPERTY_ANIMATION_RANGE_START || property == CSS_PROPERTY_ANIMATION_RANGE_END) count = 4;
+    for (; element; element = dom_parent_element(element)) {
+        CssDeclaration* declaration = style_tree_get_component_declaration(element->specified_style, sources, count);
+        if (!declaration) break;
+        const CssValue* value = css_resolve_element_var_value(pool, element, declaration->value);
+        if (css_value_keyword_equals(value, CSS_VALUE_INHERIT)) continue;
+        // the animation shorthand resets the timeline and both attachment ranges.
+        CssPropertyCode id = declaration->property_code;
+        if (id == CSS_PROPERTY_ALL || id == CSS_PROPERTY_ANIMATION || !value ||
+            css_value_is_global_keyword(value) || !css_property_validate_value(id, value)) break;
+        return {id, value};
+    }
+    return {};
+}
+
+static float view_timeline_offset(LayoutContext* layout, DomElement* owner, const CssValue* value,
+        float extent, float fallback) {
+    if (!value) return fallback;
+    if (value->type == CSS_VALUE_TYPE_PERCENTAGE) return extent * value->data.percentage.value / 100.0f;
+    return layout_scroll_spacing_used(layout, owner, {0, 0, lam::up(value)}, extent, true);
+}
+
+static void css_animation_bind_view(CssAnimState* state, LayoutContext* layout) {
+    state->timeline_scroller = {};
+    MotionScratchPool scratch;
+    if (!scratch.pool) return;
+    DomElement* element = state->element;
+    const char* name = timeline_list(scratch.pool, element, CSS_PROPERTY_ANIMATION_TIMELINE).at(state->list_index).name;
+    if (!name || name[0] != '-') return;
+    DomElement* subject = element;
+    int match = -1;
+    for (; subject; subject = dom_parent_element(subject)) {
+        TimelineList names = timeline_list(scratch.pool, subject, CSS_PROPERTY_VIEW_TIMELINE_NAME);
+        for (int i = css_value_comma_count(names.value) - 1; i >= 0; i--) {
+            const char* candidate = names.at(i).name;
+            if (candidate && strcmp(candidate, name) == 0) { match = i; break; }
+        }
+        if (match >= 0) break;
+    }
+    if (!subject || !subject->view_type || !element->doc->view_tree->root) return;
+    DomElement* root = lam::dom_require_element(element->doc->view_tree->root);
+    DomElement* scroller = layout_nearest_scroll_container(subject, root);
+    bool viewport = !scroller;
+    if (viewport) scroller = root;
+    ViewBlock* block = lam::view_as_block(scroller);
+    if (!block || !block->scroller || !block->scroll()->pane) return;
+    const char* axis = timeline_list(scratch.pool, subject, CSS_PROPERTY_VIEW_TIMELINE_AXIS).at(match).axis;
+    bool vertical = layout_block_inline_axis_is_vertical(block);
+    bool horizontal = axis && str_ieq_cstr(axis, "x") ? true : axis && str_ieq_cstr(axis, "y") ? false :
+        axis && str_ieq_cstr(axis, "inline") ? !vertical : vertical;
+    LayoutAxis dimension = horizontal ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y;
+    bool reverse = !layout_logical_start_is_physical_start(block, dimension);
+    ScrollPane* pane = block->scroll()->pane;
+    if (horizontal ? pane->h_max_scroll <= pane->h_min_scroll : pane->v_max_scroll <= pane->v_min_scroll) return;
+    const BoundaryProp* boundary = block->boundary();
+    float port = viewport ? (horizontal ? layout->ui_context->viewport_width : layout->ui_context->viewport_height)
+        : layout_axis_size(block, dimension) - layout_axis_border_start(boundary ? boundary->border : nullptr, dimension)
+            - layout_axis_border_end(boundary, dimension);
+    float extent = horizontal ? subject->width : subject->height;
+    float start = layout_scroll_document_coord(subject, horizontal) - layout_scrollport_start(scroller, horizontal);
+    if (reverse) start = port - start - extent;
+    CssViewTimelineParts insets = timeline_list(scratch.pool, subject, CSS_PROPERTY_VIEW_TIMELINE_INSET).at(match);
+    float inset[2] = {};
+    for (unsigned i = 0; i < 2; i++) {
+        bool far = (i != 0) != reverse;
+        CssBoxSide side = horizontal ? (far ? CSS_BOX_SIDE_RIGHT : CSS_BOX_SIDE_LEFT)
+                                     : (far ? CSS_BOX_SIDE_BOTTOM : CSS_BOX_SIDE_TOP);
+        float padding = layout_scroll_spacing_used(layout, scroller, block->scroll()->snap_style().scroll_padding[side], port);
+        inset[i] = view_timeline_offset(layout, subject, insets.offset[i], port, padding);
+    }
+    // containment switches which edges cross first when the subject is larger than the scrollport.
+    float cover_start = start - port + inset[1], cover_end = start + extent - inset[0];
+    float leading = start - inset[0], trailing = start + extent - port + inset[1];
+    float contain_start = fminf(leading, trailing), contain_end = fmaxf(leading, trailing);
+    for (unsigned i = 0; i < 2; i++) {
+        CssViewTimelineParts part = timeline_list(scratch.pool, element, i ? CSS_PROPERTY_ANIMATION_RANGE_END :
+            CSS_PROPERTY_ANIMATION_RANGE_START).at(state->list_index);
+        float low = cover_start, high = cover_end;
+        switch (part.range[i]) {
+            case CSS_VIEW_CONTAIN: low = contain_start; high = contain_end; break;
+            case CSS_VIEW_ENTRY: high = contain_start; break;
+            case CSS_VIEW_EXIT: low = contain_end; break;
+            case CSS_VIEW_ENTRY_CROSSING: high = leading; break;
+            case CSS_VIEW_EXIT_CROSSING: low = trailing; break;
+            default: break;
+        }
+        float point = low + view_timeline_offset(layout, element, part.offset[i], high - low, i ? high - low : 0);
+        if (i) state->range_end = point;
+        else state->range_start = point;
+    }
+    state->timeline_scroller = dom_node_ref(scroller);
+    state->timeline_horizontal = horizontal;
+    state->timeline_reversed = reverse;
+}
+
+bool css_animation_update_view_timelines(DomDocument* document, LayoutContext* layout) {
+    AnimationScheduler* scheduler = document && document->state ? document->state->animation_scheduler : nullptr;
+    if (!scheduler || document->disable_css_animations) return false;
+    bool changed = false, clock_driven = false;
+    for (AnimationInstance* anim = scheduler->first; anim; anim = anim->next) {
+        if (anim->scheduler_removed) continue;
+        if (!anim->view_driven) { clock_driven = true; continue; }
+        if (!anim->state) continue;
+        CssAnimState* state = (CssAnimState*)anim->state;
+        if (layout) css_animation_bind_view(state, layout);
+        DomNode* source = dom_node_ref_validate(document, state->timeline_scroller);
+        ViewBlock* block = source ? lam::view_as_block(source) : nullptr;
+        float progress = NAN;
+        if (block && block->scroller && block->scroll()->pane) {
+            float x = 0, y = 0;
+            scroll_state_get_position_for_view(document->state, block, block->scroll()->pane, &x, &y, nullptr, nullptr);
+            float position = (state->timeline_horizontal ? x : y) * (state->timeline_reversed ? -1 : 1);
+            float range = state->range_end - state->range_start;
+            progress = range ? (position - state->range_start) / range : position >= state->range_end ? 1 : 0;
+        }
+        if (anim->play_state == ANIM_PLAY_PAUSED && isfinite(anim->view_progress)) progress = anim->view_progress;
+        changed |= layout || (progress != anim->view_progress && (isfinite(progress) || isfinite(anim->view_progress)));
+        anim->view_progress = progress;
+    }
+    if (!changed) return false;
+    // a scroll-linked effect has no wall-clock deadline. Keep independent clock work intact.
+    if (!clock_driven) scheduler->has_active_animations = false;
+    bool pending = scheduler->needs_layout;
+    scheduler->needs_layout = false;
+    animation_scheduler_tick(scheduler, scheduler->current_time, nullptr, true, nullptr, false, true);
+    bool reflow = scheduler->needs_layout;
+    scheduler->needs_layout = pending;
+    if (!layout && reflow) doc_state_request_reflow(document->state);
+    return reflow;
+}
+
 void css_animation_resolve(DomElement* element, LayoutContext* lycon) {
     if (!element || !lycon || !lycon->ui_context) return;
     if (lycon->css_query_probe ||
@@ -2790,6 +2964,7 @@ void css_animation_resolve(DomElement* element, LayoutContext* lycon) {
         {CSS_VALUE_BACKWARDS, ANIM_FILL_BACKWARDS}, {CSS_VALUE_BOTH, ANIM_FILL_BOTH}
     };
     double now = scheduler->current_time;
+    TimelineList timelines = timeline_list(scratch.pool, element, CSS_PROPERTY_ANIMATION_TIMELINE);
     // matching from the end preserves playback when repeated names are reordered.
     for (int index = count - 1; index >= 0; index--) {
         const char* name = css_animation_name(css_animation_list_item(values[0], index));
@@ -2859,6 +3034,11 @@ void css_animation_resolve(DomElement* element, LayoutContext* lycon) {
         }
         if (!instance || !instance->state) continue;
         CssAnimState* sample = (CssAnimState*)instance->state;
+        const char* timeline = timelines.at(index).name;
+        bool view_driven = timeline && !str_ieq_cstr(timeline, "auto");
+        if (!instance->view_driven || !view_driven) instance->view_progress = NAN;
+        instance->view_driven = view_driven;
+        sample->list_index = index;
         sample->matched = true;
         sample->ui_context = lycon->ui_context;
         sample->keyframes = keyframes;

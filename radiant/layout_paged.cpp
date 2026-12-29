@@ -5832,9 +5832,17 @@ bool paged_flow_pass_settle(LayoutContext* lycon) {
 
 // ----- publication: slicing the flow into the edition -----
 
+struct PagedMaskSlice {
+    size_t index;
+    LayoutViewNode* node;
+    Rect area;
+    PagedMaskSlice* next;
+};
+
 struct PagedParentMap {       // the enclosing box's fragments per fragmentainer
     size_t first, count;
     LayoutViewNode** nodes;
+    PagedMaskSlice* lines;
 };
 
 static PaintList* paged_publish_paint(PagedFlowState* state) {
@@ -5884,7 +5892,22 @@ static TypesetStatus paged_publish_box_paint(PagedFlowState* state, LayoutViewNo
     return status;
 }
 
-static LayoutViewNode* paged_publish_parent(PagedFlowState* state, const PagedParentMap* parents, size_t index) {
+static LayoutViewNode* paged_publish_parent(PagedFlowState* state, const PagedParentMap* parents, size_t index,
+        const RdtLogicalRect* child = nullptr) {
+    // descendants of a masked inline must paint inside the line fragment that owns their ink.
+    if (parents && parents->lines) {
+        LayoutViewNode* best = nullptr;
+        float distance = FLT_MAX;
+        for (PagedMaskSlice* line = parents->lines; line; line = line->next) {
+            if (line->index != index) continue;
+            const RdtLogicalRect& rect = line->node->rect;
+            float delta = !child ? 0.0f : state->vertical_root
+                ? (rect.x - child->x) + (rect.width - child->width) * 0.5f
+                : (rect.y - child->y) + (rect.height - child->height) * 0.5f;
+            if (fabsf(delta) < distance) { best = line->node; distance = fabsf(delta); }
+        }
+        if (best) return best;
+    }
     if (parents && index >= parents->first && index < parents->first + parents->count && parents->nodes[index - parents->first])
         return parents->nodes[index - parents->first];
     const PagedFragmentainer& fragmentainer = state->fragmentainers[index];
@@ -6188,7 +6211,7 @@ static TypesetStatus paged_publish_text(PagedFlowState* state, ViewText* text, f
         int start, length;
         // line-end suppression changes paint, while the fragment still owns those source bytes.
         text_rect_source_range(rect, &start, &length);
-        LayoutViewNode* node = paged_publish_append(state, paged_publish_parent(state, parents, index), text,
+        LayoutViewNode* node = paged_publish_append(state, paged_publish_parent(state, parents, index, &local), text,
             local, (size_t)start, (size_t)(length > 0 ? length : 0));
         if (!node) return TYPESET_OUT_OF_MEMORY;
         TypesetStatus status = paged_publish_glyph_run(state, node, text, rect, font, color,
@@ -6292,6 +6315,46 @@ static TypesetStatus paged_publish_marker(PagedFlowState* state, ViewSpan* marke
 static TypesetStatus paged_publish_block(PagedFlowState* state, ViewBlock* block, float origin_x, float origin_y,
         const PagedParentMap* parents, bool root);
 
+static SecondaryViewVisitor paged_native_visitor(PaintList* paint, bool pdf = false);
+static bool paged_visit_node(LayoutViewNode* node, const SecondaryViewVisitor* visitor);
+
+static TypesetStatus paged_publish_mask(PagedFlowState* state, ViewBlock* source,
+        LayoutViewNode* node, Rect area, size_t index) {
+    if (!node || node->rect.width <= 0 || node->rect.height <= 0) return TYPESET_OK;
+    PagedPaintResources resources(state);
+    PaintEffectGroup group = {};
+    group.bounds = {node->rect.x, node->rect.y, node->rect.x + node->rect.width, node->rect.y + node->rect.height};
+    group.opacity = source->in_line && source->inl()->opacity >= 0 ? source->inl()->opacity : 1.0f;
+    group.mask = render_prepare_css_mask(resources.ui, source, area, rdt_matrix_identity(), true);
+    // D5.5.1: the live gradient, URL handles and style belong to the layout workspace.
+    // flatten after all descendants publish, while the edition can still borrow that workspace.
+    PaintList capture;
+    paint_begin_effect_group(&capture, &group);
+    SecondaryViewVisitor visitor = paged_native_visitor(&capture);
+    LayoutViewNode local = *node;
+    local.paint_transform = nullptr;
+    if (!paged_visit_node(&local, &visitor)) return TYPESET_OUT_OF_MEMORY;
+    paint_end_effect_group(&capture);
+    const ViewPageBox* page = state->fragmentainers[index].page;
+    const RdtLogicalRect& viewport = page ? page->node.rect : state->tree->model->root->rect;
+    PaintList* retained = paged_publish_paint(state);
+    if (!retained) return TYPESET_OUT_OF_MEMORY;
+    ImageSurface* image = nullptr;
+    Rect placement = {};
+    if (!render_paint_snapshot(&capture, group.bounds, viewport.width, viewport.height,
+            state->tree->model->environment.device_scale, &image, &placement))
+        return paged_flow_fail(state, TYPESET_UNPLACEABLE, source, "cannot capture a masked fragment");
+    if (image) {
+        paint_draw_image_resource(retained, image, placement.x, placement.y, placement.width,
+            placement.height, 255, nullptr, image_surface_destroy);
+        if (retained->empty()) return TYPESET_OUT_OF_MEMORY;
+    }
+    node->paint_before = lam::up((const PaintList*)retained);
+    node->paint_before_pdf = nullptr;
+    node->flattened_paint = true;
+    return TYPESET_OK;
+}
+
 struct PagedInlinePaint {
     PagedFlowState* state;
     ViewSpan* span;
@@ -6299,6 +6362,7 @@ struct PagedInlinePaint {
     const PagedParentMap* parents;
     TypesetStatus status;
     bool paint;
+    PagedMaskSlice* lines;
 };
 
 static bool paged_publish_inline_fragment(void* context, RdtLogicalRect rect, bool first, bool last, float offset, float extent) {
@@ -6312,7 +6376,7 @@ static bool paged_publish_inline_fragment(void* context, RdtLogicalRect rect, bo
     PagedFormatSlice* format = paged_format_slice(state, paged_flow_parent_block(input->span), index);
     rect.x += translation.x + input->x + (format ? format->x_delta : 0.0f);
     rect.y += translation.y + input->y;
-    LayoutViewNode* node = paged_publish_append(state, paged_publish_parent(state, input->parents, index), input->span, rect);
+    LayoutViewNode* node = paged_publish_append(state, paged_publish_parent(state, input->parents, index, &rect), input->span, rect);
     if (!node) { input->status = TYPESET_OUT_OF_MEMORY; return false; }
     node->first_fragment = first; node->last_fragment = last; node->paint_box = input->paint;
     if (!input->paint) return true;
@@ -6324,6 +6388,12 @@ static bool paged_publish_inline_fragment(void* context, RdtLogicalRect rect, bo
     if (boundary.border) boundary.border = lam::own(&border);
     Rect clip = {rect.x, rect.y, rect.width, rect.height};
     Rect complete = clone ? clip : Rect{rect.x - offset, rect.y, extent, rect.height};
+    if (boundary.mask && boundary.mask->active()) {
+        auto* line = (PagedMaskSlice*)pool_alloc(state->composition->pool, sizeof(PagedMaskSlice));
+        if (!line) { input->status = TYPESET_OUT_OF_MEMORY; return false; }
+        *line = {index, node, complete, input->lines};
+        input->lines = line;
+    }
     input->status = paged_publish_box_paint(state, node, lam::unsafe_view_block_api_span(input->span),
         &boundary, complete, clone ? nullptr : &clip);
     return input->status == TYPESET_OK;
@@ -6398,7 +6468,12 @@ static TypesetStatus paged_publish_children(PagedFlowState* state, ViewElement* 
             if (span->bound) publish(true);
             // empty inlines retain insertion positions independently of any zero-width decoration paint.
             if (status == TYPESET_OK && span->width == 0.0f && layout_span_children_have_no_line_content(span)) publish(false);
-            if (status == TYPESET_OK) status = paged_publish_children(state, lam::view_require_element(child), origin_x, origin_y, parents);
+            PagedParentMap scope = parents ? *parents : PagedParentMap{};
+            if (input.lines) scope.lines = input.lines;
+            if (status == TYPESET_OK) status = paged_publish_children(state, span, origin_x, origin_y, &scope);
+            for (PagedMaskSlice* line = input.lines; line && status == TYPESET_OK; line = line->next)
+                status = paged_publish_mask(state, lam::unsafe_view_block_api_span(span),
+                    line->node, line->area, line->index);
             if (target) state->open_target_count--;
         }
         if (status != TYPESET_OK) return status;
@@ -6780,8 +6855,6 @@ static TypesetStatus paged_publish_box(PagedFlowState* state, ViewBlock* block, 
     TypesetStatus status = TYPESET_OK;
     for (size_t index = first; status == TYPESET_OK && index <= last; index++) {
         const PagedFragmentainer& fragmentainer = state->fragmentainers[index];
-        LayoutViewNode* parent = root ? (fragmentainer.page ? &fragmentainer.page->node : state->tree->model->root.get())
-            : paged_publish_parent(state, parents, index);
         paged_publish_slice(state, block, index, last, top, bottom, record, ends, &slice_top, &slice_bottom);
         // the root and body hold the runs (plan §4.2): each fragment takes its run's width
         float width = state->vertical_root ? block->height : block->width;
@@ -6800,6 +6873,8 @@ static TypesetStatus paged_publish_box(PagedFlowState* state, ViewBlock* block, 
         float page_left = left + (format ? format->x_delta : 0.0f);
         if (format) width = format->width;
         RdtLogicalRect rect = paged_publish_rect(state, fragmentainer, page_left, slice_top, width, slice_bottom);
+        LayoutViewNode* parent = root ? (fragmentainer.page ? &fragmentainer.page->node : state->tree->model->root.get())
+            : paged_publish_parent(state, parents, index, &rect);
         if (!root) paged_publish_parent_window(state, block, parent, index, first, last, &rect);
         if (block->view_type == RDT_VIEW_TABLE_CELL) {
             status = paged_publish_cell_layers(state, parent, rect, block);
@@ -6883,6 +6958,20 @@ static TypesetStatus paged_publish_box(PagedFlowState* state, ViewBlock* block, 
     if (status == TYPESET_OK && block->view_type == RDT_VIEW_TABLE_ROW)
         status = paged_publish_missing_cells(state, block, mine);
     if (table && status == TYPESET_OK) status = paged_publish_children(state, block, physical_left, physical_top, &mine, PAGED_CHILD_AFTER);
+    if (block->bound && block->boundary()->mask && block->boundary()->mask->active()) {
+        bool clone = block->blk && block->block()->rare().box_decoration_break == CSS_VALUE_CLONE;
+        for (size_t index = first; index <= last && status == TYPESET_OK; index++) {
+            LayoutViewNode* node = mine.nodes[index - first];
+            const RdtLogicalRect& r = node->rect;
+            Rect area = {r.x, r.y, r.width, r.height};
+            if (!clone && first != last) {
+                RdtLogicalPoint delta = paged_publish_translation(state, state->fragmentainers[index]);
+                if (state->vertical_root) { area.x = delta.x + physical_left; area.width = block->width; }
+                else { area.y = delta.y + physical_top; area.height = block->height; }
+            }
+            status = paged_publish_mask(state, block, node, area, index);
+        }
+    }
     state->publish_grid = saved_grid;
     if (grid_nodes.nodes) pool_free(pool, grid_nodes.nodes);
     pool_free(pool, mine.nodes);
@@ -8232,7 +8321,7 @@ static bool paged_native_fragment(void* context, const LayoutViewNode* node, boo
     }
     return true;
 }
-static SecondaryViewVisitor paged_native_visitor(PaintList* paint, bool pdf = false) {
+static SecondaryViewVisitor paged_native_visitor(PaintList* paint, bool pdf) {
     return {paint, paged_native_fragment, paged_native_boundary, paged_native_fill, paged_native_clip,
         paged_native_glyph, paged_native_image, paged_native_paint, pdf};
 }
@@ -8245,6 +8334,10 @@ static bool paged_visit_node(LayoutViewNode* node, const SecondaryViewVisitor* v
     if (node->table_range && node->table_range->missing) return true;
     if (visitor->fragment && !visitor->fragment(visitor->context, node, true)) return false;
     const PaintList* before = visitor->pdf && node->paint_before_pdf ? node->paint_before_pdf.get() : node->paint_before.get();
+    if (node->flattened_paint) {
+        if (!visitor->paint || !visitor->paint(visitor->context, before)) return false;
+        return !visitor->fragment || visitor->fragment(visitor->context, node, false);
+    }
     if (!node->hidden && before) {
         if (!visitor->paint || !visitor->paint(visitor->context, before)) return false;
     } else if (!node->hidden && node->paint_box && node->computed_boundary) {
