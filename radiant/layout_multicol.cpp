@@ -277,6 +277,7 @@ struct MulticolGridRowData {
 static float multicol_group_target_height(ViewBlock* block, float balanced_height, float group_total_height);
 static bool multicol_is_scroll_container(ViewBlock* block);
 static bool multicol_has_definite_ancestor_fragmentainer(ViewBlock* block);
+struct MulticolLineSlice;
 static bool multicol_reflow_mixed_direct_flow(
     LayoutContext* lycon,
     ViewBlock* block,
@@ -287,6 +288,7 @@ static bool multicol_reflow_mixed_direct_flow(
     float content_start_y,
     float* out_height,
     int* out_used_columns,
+    const MulticolLineSlice* slice = nullptr,
     float target_height_override = -1.0f,
     int initial_fragment_index = 0,
     float initial_fragment_offset = 0.0f,
@@ -440,12 +442,6 @@ static float multicol_text_box_trim_fragmented_flow_height(
     int fragment_count,
     float initial_fragment_offset
 );
-
-// Forward declarations for layout functions
-void layout_flow_node(LayoutContext* lycon, DomNode* node);
-void line_break(LayoutContext* lycon);
-void finalize_block_flow(LayoutContext* lycon, ViewBlock* block, CssEnum outer_display);
-void prescan_and_layout_floats(LayoutContext* lycon, DomNode* first_child, ViewBlock* block);
 
 static float multicol_content_box_limit(ViewBlock* block, LayoutAxis axis,
                                         bool allow_column_height) {
@@ -2595,7 +2591,8 @@ static bool multicol_has_only_non_multicol_flow_children(ViewBlock* parent) {
          child = child->next()) {
         if (!child->view_type) continue;
         ViewBlock* child_block = lam::view_as_block(child);
-        if (!child_block) return false;
+        // anonymous inline runs do not create nested column sets.
+        if (!child_block) continue;
         if (layout_block_is_out_of_flow_positioned(child_block)) continue;
         if (child_block->multicol_prop() &&
             is_multicol_container(child_block)) {
@@ -3091,26 +3088,6 @@ static bool multicol_can_reflow_mixed_atomic_flow(ViewBlock* block) {
             layout_intrinsic_element_is_atomic_inline(leaf->as_element());
     }, true);
     return has_block && has_atomic;
-}
-
-static bool multicol_should_reflow_mixed_direct_flow(ViewBlock* block) {
-    if (multicol_can_reflow_mixed_atomic_flow(block)) return true;
-    if (!multicol_has_mixed_direct_flow(block)) return false;
-    int block_count = 0;
-    for (View* child = block->first_placed_child(); child; child = child->next()) {
-        ViewBlock* child_block = lam::view_as_block(child);
-        if (!child_block || layout_block_is_out_of_flow_positioned(child_block) ||
-            child_block->view_type != RDT_VIEW_BLOCK ||
-            !layout_view_is_block_flow_box(child_block)) {
-            continue;
-        }
-        block_count++;
-        if (multicol_has_mixed_direct_flow(child_block)) return true;
-    }
-    // css fragmentation: a single simple block plus an empty inline break is
-    // handled by ordinary block fragmentation; mixed reflow starts at a
-    // genuine block sequence or a nested mixed-flow boundary.
-    return block_count > 1;
 }
 
 static void multicol_collect_inline_float_geometry(
@@ -4643,7 +4620,7 @@ static int multicol_project_fragmented_descendants(
         if (multicol_reflow_mixed_direct_flow(
                 lycon, child, column_count, column_width, column_gap,
                 mixed_origin_x, 0.0f, &mixed_height, &mixed_columns,
-                fragment_height, start_fragment, start_offset, false,
+                nullptr, fragment_height, start_fragment, start_offset, false,
                 &mixed_last_fragment, &mixed_end_offset)) {
             // css fragmentation: a mixed direct flow consumes its line and
             // block children in source order before descendant projection.
@@ -7583,32 +7560,37 @@ static void multicol_distribute_flow_group(
             container->multicol_prop()->column_height_is_specified &&
             target_height <= 0.0f;
         bool child_is_multicol = child->multicol_prop() && is_multicol_container(child);
-        bool child_is_contained_monolithic =
-            multicol_is_contained_monolithic(child);
-        bool orthogonal_monolithic =
-            layout_inline_box_is_orthogonal_to_parent(child) &&
-            !info.can_fragment;
+        // CSS Break §4.1 allows breaks between lines. A single line with
+        // no intervening decoration has no internal break even on overflow.
+        bool vertical = multicol_has_vertical_inline_axis(container);
+        LayoutAxis axis = vertical ? LAYOUT_AXIS_X : LAYOUT_AXIS_Y;
+        int line_count = 0;
+        float line_advance = 0.0f;
+        bool single_line = crosses_fragment && !info.can_fragment && !child_is_multicol &&
+            !layout_axis_has_given_size(child, vertical) &&
+            layout_axis_decoration_start(child->bound, axis) == 0.0f &&
+            layout_axis_decoration_end(child->bound, axis) == 0.0f &&
+            !multicol_has_in_flow_block_child(child, false) &&
+            multicol_inline_line_metrics(child, &line_count, &line_advance, nullptr) && line_count == 1;
+        bool contained = multicol_is_contained_monolithic(child);
+        // CSS Writing Modes §7.3.4 also keeps an orthogonal line whole.
+        bool keep_whole = single_line || contained ||
+            (layout_inline_box_is_orthogonal_to_parent(child) && !info.can_fragment);
         bool nested_auto_multicol = child_is_multicol &&
             child->multicol_prop()->fill == COLUMN_FILL_AUTO &&
             container->multicol_prop()->fill == COLUMN_FILL_BALANCE &&
             multicol_is_nested_in_balancing_context(child);
-        // css writing modes §7.3.4: an orthogonal line box has no internal
-        // break opportunity, so its content-based block size must stay whole.
-        bool zero_height_monolithic = zero_height_fragmentainer &&
-            !parallel_flow && multicol_is_contained_monolithic(child);
+        bool zero_height_monolithic = zero_height_fragmentainer && !parallel_flow && contained;
+        auto needs_fragmentation = [&]() {
+            if (zero_height_fragmentainer) return false;
+            if (parallel_flow) return info.content_height > target_height + 0.5f;
+            if (info.can_fragment && crosses_fragment) return true;
+            if (keep_whole || flow_height <= target_height) return false;
+            return !child_is_multicol || nested_auto_multicol ||
+                multicol_should_fragment_monolithic_child(container, child, flow_height, target_height);
+        };
         bool can_fragment = !parallel_flow && info.can_fragment && crosses_fragment;
-        bool should_fragment_monolithic = !child_is_contained_monolithic &&
-            !orthogonal_monolithic &&
-            multicol_should_fragment_monolithic_child(
-                container, child, parallel_flow ? info.content_height : flow_height,
-                target_height);
-        bool should_fragment = parallel_flow
-            ? (!zero_height_fragmentainer && info.content_height > target_height + 0.5f)
-            : (!zero_height_fragmentainer &&
-               (can_fragment || should_fragment_monolithic ||
-               (flow_height > target_height && !orthogonal_monolithic &&
-                 (!child_is_multicol || nested_auto_multicol) &&
-                 !child_is_contained_monolithic)));
+        bool should_fragment = needs_fragmentation();
         bool can_break_before_item = can_fragment ||
             (fragment_monolithic_before_break && should_fragment);
         // css-break: an avoid constraint keeps the item in this fragmentainer;
@@ -7626,15 +7608,13 @@ static void multicol_distribute_flow_group(
         bool nested_multicol_break_before =
             child_is_multicol &&
             child->multicol_prop()->fill == COLUMN_FILL_BALANCE &&
-            should_fragment_monolithic &&
+            !keep_whole && multicol_should_fragment_monolithic_child(
+                container, child, parallel_flow ? info.content_height : flow_height, target_height) &&
             cursor->has_item_in_fragment && cursor->block_offset > 0.0f &&
             cursor->block_offset + flow_height > target_height + 0.5f &&
             can_advance_fragment;
         if (can_fragment && cursor->block_offset > 0.0f && can_advance_fragment) {
-            int orphans = container->blk && container->block()->rare().orphans > 0
-                ? container->block()->rare().orphans : 2;
-            int line_count = 0;
-            float line_advance = 0.0f;
+            int orphans = LayoutFragmentLineLimits(container).orphans;
             if (multicol_inline_line_metrics(
                     child, &line_count, &line_advance, nullptr) &&
                 line_count >= orphans) {
@@ -7712,17 +7692,7 @@ static void multicol_distribute_flow_group(
                 : max(cursor->pending_margin_after, info.margin_before);
             flow_height = margin_before + info.content_height;
             crosses_fragment = cursor->block_offset + flow_height > target_height + 0.5f;
-            can_fragment = info.can_fragment && crosses_fragment;
-            should_fragment_monolithic = !child_is_contained_monolithic &&
-                !orthogonal_monolithic &&
-                multicol_should_fragment_monolithic_child(
-                    container, child, parallel_flow ? info.content_height : flow_height,
-                    target_height);
-            should_fragment = !zero_height_fragmentainer &&
-                (can_fragment || should_fragment_monolithic ||
-                 (flow_height > target_height &&
-                  (!child_is_multicol || nested_auto_multicol) &&
-                  !child_is_contained_monolithic));
+            should_fragment = needs_fragmentation();
         }
 
         multicol_cursor_advance_block(cursor, margin_before);
@@ -8770,6 +8740,117 @@ struct MulticolMixedFlowItem {
     float line_advance;
 };
 
+// keep the completed line and parallel annotations together when
+// separating them from either sliced edge (CSS Break §§4.1, 5.4).
+struct MulticolLineSlice {
+    float start, end, inline_offset, borrowed_end;
+    LayoutChildLine line;
+    float restored_margin;
+
+    bool has_start_gap() const { return line.start_leading + restored_margin > line.borrowed_start; }
+    float continued_line() const { return line.extent + line.borrowed_start - borrowed_end; }
+    float borrowed_margin() const {
+        return max(0.0f, line.borrowed_start - layout_axis_padding_start(line.owner->bound, LAYOUT_AXIS_Y));
+    }
+
+    float prepare_balance(float prefix, float suffix, float* before, float* content) const {
+        *content += restored_margin;
+        float whole = *content + (prefix > 0.0f ? 0.0f : *before);
+        if (!has_start_gap()) return whole;
+        float opening = prefix + *before + start;
+        float unbroken = line.extent + restored_margin;
+        // a first line can break away from its padding. With no closing
+        // decoration the line itself sets the minimum for balancing.
+        if (end == 0.0f && opening <= unbroken) return unbroken;
+        float continuation = continued_line() + end;
+        float through_line = opening + unbroken;
+        if (through_line <= continuation ||
+                (prefix > 0.0f && start > 0.0f && opening > continuation)) return whole;
+        // count the opening separately when the line must break away to
+        // share a column with following text. Otherwise the whole box moves.
+        if (prefix == 0.0f || through_line > continuation + suffix) {
+            float separable = max(0.0f, *content - continuation);
+            *before += separable;
+            *content -= separable;
+        }
+        return continuation;
+    }
+};
+
+static bool multicol_collect_line_slice(ViewBlock* block, const MulticolFlowItem& item,
+                                        const LayoutLineBoxScope& source, MulticolLineSlice* slice) {
+    ViewBlock* child = item.block;
+    if (source.failed || source.child_lines != 1 || source.first_child_line.owner != child ||
+        source.lines.empty() || item.spans_all || item.parallel_flow || item.can_fragment ||
+        item.break_before_column || item.break_after_column || item.break_before_avoid ||
+        item.break_after_avoid || multicol_avoids_inside_column_break(child) ||
+        multicol_is_contained_monolithic(child) || multicol_has_in_flow_block_child(child, false) ||
+        layout_block_inline_axis_is_vertical(child) || layout_axis_has_given_size(child, false) ||
+        (child->blk && (child->block()->rare().box_decoration_break == CSS_VALUE_CLONE ||
+                        child->block()->rare().text_box_trim)) ||
+        !multicol_allows_overflow_columns(block)) return false;
+    float start = layout_axis_decoration_start(child->bound, LAYOUT_AXIS_Y);
+    float end = layout_axis_decoration_end(child->bound, LAYOUT_AXIS_Y);
+    float borrowed_end = source.first_child_line.extent + start + end - child->height;
+    if (borrowed_end < -0.5f ||
+        borrowed_end > layout_axis_padding_end(child->bound, LAYOUT_AXIS_Y) + 0.5f) return false;
+    *slice = {start, end, item.inline_offset, max(0.0f, borrowed_end), source.first_child_line, 0.0f};
+    // a balanced column measures the line independently of external margins
+    // that may be discarded at the next break. Padding stays with the box.
+    if (block->multicol_prop()->fill == COLUMN_FILL_BALANCE)
+        slice->restored_margin = slice->borrowed_margin();
+    // a class C break can leave a painted opening even without a border or padding.
+    return start + end > 0.0f || slice->line.start_leading > 0.0f;
+}
+
+static int multicol_place_line_slice(const MulticolLineSlice& slice, float pitch,
+                                     float target, float offset, float* end_offset) {
+    ViewBlock* child = slice.line.owner;
+    float width = child->width;
+    // test the entire line before sharing the last reading with end padding.
+    float restore = offset == 0.0f ? slice.borrowed_margin() : slice.restored_margin;
+    float line_end = offset + restore + slice.start + slice.line.extent;
+    bool opening = slice.start > 0.0f || (offset > 0.0f && slice.line.start_leading > 0.0f);
+    bool split_start = opening && line_end > target + 0.5f;
+    line_end = split_start ? slice.continued_line() : line_end - slice.borrowed_end;
+    bool split_end = slice.end > 0.0f && line_end + slice.end > target + 0.5f;
+    *end_offset = (split_end ? 0.0f : line_end) + slice.end;
+    multicol_clear_layout_fragments(child);
+    if (!split_start && !split_end) {
+        child->y += offset;
+        if (restore > 0.0f) {
+            layout_shift_inline_descendants(child, 0.0f, restore);
+            child->height += restore;
+            child->content_height += restore;
+        }
+        return 1;
+    }
+
+    DomElement* elem = child->as_element();
+    Pool* pool = multicol_layout_fragment_pool(elem);
+    LayoutFragmentBox* first = nullptr;
+    LayoutFragmentBox* last = nullptr;
+    int count = 0;
+    float height = 0.0f;
+    auto append = [&](float top, float bottom) {
+        multicol_append_layout_fragment(pool, elem, &first, &last, count, count, 0,
+            count * pitch, top, width, bottom - top);
+        height = max(height, bottom);
+        count++;
+    };
+    // the content box fills the remaining space before the line, while
+    // closing padding and border travel together after the last line.
+    if (split_start) append(offset, max(target, offset + slice.start));
+    float shift = split_start ? slice.line.borrowed_start - slice.start : offset + restore;
+    layout_shift_inline_descendants(child, count * pitch, shift);
+    append(split_start ? 0.0f : offset, split_end ? line_end : *end_offset);
+    if (split_end) append(0.0f, slice.end);
+    elem->set_layout_fragment_list(first);
+    child->width = width + (count - 1) * pitch;
+    child->height = height;
+    return count;
+}
+
 static void multicol_realign_inline_for_fragmented_float(
     ViewBlock* block,
     float float_x,
@@ -8915,6 +8996,7 @@ static bool multicol_reflow_mixed_direct_flow(
     float content_start_y,
     float* out_height,
     int* out_used_columns,
+    const MulticolLineSlice* slice,
     float target_height_override,
     int initial_fragment_index,
     float initial_fragment_offset,
@@ -9091,7 +9173,8 @@ static bool multicol_reflow_mixed_direct_flow(
     if (collection_ok && !append_inline_item(pending_inline_start)) {
         collection_ok = false;
     }
-    if (!collection_ok || !has_inline_flow || block_count < 1 || item_count <= block_count) {
+    if (!collection_ok || !has_inline_flow || block_count < 1 || item_count <= block_count ||
+        (slice && block_count != 1)) {
         return false;
     }
 
@@ -9101,21 +9184,28 @@ static bool multicol_reflow_mixed_direct_flow(
         return false;
     }
     float total_height = 0.0f;
+    float slice_floor = 0.0f;
     for (int i = 0; i < item_count; i++) {
         balance_scratch.heights[i] = items[i].flow.height;
         balance_scratch.content_heights[i] = items[i].flow.content_height;
         balance_scratch.margin_before[i] = items[i].flow.margin_before;
+        if (slice && !items[i].inline_flow) {
+            float suffix = i + 1 < item_count ? items[i].flow.margin_after + items[i + 1].flow.height : 0.0f;
+            slice_floor = slice->prepare_balance(total_height, suffix,
+                &balance_scratch.margin_before[i], &balance_scratch.content_heights[i]);
+            balance_scratch.heights[i] += slice->restored_margin;
+        }
+        balance_scratch.break_before[i] = items[i].flow.break_before_column;
         balance_scratch.margin_after[i] = items[i].flow.margin_after;
         balance_scratch.line_advances[i] = items[i].flow.line_advance;
         balance_scratch.can_fragment[i] = items[i].flow.can_fragment;
-        balance_scratch.break_before[i] = items[i].flow.break_before_column;
         balance_scratch.break_after[i] = items[i].flow.break_after_column;
-        total_height += items[i].flow.height;
+        total_height += balance_scratch.heights[i];
     }
     float target_height = target_height_override > 0.0f
         ? target_height_override
         : multicol_group_target_height(
-            block, ceilf(total_height / column_count), total_height);
+            block, max(slice_floor, ceilf(total_height / column_count)), total_height);
     if (target_height_override <= 0.0f) {
         target_height = multicol_balanced_target_search(
             block, balance_scratch.heights, balance_scratch.can_fragment,
@@ -9144,18 +9234,19 @@ static bool multicol_reflow_mixed_direct_flow(
     bool previous_item_inline_flow = false;
     float previous_inline_advance = 0.0f;
 
+    bool overflow_columns = !normalize_inline_origin && multicol_allows_overflow_columns(block);
+    auto fragment_row = [&]() -> int {
+        return overflow_columns ? 0 : fragment_index / column_count;
+    };
     auto advance_fragment = [&]() {
-        float fragment_end = (float)(fragment_index / column_count) *
+        float fragment_end = (float)fragment_row() *
             (target_height + row_gap) + fragment_used;
         if (fragment_end > max_height) max_height = fragment_end;
         fragment_index++;
         fragment_used = 0.0f;
     };
     auto fragment_column = [&]() -> int {
-        return fragment_index % column_count;
-    };
-    auto fragment_row = [&]() -> int {
-        return fragment_index / column_count;
+        return overflow_columns ? fragment_index : fragment_index % column_count;
     };
 
     for (int i = 0; i < item_count; i++) {
@@ -9237,6 +9328,27 @@ static bool multicol_reflow_mixed_direct_flow(
         } else {
             float item_height = item.flow.height;
             ViewBlock* child_block = item.flow.block;
+            if (slice) {
+                float offset = fragment_used + item.flow.margin_before;
+                float start = offset + slice->start;
+                bool keep_opening = slice->has_start_gap() && offset < target_height && start <= target_height &&
+                    start + slice->line.extent + slice->restored_margin > target_height + 0.5f;
+                if (fragment_used > 0.0f &&
+                    offset + child_block->height + slice->restored_margin > target_height + 0.5f &&
+                    !keep_opening) {
+                    // CSS Break §5.2 discards a margin adjoining an unforced break.
+                    advance_fragment();
+                    offset = 0.0f;
+                }
+                child_block->x = column_group_origin_x + fragment_column() * pitch + slice->inline_offset;
+                child_block->y = content_start_y;
+                fragment_index += multicol_place_line_slice(*slice, pitch, target_height,
+                    offset, &fragment_used) - 1;
+                max_height = max(max_height, child_block->height);
+                fragment_used += item.flow.margin_after;
+                used_columns = max(used_columns, fragment_column() + 1);
+                continue;
+            }
             if (item.flow.parallel_flow) {
                 float original_float_x = child_block->x;
                 int float_fragment = fragment_index;
@@ -9304,7 +9416,7 @@ static bool multicol_reflow_mixed_direct_flow(
                 bool child_reflowed = multicol_reflow_mixed_direct_flow(
                     lycon, child_block, column_count, column_width, column_gap,
                     0.0f, 0.0f, &child_height,
-                    &child_used_columns, target_height, child_start_fragment,
+                    &child_used_columns, nullptr, target_height, child_start_fragment,
                     child_start_offset, true, &child_last_fragment,
                     &child_end_offset);
                 if (child_reflowed) {
@@ -9478,7 +9590,7 @@ static bool multicol_reflow_mixed_direct_flow(
         }
         if (item_column + 1 > used_columns) used_columns = item_column + 1;
     }
-    float final_end = (float)(fragment_index / column_count) *
+    float final_end = (float)fragment_row() *
         (target_height + row_gap) + fragment_used;
     if (final_end > max_height) max_height = final_end;
 
@@ -9619,12 +9731,16 @@ static float multicol_project_mixed_direct_inline_content(
     float start_offset = first_line_box_y - start_fragment * target_height;
     if (start_offset < 0.0f) start_offset = 0.0f;
 
-    int orphans = block->blk && block->block()->rare().orphans > 0 ? block->block()->rare().orphans : 2;
-    int widows = block->blk && block->block()->rare().widows > 0 ? block->block()->rare().widows : 2;
+    const auto [orphans, widows] = LayoutFragmentLineLimits(block);
     int first_fragment_fit = multicol_lines_that_fit_fragment(
         target_height - start_offset, line_advance, visual_height, normal_line_offset);
     bool broke_before_run = false;
-    if (start_offset > 0.0f && line_count >= orphans && first_fragment_fit < orphans) {
+    // the fit helper permits one oversized line in an empty column. A column
+    // already occupied by a preceding block must first offer a break.
+    bool first_line_overflows = normalize_to_flow_start &&
+        start_offset + normal_line_offset + visual_height > target_height + 0.5f;
+    if (start_offset > 0.0f && (first_line_overflows ||
+            (line_count >= orphans && first_fragment_fit < orphans))) {
         start_fragment++;
         start_offset = 0.0f;
         broke_before_run = true;
@@ -10265,6 +10381,7 @@ static float multicol_balanced_target_search(
     }
     if (upper < lower) upper = lower;
 
+    const LayoutFragmentLineLimits limits(block);
     float best = upper;
     for (int step = 0; step < 12; step++) {
         // rounding below a fractional minimum creates a spurious continuation.
@@ -10276,9 +10393,7 @@ static float multicol_balanced_target_search(
             item_heights, item_can_fragment, break_before, break_after, item_count,
             column_count, mid,
             item_content_heights, item_margin_before, item_margin_after,
-            item_line_advances,
-            block->blk && block->block()->rare().orphans > 0
-                ? block->block()->rare().orphans : 2);
+            item_line_advances, limits.orphans);
         if (fragments <= column_count) {
             best = mid;
             upper = mid;
@@ -11603,8 +11718,8 @@ void layout_multicol_content(LayoutContext* lycon, ViewBlock* block) {
         bool overflow_columns = completed_lines && multicol_allows_overflow_columns(block);
         float row_gap = multicol_row_gap(block);
         if (row_gap < 0.0f) row_gap = 0.0f;
-        int orphans = block->blk && block->block()->rare().orphans > 0 ? block->block()->rare().orphans : 2;
-        int widows = block->blk && block->block()->rare().widows > 0 ? block->block()->rare().widows : 2;
+        const LayoutFragmentLineLimits limits(block);
+        int orphans = limits.orphans, widows = limits.widows;
         auto can_fit_orphans = [&](int first, float available) {
             if (!completed_lines) return true;
             int last = min(first + orphans, line_count) - 1;
@@ -11846,7 +11961,17 @@ void layout_multicol_content(LayoutContext* lycon, ViewBlock* block) {
         return;
     }
 
-    int i = 0;
+    bool has_text_box_trim = block->blk && block->block()->rare().text_box_trim;
+    float mixed_direct_height = 0.0f;
+    int mixed_direct_columns = 0;
+    // the block-only pass would replace the original line and edge geometry
+    // before the preceding anonymous line has consumed its space.
+    MulticolLineSlice slice{};
+    bool sliced = block_count == 1 && !vertical_writing && !has_text_box_trim &&
+        multicol_collect_line_slice(block, blocks[0], source_lines, &slice) &&
+        multicol_reflow_mixed_direct_flow(lycon, block, column_count, column_width, gap,
+            column_group_origin_x, content_start_y, &mixed_direct_height, &mixed_direct_columns, &slice);
+    int i = sliced ? block_count : 0;
     while (i < block_count) {
         // --- Spanner: place at full width ---
         if (blocks[i].spans_all) {
@@ -12209,18 +12334,23 @@ void layout_multicol_content(LayoutContext* lycon, ViewBlock* block) {
         max_column_height += trailing_br_extent;
     }
 
-    bool has_text_box_trim = block->blk && block->block()->rare().text_box_trim;
     bool has_leading_block_inline_run =
         multicol_has_block_before_inline_run(block) && !has_text_box_trim;
-    float mixed_direct_height = 0.0f;
-    int mixed_direct_columns = 0;
-    bool handled_mixed_direct_flow = !has_text_box_trim &&
-        multicol_should_reflow_mixed_direct_flow(block) &&
+    // CSS 2.2 §9.2.1.1: a single block can separate two anonymous blocks.
+    // The one-sided placement paths cannot put a block between inline runs.
+    ViewBlock* only_block = block_count == 1 ? blocks[0].block.get() : nullptr;
+    bool between_runs = only_block && only_block->parent == block && has_leading_block_inline_run &&
+        !layout_view_is_out_of_flow(only_block) &&
+        multicol_has_visible_inline_content(block->first_placed_child(), false, only_block);
+    bool mixed_blocks = block_count > 1 || (only_block && multicol_has_mixed_direct_flow(only_block));
+    bool handled_mixed_direct_flow = sliced || (!has_text_box_trim &&
+        (mixed_inline_flow || between_runs || (mixed_blocks && multicol_has_mixed_direct_flow(block))) &&
         multicol_reflow_mixed_direct_flow(
             lycon, block, column_count, column_width, gap,
             column_group_origin_x, content_start_y,
-            &mixed_direct_height, &mixed_direct_columns);
+            &mixed_direct_height, &mixed_direct_columns));
     if (handled_mixed_direct_flow) {
+        if (between_runs && !sliced) only_block->x += blocks[0].inline_offset;
         // css 2.1 §9.2.1.1: direct inline runs form anonymous blocks around
         // each block child before multicol balancing distributes the sequence.
         max_column_height = mixed_direct_height;
@@ -12238,10 +12368,17 @@ void layout_multicol_content(LayoutContext* lycon, ViewBlock* block) {
         }
         float mixed_inline_target = multicol_group_target_height(
             block, ceilf(mixed_flow_total / column_count), mixed_flow_total);
+        // an unsplit block advances through its trailing margin. Its overflow
+        // alone cannot create a continuation in the next column.
+        float inline_start = has_leading_block_inline_run ? max_column_height : -1.0f;
+        if (has_leading_block_inline_run && only_block && !blocks[0].can_fragment &&
+                !blocks[0].parallel_flow && only_block->layout_fragments_count() <= 1) {
+            inline_start = min(max(inline_start, blocks[0].height), mixed_inline_target);
+        }
         DirectInlineFlowEnd direct_inline_flow;
         float mixed_inline_height = multicol_project_mixed_direct_inline_content(
             block, column_count, column_width, gap, mixed_inline_target, &direct_inline_flow,
-            has_leading_block_inline_run ? max_column_height : -1.0f);
+            inline_start);
         if (mixed_inline_height > max_column_height) {
             max_column_height = mixed_inline_height;
         }

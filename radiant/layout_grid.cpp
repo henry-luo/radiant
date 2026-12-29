@@ -14,6 +14,8 @@ extern "C" {
 }
 // Forward declarations
 void expand_auto_repeat_tracks(GridContainerLayout* grid_layout);
+static void cleanup_grid_container(LayoutContext* lycon);
+static int collect_grid_items(GridContainerLayout* grid_layout, ViewBlock* container, ViewBlock*** items);
 
 char* grid_scratch_strdup(ScratchArena* scratch, const char* source) {
     if (!scratch || !source) return NULL;
@@ -78,6 +80,7 @@ static GridTrackList* grid_scratch_clone_track_list(ScratchArena* scratch,
     }
 
     copy->track_count = source->track_count;
+    copy->subgrid = source->subgrid;
     copy->is_repeat = source->is_repeat;
     copy->repeat_count = source->repeat_count;
     for (int i = 0; i < source->track_count; i++) {
@@ -131,7 +134,7 @@ void layout_grid_resolve_container_size(GridContainerLayout* grid) {
 }
 
 // Initialize grid container layout state
-void init_grid_container(LayoutContext* lycon, ViewBlock* container) {
+static void init_grid_container(LayoutContext* lycon, ViewBlock* container) {
     if (!lycon || !container) return;
 
     ScratchMark mark = scratch_mark(&lycon->scratch);
@@ -201,21 +204,6 @@ void init_grid_container(LayoutContext* lycon, ViewBlock* container) {
         cleanup_grid_container(lycon);
         return;
     }
-    // Immediate children bound the pass-local grid item array; scratch arrays are
-    // released by the container mark instead of individual heap frees.
-    int item_capacity = layout_count_flattened_item_nodes(container, true);
-    grid->allocated_items = item_capacity;
-    if (item_capacity > 0) {
-        grid->grid_items = lam::own_arr((ViewBlock**)scratch_calloc(&lycon->scratch,
-            (size_t)item_capacity * sizeof(ViewBlock*)));
-        if (!grid->grid_items) {
-            log_error("layout_grid: unable to allocate %d grid item slots for %s",
-                      item_capacity, container->source_loc());
-            cleanup_grid_container(lycon);
-            return;
-        }
-    }
-
     int line_capacity = 8 + grid->area_count * 4;
     if (grid->grid_template_columns) line_capacity += grid->grid_template_columns->line_names.count;
     if (grid->grid_template_rows) line_capacity += grid->grid_template_rows->line_names.count;
@@ -231,7 +219,7 @@ void init_grid_container(LayoutContext* lycon, ViewBlock* container) {
 
 }
 // Cleanup grid container resources
-void cleanup_grid_container(LayoutContext* lycon) {
+static void cleanup_grid_container(LayoutContext* lycon) {
     if (!lycon || !lycon->grid_container) return;
     GridContainerLayout* grid = lycon->grid_container;
 
@@ -242,10 +230,54 @@ void cleanup_grid_container(LayoutContext* lycon) {
     scratch_restore(&lycon->scratch, mark);
 }
 
+static bool grid_share_parent_rows(GridContainerLayout* grid, GridContainerLayout* parent) {
+    ViewBlock* item = grid->container;
+    if (!grid_item_shares_rows(parent, item)) return true;
+    GridItemProp* placement = grid_item_prop(item);
+    if (!placement || !parent->computed_rows) return true;
+    int start = placement->computed_grid_row_start - 1;
+    int end = placement->computed_grid_row_end - 1;
+    if (start < 0 || end <= start || end > parent->computed_row_count) return true;
+    // an intrinsic probe can enter a descendant before its immediate parent has a grid pass.
+    int index = 0;
+    while (index < parent->item_count && parent->grid_items[index] != item) index++;
+    if (index == parent->item_count) return true;
+    grid->shared_rows = true;
+    if (!grid->row_gap_specified) grid->row_gap = parent->row_gap;
+    GridTrackList* rows = grid->grid_template_rows;
+    ScratchArena* scratch = &grid->lycon->scratch;
+    int count = end - start;
+    rows->track_count = rows->allocated_tracks = count;
+    rows->tracks = lam::own_arr((GridTrackSize**)scratch_calloc(scratch, sizeof(GridTrackSize*) * (size_t)count));
+    if (!rows->tracks) return false;
+    for (int i = 0; i < parent->line_name_count; i++) {
+        const GridLineName& line = parent->line_names[i];
+        if (line.is_row && line.line_number > start && line.line_number <= end + 1)
+            add_grid_line_name(grid, line.name, line.line_number - start, true);
+    }
+    // placement needs the span even during the parent's intrinsic pass. Only the
+    // final pass has used track sizes, with child gutters centered on parent gutters.
+    if (!parent->rows_final) return true;
+    GridRowInsets insets = grid_shared_row_insets(grid, parent);
+    for (int i = 0; i < count; i++) {
+        GridTrackSize* size = (GridTrackSize*)scratch_calloc(scratch, sizeof(GridTrackSize));
+        if (!size) return false;
+        float parent_size = (*parent->computed_rows)[start + i].base_size;
+        size->type = GRID_TRACK_SIZE_LENGTH;
+        size->value = fmaxf(0.0f, parent_size - insets.sum(i == 0, i + 1 == count));
+        rows->tracks[i] = size;
+    }
+    return true;
+}
+
 GridLayoutScope::GridLayoutScope(LayoutContext* l, ViewBlock* container)
     : lycon(l), saved(l ? l->grid_container : NULL), container(container), active(l != NULL) {
     if (lycon && container) {
+        // allocation failure must not present the saved parent as the new pass.
+        lycon->grid_container = nullptr;
         init_grid_container(lycon, container);
+        if (lycon->grid_container && !grid_share_parent_rows(lycon->grid_container, saved))
+            cleanup_grid_container(lycon);
     }
 }
 
@@ -447,6 +479,20 @@ void layout_grid_container(LayoutContext* lycon, ViewBlock* container, bool intr
             grid_layout->implicit_row_count = prev_implicit_rows;
         }
     }
+    if (grid_layout->shared_rows) {
+        // subgrids cannot grow implicit tracks. Placement is clamped to the shared span.
+        int count = grid_layout->grid_template_rows->track_count;
+        int offset = grid_layout->negative_implicit_row_count;
+        for (int i = 0; i < item_count; i++) {
+            GridItemProp* gi = grid_item_prop(items[i]);
+            if (!gi) continue;
+            gi->computed_grid_row_start = min(count, max(1, gi->computed_grid_row_start - offset));
+            gi->computed_grid_row_end = min(count + 1, max(gi->computed_grid_row_start + 1,
+                gi->computed_grid_row_end - offset));
+        }
+        grid_layout->computed_row_count = grid_layout->explicit_row_count = count;
+        grid_layout->negative_implicit_row_count = grid_layout->implicit_row_count = 0;
+    }
     // Phase 5.6: CSS Grid §11.7.1 — Adjust orthogonal flow items' width contributions.
     // For grid items with a vertical writing mode, the physical min-content width
     // (block size) depends on the available inline size (physical height from row tracks).
@@ -529,8 +575,8 @@ void layout_grid_container(LayoutContext* lycon, ViewBlock* container, bool intr
                         CssEnum text_transform = CSS_VALUE_NONE;
                         CssEnum font_variant = CSS_VALUE_NONE;
                         if (child->parent && child->parent->is_element()) {
-                            text_transform = get_element_text_transform(
-                                child->parent->as_element());
+                            text_transform = layout_text_transform(
+                                child->parent->as_element(), TextTransformSource::Declarations);
                             font_variant = get_element_font_variant(
                                 child->parent->as_element());
                         }
@@ -607,34 +653,16 @@ void layout_grid_container(LayoutContext* lycon, ViewBlock* container, bool intr
     // The multipass flow calls layout_final_grid_content() after this function returns
 
 }
-// collect flattened element and text nodes that can become grid items.
-int collect_grid_item_nodes(LayoutContext* lycon, ViewBlock* container,
-                            DomNode** nodes, int capacity, bool initialize_contents) {
-    LayoutFlattenedItemPolicy policy = {};
-    policy.initialize_contents = initialize_contents;
-    policy.include_text = layout_collect_flattened_text_item;
-    return layout_collect_flattened_item_nodes(
-        lycon, container, nodes, capacity, &policy);
-}
-
 // Collect grid items from the flattened container children.
-int collect_grid_items(GridContainerLayout* grid_layout, ViewBlock* container, ViewBlock*** items) {
+static int collect_grid_items(GridContainerLayout* grid_layout, ViewBlock* container, ViewBlock*** items) {
     // validate before diagnostics; this helper is also called by empty-grid paths.
     if (!container || !items || !grid_layout) return 0;
 
-    int node_capacity = grid_layout->allocated_items > 0
-        ? grid_layout->allocated_items : 0;
-    // collection builds anonymous items, so its buffer shares the grid pass's
-    // lifetime instead of unwinding live item allocations in a nested scope.
-    DomNode** nodes = node_capacity > 0
-        ? (DomNode**)scratch_calloc(&grid_layout->lycon->scratch,
-            sizeof(DomNode*) * (size_t)node_capacity) : nullptr;
-    int node_count = nodes
-        ? collect_grid_item_nodes(grid_layout->lycon, container, nodes, node_capacity, false) : 0;
     int count = 0;
     ViewBlock* text_item = nullptr;
-    for (int node_index = 0; node_index < node_count; node_index++) {
-        DomNode* child_node = nodes[node_index];
+    const LayoutFlattenedItems& projected = grid_layout->projected_items;
+    for (int node_index = 0; node_index < projected.count; node_index++) {
+        DomNode* child_node = projected.nodes[node_index];
         ViewBlock* child = nullptr;
         if (child_node->is_text()) {
             // CSS Grid §6: a flattened child text sequence is one auto-placed item.
@@ -664,12 +692,6 @@ int collect_grid_items(GridContainerLayout* grid_layout, ViewBlock* container, V
             child = lam::view_require_block(child_node);
             if (layout_block_is_skipped_container_item(child)) continue;
         }
-        // the flattened counter is an upper bound, including text-run fragments.
-        if (count >= grid_layout->allocated_items || !grid_layout->grid_items) {
-            *items = nullptr;
-            grid_layout->item_count = 0;
-            return 0;
-        }
         grid_layout->grid_items[count++] = child;
         GridItemProp* child_gi = grid_item_prop(child);
         bool has_explicit_placement = child_gi && (
@@ -698,36 +720,11 @@ int collect_grid_items(GridContainerLayout* grid_layout, ViewBlock* container, V
     }
 
     grid_layout->item_count = count;
-    grid_layout->source_items = lam::own_arr((ViewBlock**)scratch_alloc(&grid_layout->lycon->scratch,
-        sizeof(ViewBlock*) * (size_t)count));
-    if (!grid_layout->source_items) {
-        log_error("counter order: cannot retain flattened grid item order");
+    if (!grid_layout->order.sort(grid_layout->lycon, grid_layout->grid_items.get(), count)) {
         *items = nullptr;
         grid_layout->item_count = 0;
         return 0;
     }
-    memcpy(grid_layout->source_items.get(), grid_layout->grid_items.get(), sizeof(ViewBlock*) * (size_t)count);
-    // Sort items by CSS order property (stable sort - preserve DOM order for equal orders)
-    // CSS Grid spec: items are placed in order-modified document order
-    if (count > 1) {
-        // Simple insertion sort (stable, good for small arrays)
-        for (int i = 1; i < count; i++) {
-            ViewBlock* key = grid_layout->grid_items[i];
-            int key_order = layout_item_order(key);
-            int j = i - 1;
-            while (j >= 0) {
-                int j_order = layout_item_order(grid_layout->grid_items[j]);
-                if (j_order > key_order) {
-                    grid_layout->grid_items[j + 1] = grid_layout->grid_items[j];
-                    j--;
-                } else {
-                    break;
-                }
-            }
-            grid_layout->grid_items[j + 1] = key;
-        }
-    }
-
     *items = grid_layout->grid_items;
     return count;
 }

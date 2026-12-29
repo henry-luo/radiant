@@ -197,6 +197,16 @@ bool text_get_grapheme_cluster(const unsigned char* start, const unsigned char* 
     return true;
 }
 
+bool text_get_glyph_unit(const unsigned char* start, const unsigned char* end,
+        TextGraphemeCluster* cluster, bool include_scalar) {
+    if (text_get_grapheme_cluster(start, end, cluster)) return true;
+    const unsigned char* cursor = start;
+    if (!include_scalar || !cluster || !layout_utf8_next_codepoint(&cursor, end, &cluster->first)) return false;
+    cluster->bytes = (size_t)(cursor - start);
+    cluster->emoji = cluster->color_presentation = utf_is_emoji_presentation_default(cluster->first);
+    return true;
+}
+
 bool text_get_emoji_cluster(const unsigned char* start, const unsigned char* end,
         TextGraphemeCluster* cluster) {
     return text_get_grapheme_cluster(start, end, cluster) && cluster->emoji;
@@ -239,6 +249,14 @@ static bool text_segment_face_covers_unit(FontHandle* face,
     return font_visit_face_text(face, &request, nullptr, nullptr, &metrics);
 }
 
+FontHandle* text_unit_face(const FontBox* font, uint32_t first, bool color) {
+    FontHandle* primary = font_box_handle(font);
+    if (!color && font_has_codepoint(primary, first)) return font_handle_retain(primary);
+    FontStyleDesc style = font_style_desc_from_prop(font->style);
+    return color ? font_resolve_for_emoji(font_handle_get_context(primary), &style, first)
+                 : font_resolve_fallback_for_codepoint(primary, &style, first);
+}
+
 bool text_visit_glyph_segments(const FontBox* font, TextOrientationPolicy policy,
         const unsigned char* start, const unsigned char* end, FontTextDirection direction,
         TextGlyphSegmentFn visitor, void* context) {
@@ -257,26 +275,35 @@ bool text_visit_glyph_segments(const FontBox* font, TextOrientationPolicy policy
         utf8proc_category_t category = utf8proc_category(cp);
         segment.ignored = cp == 0xad || category == UTF8PROC_CATEGORY_CF || category == UTF8PROC_CATEGORY_CC;
         bool space = is_space(cp) || cp == 0xa0 || text_unicode_space_has_explicit_advance(cp);
-        if (!segment.ignored && orientation != TEXT_GLYPH_UPRIGHT && !space &&
-            font->style->letter_spacing == 0.0f && !utf_is_emoji_presentation_default(cp) &&
-            text_segment_face_covers_unit(primary, start, unit_end)) {
+        // sideways cursive runs need contextual shaping even on a fallback face.
+        // use the effective spacing, as layout suppresses tracking between joined letters.
+        bool sideways_text = !segment.ignored && orientation != TEXT_GLYPH_UPRIGHT && !space &&
+            !utf_is_emoji_presentation_default(cp);
+        bool contextual = sideways_text && utf_requires_contextual_shaping(cp);
+        if (contextual) segment.shaping = TEXT_SHAPE_HORIZONTAL_SEGMENT;
+        FontHandle* face = contextual ? text_unit_face(font, cp, false) : primary;
+        if (sideways_text && face && text_letter_spacing(font->style, cp, false) == 0.0f &&
+            text_segment_face_covers_unit(face, start, unit_end)) {
             cursor = unit_end;
             while (cursor < end) {
                 const unsigned char* next = cursor;
                 uint32_t following;
-                if (!layout_utf8_next_codepoint(&next, end, &following)) return false;
+                if (!layout_utf8_next_codepoint(&next, end, &following)) break;
                 category = utf8proc_category(following);
                 if (is_space(following) || following == 0xa0 || text_unicode_space_has_explicit_advance(following) ||
                     text_glyph_orientation(policy, following) != orientation ||
+                    text_letter_spacing(font->style, following, false) != 0.0f ||
+                    (face != primary && font_has_codepoint(primary, following)) ||
                     category == UTF8PROC_CATEGORY_CF || category == UTF8PROC_CATEGORY_CC ||
                     following == 0xad || utf_is_emoji_presentation_default(following)) break;
                 next = text_glyph_unit_end(cursor, end);
-                if (!next || !text_segment_face_covers_unit(primary, cursor, next)) break;
+                if (!next || !text_segment_face_covers_unit(face, cursor, next)) break;
                 cursor = next;
             }
             segment.bytes = (size_t)(cursor - start);
             segment.shaping = TEXT_SHAPE_HORIZONTAL_SEGMENT;
         }
+        if (contextual && face) font_handle_release(face);
         if (!segments.append(segment)) return false;
         start += segment.bytes;
     }
@@ -299,23 +326,14 @@ bool text_visit_glyph_unit(const FontBox* font, const unsigned char* start,
         uint32_t width_feature) {
     if (!font || !font->style || !start || !end || start >= end || !bytes || !advance) return false;
     TextGraphemeCluster cluster = {};
-    if (!text_get_grapheme_cluster(start, end, &cluster)) {
-        const unsigned char* cursor = start;
-        if (!include_scalar || !layout_utf8_next_codepoint(&cursor, end, &cluster.first)) return false;
-        cluster.bytes = (size_t)(cursor - start);
-        cluster.emoji = cluster.color_presentation = utf_is_emoji_presentation_default(cluster.first);
-    }
+    if (!text_get_glyph_unit(start, end, &cluster, include_scalar)) return false;
     // horizontal cursive scripts require a contextual run; upright units are isolated (Writing Modes §5.1).
     if (mode == TEXT_SHAPE_HORIZONTAL_CLUSTER && !cluster.emoji &&
         utf_requires_contextual_shaping(cluster.first)) return false;
     if (mode == TEXT_SHAPE_HORIZONTAL_SEGMENT) cluster.bytes = (size_t)(end - start);
     FontHandle* primary = font_box_handle(font);
     if (!primary) return false;
-    FontStyleDesc style = font_style_desc_from_prop(font->style);
-    FontHandle* face = cluster.emoji && cluster.color_presentation
-        ? font_resolve_for_emoji(font_handle_get_context(primary), &style, cluster.first)
-        : font_has_codepoint(primary, cluster.first) ? font_handle_retain(primary)
-        : font_resolve_fallback_for_codepoint(primary, &style, cluster.first);
+    FontHandle* face = text_unit_face(font, cluster.first, cluster.emoji && cluster.color_presentation);
     if (!face) return false;
     TextUnitVisit visit = {face, visitor, context};
     int length = (int)cluster.bytes; // INT_CAST_OK: bounded source UTF-8 byte length.

@@ -6,6 +6,7 @@
 #include "event_sim.hpp"
 #include "event_sim_render.hpp"
 #include "event_sim_script_host.hpp"
+#include "scene3d/scene3d.hpp"
 #include "scroll_request.hpp"
 #include "svg_geometry_context.hpp"
 #include "event.hpp"
@@ -3505,7 +3506,14 @@ void event_sim_render_surface(UiContext* uicon) {
     }
 }
 
-static void render_pending_surface(UiContext* uicon) {
+static bool sim_scene_has_frame(View* view, void*) {
+    ViewBlock* block = lam::view_as_block(view);
+    if (!block || block->tag_id != MARKUP_NAME_SCENE3D || block->width <= 0 || block->height <= 0 ||
+        view_visibility_is_hidden(block)) return true;
+    return scene3d_external_image(block->as_element(), nullptr, nullptr, nullptr, nullptr);
+}
+
+static void render_pending_surface(UiContext* uicon, bool first_scene_frame = false) {
     if (!uicon || !uicon->document || (!uicon->document->view_tree && !uicon->paged_view)) return;
     DocState* state = (DocState*)uicon->document->state;
     if (!state) return;
@@ -3514,6 +3522,10 @@ static void render_pending_surface(UiContext* uicon) {
         state->dirty_tracker.full_reflow || dirty_has_regions(&state->dirty_tracker);
     if (!pending) return;
     sim_reflow_if_pending(uicon->document, state);
+    // a headless wait must publish new viewports, but repainting existing ones
+    // would replace an explicitly sized scene snapshot with the page dimensions.
+    if (first_scene_frame && (!uicon->document->view_tree ||
+        view_geometry_walk_elements(uicon->document->view_tree->root, sim_scene_has_frame, nullptr))) return;
     render_html_doc(uicon, uicon->document->view_tree, nullptr);
     doc_state_clear_render_flags(state);
 }
@@ -3978,6 +3990,7 @@ static void process_sim_event(EventSimContext* ctx, SimEvent* ev, UiContext* uic
                 // Fixture waits advance browser-observable time without making
                 // the test duration depend on the host scheduler.
                 radiant_advance_js_event_loop(uicon, (double)ev->wait_ms, 0);
+                if (uicon->headless) render_pending_surface(uicon, true);
             }
             break;
 
@@ -5445,7 +5458,7 @@ static void process_sim_event(EventSimContext* ctx, SimEvent* ev, UiContext* uic
                                                         0, false);
             DomElement* frame = frame_view && frame_view->is_element()
                 ? frame_view->as_element() : nullptr;
-            DomDocument* child = frame && frame->tag() == MARKUP_NAME_IFRAME &&
+            DomDocument* child = view_is_document_frame(frame) &&
                 frame->embed ? frame->embedp()->doc : nullptr;
             const char* actual = child && child->url ? url_get_href(child->url) : "";
             bool passed = sim_text_matches("assert_frame_url", actual, ev);

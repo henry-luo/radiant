@@ -44,6 +44,7 @@ typedef struct RadiantIconImage {
 // --- library lifetime and event pump ---
 // the backend owns the application runtime until process exit (D4.5.1v4).
 // individual hosts destroy their windows without shutting down that runtime.
+bool radiant_platform_is_window_thread();
 // `hidden_host`: a windowless run that only needs a native graphics/webview
 // parent; it must not claim the application menu bar
 bool radiant_platform_init(bool hidden_host);

@@ -3,7 +3,6 @@
 #include "tagged.hpp"
 #include <string.h>
 
-void layout_form_control(LayoutContext* lycon, ViewBlock* block);
 
 static bool layout_measure_cache_get(LayoutContext* lycon, ViewBlock* block,
     AvailableSpace space, IntrinsicSize* out, const char* label) {
@@ -55,7 +54,7 @@ IntrinsicSize layout_measure_replaced(LayoutContext* lycon, ViewBlock* block, Av
         return result;
     }
     // intrinsic resource facts do not lay out content or replace live fragments.
-    radiant::LayoutMeasureScope measure_scope(lycon, block, true);
+    radiant::LayoutMeasureScope measure_scope(lycon, block, radiant::MeasureViews::BoxOnly);
     if (lycon) lycon->available_space = space;
 
     ReplacedIntrinsicFacts facts = layout_replaced_intrinsic_facts(lycon, block);
@@ -74,7 +73,7 @@ IntrinsicSize layout_measure_form_control(LayoutContext* lycon, ViewBlock* block
     }
     // native sizing writes scalar boxes, not flow fragments; restoring those
     // boxes must not discard the enclosing flex item's committed content.
-    radiant::LayoutMeasureScope measure_scope(lycon, block, true);
+    radiant::LayoutMeasureScope measure_scope(lycon, block, radiant::MeasureViews::BoxOnly);
     if (lycon) lycon->available_space = space;
 
     float width = block->form_storage()->intrinsic_width > 0.0f ? block->form_storage()->intrinsic_width : block->width;
@@ -83,7 +82,7 @@ IntrinsicSize layout_measure_form_control(LayoutContext* lycon, ViewBlock* block
     if (lycon && lycon->ui_context) {
         // measurement shares flow's percentage definiteness before reading current used content sizes.
         layout_clear_cyclic_percentage_height(lycon, block);
-        layout_form_control(lycon, block);
+        layout_form_control_box(lycon, block);
         // zero is a valid used content size, including a border-only control.
         width = block->content_width;
         height = block->content_height;

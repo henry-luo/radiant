@@ -50,6 +50,13 @@ bool layout_tag_is_non_caret_container(NameId tag, bool include_button) {
     return include_button && tag == MARKUP_NAME_BUTTON;
 }
 
+bool layout_tag_is_preformatted_block(NameId tag) {
+    // HTML rendering §15.3. These elements keep the same defaults when Ruby
+    // inlinifies their block boxes, including the two one-em margins.
+    return tag == MARKUP_NAME_PRE || tag == MARKUP_NAME_LISTING ||
+        tag == MARKUP_NAME_PLAINTEXT || tag == MARKUP_NAME_XMP;
+}
+
 bool layout_tag_is_default_inline(NameId tag) {
     static const NameId inline_tags[] = {
         MARKUP_NAME_A, MARKUP_NAME_SPAN, MARKUP_NAME_EM, MARKUP_NAME_STRONG,

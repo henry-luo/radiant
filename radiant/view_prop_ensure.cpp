@@ -296,8 +296,7 @@ FontProp* DomElement::ensure_font(LayoutContext* lycon) {
                 family_source = parent && parent->font && parent->fontp()->family
                     ? parent->font.get() : initial_font;
             }
-            value->family = family_source->family;
-            value->platform_fallback_family = family_source->platform_fallback_family;
+            radiant_copy_font_family(value, family_source);
         }
         if (was_absent) assert(value->font_size >= 0);
     }

@@ -29,13 +29,6 @@ int dl_replay_backdrop_depth(const DisplayReplayBackdropStack* stack) {
     return stack ? stack->sp : 0;
 }
 
-void dl_replay_backdrop_save(DisplayReplayBackdropStack* stack,
-                             ImageSurface* surface,
-                             ScratchArena* scratch,
-                             const DlSaveBackdrop* backdrop) {
-    dl_replay_backdrop_save_at_offset(stack, surface, scratch, backdrop, 0.0f, 0.0f);
-}
-
 void dl_replay_backdrop_save_at_offset(DisplayReplayBackdropStack* stack,
                                        ImageSurface* surface,
                                        ScratchArena* scratch,

@@ -309,12 +309,16 @@ struct AnimationInstance {
 
     AnimTickFn tick;
     AnimFinishFn on_finish;
+    AnimFinishFn on_clear_sample; // leave an unfilled interval while keeping the reversible driver
     AnimCancelFn on_cancel;
     bool suppress_cancel_event;
     bool finish_notified;
     bool sampled;
     bool layout_changed;
     bool retain_after_finish;   // CSS name reconciliation keeps an inactive timeline until removal
+    bool view_driven;
+    bool view_applied;
+    float view_progress;
     bool scheduler_removed, sampling;
     AnimationInstance* retired_next;
 
@@ -343,7 +347,8 @@ AnimationScheduler* animation_scheduler_create(Pool* pool);
 void animation_scheduler_destroy(AnimationScheduler* scheduler);
 bool animation_scheduler_tick(AnimationScheduler* scheduler, double now,
                               DirtyTracker* dirty_tracker, bool force_css_sample = false,
-                              AnimationInstance* only = nullptr, bool timelines_only = false);
+                              AnimationInstance* only = nullptr, bool timelines_only = false,
+                              bool views_only = false);
 void animation_scheduler_anchor_host_time(AnimationScheduler* scheduler, double now,
                                           bool preserve_css_time = false);
 void animation_scheduler_add(AnimationScheduler* scheduler, AnimationInstance* anim);
@@ -967,6 +972,11 @@ inline void font_prop_release_handle(FontProp* font) {
     if (!font) return;
     font_cache_unpin_handle(font->font_handle);
     font->font_handle = nullptr;
+}
+
+inline void radiant_copy_font_family(FontProp* target, const FontProp* source) {
+    target->family = source->family;
+    target->platform_fallback_family = source->platform_fallback_family;
 }
 
 inline void font_prop_copy(FontProp* destination, const FontProp* source, Pool* pool) {
@@ -1750,12 +1760,17 @@ struct MaskLayerOptions {
     CssMaskComposite composite;
     bool has_image;
     bool luminance;
+    bool alpha;
+    bool svg_mask;
     bool no_clip;
 };
 
+struct MaskFragment;
 // tier-2: view-pool, rebuilt each relayout
 struct MaskProp {
     BackgroundProp images;
+    lam::OwnArr<MaskFragment> fragments;
+    size_t fragment_count;
     MaskLayerOptions first;
     lam::OwnArr<MaskLayerOptions> layers;
     int image_count;
@@ -1776,6 +1791,7 @@ struct MaskProp {
 };
 
 void view_release_mask_images(ViewTree* tree, MaskProp* mask);
+void view_release_mask_fragments(MaskProp* mask);
 
 /**
  * BoxShadow - CSS box-shadow property
@@ -2706,6 +2722,7 @@ typedef struct TextRect {
     float justification_spacing;  // CSS-pixel expansion selected by the owning line
     float ruby_alignment_offset; // glyph inset; query rectangles include the allocated column edges
     float ruby_alignment_advance; // alignment space included in this rectangle's inline extent
+    float opening_trim; // leading side bearing removed at a line start, in CSS pixels
     int start_index, length;  // start and length of the text in the style node
     int trailing_whitespace_bytes; // line-end suppression keeps source ownership in length
     int hyphenated_leading_bytes, hyphenated_trailing_bytes; // source ownership carried across a generated-mark query range
@@ -2713,12 +2730,17 @@ typedef struct TextRect {
     bool has_trailing_hyphen;  // CSS Text 3 §5.2: a hyphenation break generated a trailing mark
     lam::Up<const char> trailing_hyphenate_character;  // computed CSS Text 4 mark; null uses the UA default
     bool has_trailing_ellipsis; // line-clamp: render '…' after text on this rect
+    bool ruby_annotation_aligned; // anonymous reading separator already aligned in its own line
     bool bidi_reversed; // paint-run graphemes advance from the inline-end edge
     bool inline_is_vertical; // physical text geometry is published on y rather than x
     bool inline_reversed; // line-left maps to the high physical inline edge (sideways-lr)
     lam::Own<TextRect> bidi_runs; // source-indexed resolved runs for paint/ranges, relative to this query rect
     lam::Own<TextRect> next;
 } TextRect;
+
+inline float text_rect_glyph_offset(const TextRect* rect) {
+    return rect->ruby_alignment_offset - rect->opening_trim;
+}
 
 inline float text_rect_inline_start(const TextRect* rect) {
     return rect->inline_is_vertical ? rect->y : rect->x;
@@ -2895,6 +2917,7 @@ typedef struct GridProp {
     float row_gap;
     float column_gap;
     bool row_gap_is_percent;
+    bool row_gap_specified;
     bool column_gap_is_percent;
 
     // Grid template properties
@@ -2965,6 +2988,10 @@ inline ViewBlock view_with_boundary(ViewBlock* source, BoundaryProp* boundary) {
 // ===== view geometry =====
 
 bool view_is_top_level_viewport(ViewBlock* block);
+inline bool view_is_document_frame(DomElement* element) {
+    return element && (dom_element_is_html_tag(element, MARKUP_NAME_IFRAME) ||
+        dom_element_is_html_tag(element, MARKUP_NAME_FRAME));
+}
 ViewBlock* view_viewport_overflow_source(DomDocument* document);
 bool view_body_overflow_is_propagated(const ViewBlock* block);
 
@@ -3230,10 +3257,11 @@ struct TableCellProp {
     // Cell spanning metadata
     int col_span;  // Number of columns this cell spans (default: 1)
     int row_span;  // Number of rows this cell spans (default: 1)
-    // tier-3 scratch, valid within layout pass: TableMetadata is column/row keyed
-    // and has no cell-key lookup, while later border-collapse phases revisit cells.
-    int col_index; // Starting column index (computed during layout)
-    int row_index; // Starting row index (computed during layout)
+    // paint borrows the starting column's document views, never the scratch index.
+    int col_index;
+    int row_index;
+    lam::Up<ViewBlock> column;
+    lam::Up<ViewBlock> column_group;
 
     // tier-3 scratch, valid within layout pass for the same multiphase table lifetime.
     // Intrinsic width (content + padding) measured during column sizing
@@ -4055,6 +4083,9 @@ struct FormControlProp {
     float    scroll_x;
     float    scroll_y;
     float    caret_blink_t;
+    // a soft wrap has two visual positions for one byte offset. Zero means downstream.
+    uint32_t caret_wrap_end;
+    uint32_t pending_wrap_end; // carried through the byte-only navigation and hit-test APIs
     uint8_t  caret_on : 1;
     uint8_t  caret_scroll_pending : 1; // edits/navigation reveal once; repainting preserves manual scrolling.
 
@@ -4312,6 +4343,11 @@ typedef struct CssAnimState {
     bool suppress_events;
     bool matched;
     double event_iteration;
+    int list_index;
+    DomNodeRef timeline_scroller;
+    float range_start, range_end;
+    bool timeline_horizontal;
+    bool timeline_reversed;
     lam::OwnArr<CssAnimatedProp> underlying;
     int underlying_count;
     int underlying_capacity;
@@ -4444,6 +4480,7 @@ AnimationInstance* css_animation_create(AnimationScheduler* scheduler,
 
 // Animation tick callback (applied by AnimationScheduler)
 void css_animation_tick(AnimationInstance* anim, float t);
+bool css_animation_update_view_timelines(DomDocument* document, LayoutContext* layout);
 bool css_animation_needs_computed_sample(DomElement* element, CssPropertyCode property);
 
 // Animation finish callback
@@ -4584,10 +4621,25 @@ bool css_is_mathml_element(const DomElement* element);
 bool layout_resolve_contain_intrinsic_size(LayoutContext* lycon, DomElement* element,
                                            float* out_width, float* out_height);
 DisplayValue blockify_display(DisplayValue display);
-DisplayValue blockify_top_layer_display(DisplayValue display);
+DisplayValue blockify_root_or_top_layer_display(DisplayValue display);
 bool css_display_is_ruby_internal(CssEnum display);
+bool css_display_is_internal(CssEnum display);
 bool css_display_is_ruby_role(CssEnum display);
 CssEnum css_ruby_compute_unicode_bidi(CssEnum value);
+
+// CSS Ruby §3.3 excludes margins, padding and borders from level containers.
+// Leave the computed boundary intact for CSSOM, inheritance and display changes.
+inline const BoundaryProp* view_inline_edge_style(const DomElement* element) {
+    if (!element || !element->bound || element->display.outer == CSS_VALUE_CONTENTS ||
+        element->display.inner == CSS_VALUE_RUBY_BASE_CONTAINER ||
+        element->display.inner == CSS_VALUE_RUBY_TEXT_CONTAINER) return nullptr;
+    return element->boundary();
+}
+
+inline BorderProp* view_inline_border(const DomElement* element) {
+    const BoundaryProp* edges = view_inline_edge_style(element);
+    return edges ? edges->border.get() : nullptr;
+}
 
 namespace lam {
 

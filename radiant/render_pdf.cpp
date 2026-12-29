@@ -32,10 +32,8 @@ int render_uicontext_to_pdf(UiContext* ui, const char* filename) {
     session.output_scale = ui_context_raster_scale(ui);
     session.content_width = ui->viewport_width;
     session.content_height = ui->viewport_height;
-    calculate_content_bounds(ui->document->view_tree->root,
+    render_export_padded_bounds(ui->document->view_tree->root,
         &session.content_width, &session.content_height);
-    session.content_width += 50;
-    session.content_height += 50;
     return render_export_session_to_pdf(&session, filename);
 }
 

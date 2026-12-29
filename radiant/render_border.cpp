@@ -123,7 +123,8 @@ void render_border(RasterRenderContext* rdcon, ViewBlock* view, Rect rect) {
         non_uniform |= border->width.values[i] != border->width.values[0];
     }
     for (int i = 0; i < 4; i++) needs_vector |= needs_vector_rendering(border->styles[i]);
-    needs_vector |= non_uniform;
+    // sliced boxes can lack a side. Equal opaque fills can overlap without a diagonal antialiasing seam.
+    needs_vector |= non_uniform && !render_border_has_uniform_color(border, true);
 
     Spacing orig_width = border->width;
     for (int i = 0; i < 4; i++) border->width.values[i] *= s;
@@ -693,16 +694,8 @@ bool render_paint_boundary_emit_full(PaintList* paint, UiContext* ui, ViewBlock*
     bool image = !collapsed && border && render_paint_border_image(paint, ui, border, rect);
     if (collapsed) {
         render_paint_boundary_emit_collapsed_borders(paint, view, rect);
-    } else if (border && !image) {
-        BorderProp normalized = *border;
-        resolve_border_radius_percentages(&normalized.radius, rect.width, rect.height);
-        constrain_corner_radii(&normalized.radius, rect.width, rect.height);
-        for (size_t side = 0; side < 4; side++) {
-            if (normalized.width.values[side] <= 0 || !normalized.colors[side].a ||
-                normalized.styles[side] == CSS_VALUE_NONE || normalized.styles[side] == CSS_VALUE_HIDDEN) continue;
-            if (!render_border_emit_side(rect, &normalized, side, radiant_corner_has_radius(&normalized.radius),
-                    render_paint_boundary_path, paint)) return false;
-        }
+    } else if (!image) {
+        return render_paint_boundary_emit_sides(paint, border, rect);
     }
     return true;
 }

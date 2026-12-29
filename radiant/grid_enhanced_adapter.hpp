@@ -454,9 +454,12 @@ inline float grid_item_minimum_contribution(
     return is_scroll_container || spans_flexible_tracks ? 0.0f : min_content;
 }
 
+bool project_subgrid_rows(GridContainerLayout* parent, ViewBlock* item, size_t first,
+    const TrackArray& tracks, ContribArray& contributions);
+
 inline ContribArray collect_item_contributions(
     GridContainerLayout* grid_layout, ViewBlock** items, int item_count, bool is_column_axis,
-    const TrackArray& tracks)
+    const TrackArray& tracks, size_t first = 0)
 {
     ContribArray contributions;
     if (!grid_layout || !items || item_count <= 0) return contributions;
@@ -477,8 +480,14 @@ inline ContribArray collect_item_contributions(
         if (start < 1 || end < 1) continue;
         GridItemContribution contrib = {};
         contrib.item = item;
-        contrib.track_start = start - 1;
+        contrib.track_start = first + start - 1;
         contrib.track_span = end - start;
+        if (!is_column_axis && grid_item_shares_rows(grid_layout, item)) {
+            // the item's children participate directly in the ancestor's track sizing.
+            if (!project_subgrid_rows(grid_layout, item, contrib.track_start, tracks, contributions))
+                grid_layout->storage_failed = true;
+            continue;
+        }
         IntrinsicSizes sizes = calculate_grid_item_intrinsic_sizes(grid_layout->lycon, item, !is_column_axis);
         contrib.min_content_contribution = sizes.min_content;
         contrib.max_content_contribution = sizes.max_content;

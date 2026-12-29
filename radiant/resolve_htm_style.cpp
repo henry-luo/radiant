@@ -83,7 +83,7 @@ static void apply_html_form_state_attributes(LayoutContext* lycon, ViewBlock* bl
     if (required && block->has_attribute("required")) form_control_set_required(state, block, true);
 }
 
-static Color parse_html_color(const char* color_str) {
+Color parse_html_color(const char* color_str) {
     Color result;
     result.r = 0; result.g = 0; result.b = 0; result.a = 255;
     if (!color_str || !*color_str) return result;
@@ -226,12 +226,20 @@ static CssEnum html_list_type_hint(DomElement* element) {
 }
 
 CssEnum layout_html_presentational_keyword(DomElement* element, CssPropertyCode property) {
-    if (!element || (property != CSS_PROPERTY_LIST_STYLE_TYPE &&
+    if (!element || (property != CSS_PROPERTY_LIST_STYLE_TYPE && property != CSS_PROPERTY_CLEAR &&
             property != CSS_PROPERTY_VERTICAL_ALIGN && property != CSS_PROPERTY_FLOAT))
         return CSS_VALUE__UNDEF;
     const char* uri = element->get_attribute("__lambda_ns_uri");
     if (uri && strcmp(uri, "http://www.w3.org/1999/xhtml") != 0) return CSS_VALUE__UNDEF;
     if (property == CSS_PROPERTY_LIST_STYLE_TYPE) return html_list_type_hint(element);
+    if (property == CSS_PROPERTY_CLEAR) {
+        const char* clear = element->tag() == MARKUP_NAME_BR ? element->get_attribute("clear") : nullptr;
+        if (!clear) return CSS_VALUE__UNDEF;
+        if (str_ieq_cstr(clear, "all") || str_ieq_cstr(clear, "both")) return CSS_VALUE_BOTH;
+        if (str_ieq_cstr(clear, "left")) return CSS_VALUE_LEFT;
+        if (str_ieq_cstr(clear, "right")) return CSS_VALUE_RIGHT;
+        return CSS_VALUE__UNDEF;
+    }
     bool supports_hint = true;
     switch (element->tag()) {
         case MARKUP_NAME_IMG: case MARKUP_NAME_IFRAME:
@@ -436,6 +444,18 @@ static void apply_html_body_margin_attribute(LayoutContext* lycon, ViewBlock* bl
 
 static constexpr float HTML_BODY_DEFAULT_MARGIN = 8.0f;
 
+static constexpr float HTML_RUBY_ANNOTATION_SCALE = 0.5f;
+
+bool layout_html_ua_is_ruby_reading(DomElement* element) {
+    // match the same ruby > rt selector for display and size, including after reparenting.
+    return dom_element_is_html_tag(element, MARKUP_NAME_RT) &&
+        dom_element_is_html_tag(dom_parent_element(element), MARKUP_NAME_RUBY);
+}
+
+float HtmlUaElementDefault::font_scale_for(DomElement* element) const {
+    return layout_html_ua_is_ruby_reading(element) ? HTML_RUBY_ANNOTATION_SCALE : font_scale;
+}
+
 bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result) {
     HtmlUaElementDefault value = {1.0f, false, false,
         CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF, CSS_VALUE__UNDEF,
@@ -454,9 +474,6 @@ bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result) {
     case MARKUP_NAME_UL: case MARKUP_NAME_OL: case MARKUP_NAME_MENU:
         value.margin_block_em = 1.0f; value.padding_inline_start_px = 40.0f;
         value.list_style = layout_html_ua_list_marker(tag, 0);
-        break;
-    case MARKUP_NAME_PRE: case MARKUP_NAME_LISTING: case MARKUP_NAME_XMP:
-        value.monospace = true; value.white_space = CSS_VALUE_PRE; value.margin_block_em = 1.0f;
         break;
     case MARKUP_NAME_BLOCKQUOTE: case MARKUP_NAME_FIGURE:
         value.margin_block_em = 1.0f; value.margin_inline_px = 40.0f;
@@ -484,7 +501,6 @@ bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result) {
     case MARKUP_NAME_SMALL: value.font_scale = 0.83f; break;
     case MARKUP_NAME_BIG: value.font_scale = 1.17f; break;
     case MARKUP_NAME_RT:
-        value.font_scale = 0.5f;
         // the UA annotation default keeps descendants independent of the base paragraph's leading.
         value.line_height = CSS_VALUE_NORMAL;
         break;
@@ -502,10 +518,24 @@ bool layout_html_ua_element_default(NameId tag, HtmlUaElementDefault* result) {
         value.vertical_align = CSS_VALUE_INHERIT; value.padding_px = 1.0f;
         break;
     case MARKUP_NAME_TD: value.vertical_align = CSS_VALUE_INHERIT; value.padding_px = 1.0f; break;
-    default: return false;
+    default:
+        if (!layout_tag_is_preformatted_block(tag)) return false;
+        value.monospace = true;
+        value.white_space = CSS_VALUE_PRE;
+        value.margin_block_em = 1.0f;
+        break;
     }
     if (result) *result = value;
     return true;
+}
+
+bool layout_html_ua_normal_line_height(DomElement* element) {
+    // the rt selector applies even when ruby > rt does not match for display and size.
+    if (!element) return false;
+    if (element->tag() == MARKUP_NAME_BUTTON) return dom_element_is_html_tag(element, MARKUP_NAME_BUTTON);
+    HtmlUaElementDefault ua;
+    return layout_html_ua_element_default(element->tag(), &ua) && ua.line_height == CSS_VALUE_NORMAL &&
+        dom_element_is_html_tag(element, element->tag());
 }
 
 CssEnum layout_html_ua_white_space(DomElement* element) {
@@ -519,6 +549,13 @@ CssEnum layout_html_ua_white_space(DomElement* element) {
         ? ua.white_space : CSS_VALUE__UNDEF;
 }
 
+static bool html_ua_matches_element(DomElement* element) {
+    // HTML §15.3.4 applies link defaults to :any-link. An empty href still matches.
+    return dom_element_is_html_tag(element, element->tag()) &&
+        (element->tag() != MARKUP_NAME_A ||
+            state_resolve_selector_pseudo_state(nullptr, element, PSEUDO_STATE_LINK));
+}
+
 void layout_inherit_cursor(LayoutContext* lycon, ViewSpan* span) {
     DomElement* element = span;
     DomElement* parent = dom_parent_element(element);
@@ -529,7 +566,7 @@ void layout_inherit_cursor(LayoutContext* lycon, ViewSpan* span) {
     CssEnum cursor = from->cursor;
     CursorImageSpec* images = from->cursor_images;
     HtmlUaElementDefault ua;
-    if (dom_element_is_html_tag(element, element->tag()) &&
+    if (html_ua_matches_element(element) &&
         layout_html_ua_element_default(element->tag(), &ua) && ua.cursor != CSS_VALUE__UNDEF) {
         cursor = ua.cursor;
         images = nullptr;
@@ -651,7 +688,8 @@ bool layout_html_ua_stylesheet(StrBuf* css) {
         const WellKnownNameRecord& record = g_well_known_markup_names[index];
         HtmlUaElementDefault value;
         if (!layout_html_ua_element_default(record.meta.name_id, &value)) continue;
-        strbuf_append_format(css, "%s{", record.chars);
+        strbuf_append_format(css, "%s%s{", record.chars,
+            record.meta.name_id == MARKUP_NAME_A ? ":any-link" : "");
         if (value.font_scale != 1.0f) strbuf_append_format(css, "font-size:%gem;", value.font_scale);
         if (value.monospace) strbuf_append_str(css, "font-family:monospace;");
         html_ua_keyword(css, "font-weight", value.font_weight);
@@ -663,6 +701,7 @@ bool layout_html_ua_stylesheet(StrBuf* css) {
         html_ua_keyword(css, "text-align", value.text_align);
         html_ua_keyword(css, "list-style-type", value.list_style);
         html_ua_keyword(css, "color", value.color);
+        html_ua_keyword(css, "cursor", value.cursor);
         html_ua_length(css, "margin", value.margin_px, "px");
         html_ua_length(css, "margin-block", value.margin_block_em, "em");
         html_ua_length(css, "margin-inline", value.margin_inline_px, "px");
@@ -671,6 +710,7 @@ bool layout_html_ua_stylesheet(StrBuf* css) {
         html_ua_length(css, "padding-inline-start", value.padding_inline_start_px, "px");
         strbuf_append_char(css, '}');
     }
+    strbuf_append_format(css, "ruby>rt{font-size:%gem;}", HTML_RUBY_ANNOTATION_SCALE);
     // HTML's more specific direct-row rule prevents inheritance from the outer table.
     strbuf_append_str(css, "table>tr{vertical-align:middle}");
     // UA focus indicators participate in the cascade; author outline rules can replace or suppress them.
@@ -707,7 +747,7 @@ void layout_refresh_html_body_ua_margin(LayoutContext* lycon, DomElement* dom_el
     }
 }
 
-static float html_pixel_dimension_or_default(DomNode* element, const char* attribute,
+float html_pixel_dimension_or_default(DomNode* element, const char* attribute,
                                              float default_value, bool require_digit_start) {
     const char* value = element->get_attribute(attribute);
     HtmlDimensionAttr dimension;
@@ -1318,8 +1358,7 @@ static bool apply_html_inline_text_default(LayoutContext* lycon, ViewSpan* span,
         case MARKUP_NAME_SMALL: case MARKUP_NAME_BIG: case MARKUP_NAME_SUB: case MARKUP_NAME_SUP:
             break;
         case MARKUP_NAME_RT:
-            // css ruby: an HTML rt element generates a ruby-text box.
-            span->display = {CSS_VALUE_INLINE, CSS_VALUE_RUBY_TEXT};
+            span->display = css_default_display_for_element(span, span);
             break;
         case MARKUP_NAME_RUBY:
             // Ruby's inner formatting context is a display default, not a font default.
@@ -1332,7 +1371,7 @@ static bool apply_html_inline_text_default(LayoutContext* lycon, ViewSpan* span,
     if (!layout_html_ua_element_default(tag, &value)) return false;
     CssEnum style = value.font_style, weight = value.font_weight;
     CssEnum decoration = value.text_decoration, vertical_align = value.vertical_align;
-    float size_scale = value.font_scale;
+    float size_scale = value.font_scale_for(span);
     FontProp* font = span->ensure_font(lycon);
     if (tag == MARKUP_NAME_RT) {
         // CSS Text Decoration 4 §3.1: the UA disables emphasis inheritance on
@@ -1400,7 +1439,7 @@ static void apply_html_centered_popup_style(LayoutContext* lycon, ViewBlock* blo
 bool layout_apply_html_text_color(LayoutContext* lycon, ViewSpan* span) {
     NameId tag = span->tag();
     if (tag != MARKUP_NAME_A && tag != MARKUP_NAME_FONT && tag != MARKUP_NAME_DIALOG) return false;
-    if (!dom_element_is_html_tag(span, tag)) return false;
+    if (!html_ua_matches_element(span)) return false;
 
     // use the same element-local color on the initial pass and on CSS recascade.
     Color color;
@@ -1517,6 +1556,20 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
                 }
             }
         }
+    }
+    if (ua.monospace) {
+        // intrinsic measurement may already have selected the monospace medium.
+        // apply the family change once, before computing the em margins.
+        bool had_monospace_family = span->font && span->fontp()->family &&
+            str_ieq_cstr(span->fontp()->family, "monospace");
+        bool parent_is_mono = lycon->font.style && lycon->font.style->family &&
+            str_ieq_cstr(lycon->font.style->family, "monospace");
+        FontProp* font = span->ensure_font(lycon);
+        radiant_retain_font_family(font, lam::static_borrow("monospace"));
+        if (!had_monospace_family && !parent_is_mono && font->font_size > 0 && font->font_size_from_medium) {
+            font->font_size *= 13.0f / 16.0f;
+        }
+        if (ua.white_space != CSS_VALUE__UNDEF) block->ensure_block(lycon)->white_space = ua.white_space;
     }
     switch (elmt_name) {
     case MARKUP_NAME_BODY: {
@@ -1712,47 +1765,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         break;
     }
     case MARKUP_NAME_A: {
-        // anchor style; its pointer cursor comes with layout_inherit_cursor above
-        span->ensure_font(lycon)->text_deco = ua.text_decoration;
-        break;
-    }
-    case MARKUP_NAME_CODE:  case MARKUP_NAME_KBD:  case MARKUP_NAME_SAMP:  case MARKUP_NAME_TT: {
-        // monospace font family
-        bool had_monospace_family = span->font && span->fontp()->family &&
-            str_ieq_cstr(span->fontp()->family, "monospace");
-        radiant_retain_font_family(span->ensure_font(lycon), lam::static_borrow("monospace"));
-        // Browser quirk (Chromium CheckForGenericFamilyChange): when font-family
-        // transitions to monospace and no explicit font-size on this element,
-        // scale inherited size by 13/16. Only applies when the inherited font-size
-        // originates from the CSS 'medium' keyword (initial value), not from an
-        // explicit font-size declaration like '12px'.
-        bool parent_is_mono = lycon->font.style && lycon->font.style->family &&
-            str_ieq_cstr(lycon->font.style->family, "monospace");
-        // Default-style resolution can run again after intrinsic measurement;
-        // do not scale a UA monospace size that was already established.
-        if (!had_monospace_family && !parent_is_mono &&
-            span->fontp()->font_size > 0 && span->fontp()->font_size_from_medium) {
-            span->font->font_size = span->font->font_size * 13.0f / 16.0f;
-        }
-        break;
-    }
-    // ========== Block elements ==========
-    case MARKUP_NAME_PRE:  case MARKUP_NAME_LISTING:  case MARKUP_NAME_XMP: {
-        // preformatted: monospace, preserve whitespace, margin 1em 0
-        radiant_retain_font_family(block->ensure_font(lycon), lam::static_borrow("monospace"));
-        // Browser quirk (Chromium CheckForGenericFamilyChange): when font-family
-        // transitions to monospace and no explicit font-size on this element,
-        // scale inherited size by 13/16. Only applies when the inherited font-size
-        // originates from the CSS 'medium' keyword (initial value).
-        {
-            bool parent_is_mono = lycon->font.style && lycon->font.style->family &&
-                str_ieq_cstr(lycon->font.style->family, "monospace");
-            if (!parent_is_mono && block->fontp()->font_size > 0 && block->fontp()->font_size_from_medium) {
-                block->font->font_size = block->font->font_size * 13.0f / 16.0f;
-            }
-        }
-        block->ensure_block(lycon);
-        block->blk->white_space = ua.white_space;
+        if (html_ua_matches_element(span)) span->ensure_font(lycon)->text_deco = ua.text_decoration;
         break;
     }
     case MARKUP_NAME_ADDRESS:

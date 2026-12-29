@@ -19,8 +19,55 @@
 #include <math.h>
 #include <string.h>
 
-static const size_t PAINT_LAYER_MAX_BYTES = (size_t)48 << 20;         // one layer
-static const size_t PAINT_LAYER_TOTAL_MAX_BYTES = (size_t)256 << 20;  // per document
+bool render_layer_rasterize(DisplayList* recording, ScratchArena* scratch_arena, float scale,
+                            ImageSurface* surface, const char* label) {
+    DisplayList& dl = *recording;
+    ScratchArena& scratch = *scratch_arena;
+    int width = surface->width, height = surface->height;
+    size_t count = (size_t)width * (size_t)height;
+    ValidatedDisplayList validated;
+    bool ok = dl_validate_recording(&dl, dl.item_count(), &validated, label);
+    bool transparent = dl_supports_premultiplied_capture(&dl);
+    lam::Temp<uint32_t> over_black, over_white;
+    if (ok && !transparent) {
+        over_black = lam::temp_array<uint32_t>(count, MEM_CAT_IMAGE);
+        over_white = lam::temp_array<uint32_t>(count, MEM_CAT_IMAGE);
+        ok = over_black && over_white;
+    }
+    // recording resources outlive all raster passes; the eligible subset needs no reconstruction buffers.
+    for (int pass_index = 0; ok && pass_index < (transparent ? 1 : 2); pass_index++) {
+        RENDER_METRIC_ADD(layer_passes, 1);
+        uint32_t* pixels = transparent ? (uint32_t*)surface->pixels :
+            pass_index == 0 ? over_black.get() : over_white.get();
+        uint32_t backdrop = transparent ? 0 : pass_index == 0 ? 0xFF000000u : 0xFFFFFFFFu;
+        for (size_t i = 0, n = (size_t)width * (size_t)height; i < n; i++) pixels[i] = backdrop;
+        ImageSurface pass = {};
+        pass.format = IMAGE_FORMAT_UNKNOWN;
+        pass.width = width;
+        pass.height = height;
+        pass.encoded_width = width;
+        pass.encoded_height = height;
+        pass.orientation = 1;
+        pass.has_intrinsic_size = true;
+        pass.pitch = width * 4;
+        pass.pixels = pixels;
+        pass.alpha_mode = transparent ? IMAGE_ALPHA_PREMULTIPLIED : IMAGE_ALPHA_STRAIGHT;
+        RdtVector vec = {};
+        rdt_vector_init(&vec, pixels, width, height, width);
+        ok = vec.impl != nullptr && !vec.failed;
+        if (ok) {
+            Bound clip = {0.0f, 0.0f, (float)width, (float)height};
+            dl_replay_validated(validated, &vec, &pass, &clip, &scratch, scale, nullptr);
+            ok = !vec.failed;
+        }
+        rdt_vector_destroy(&vec);
+    }
+    if (ok && !transparent) render_pixel_resolve_matte(over_black.get(), over_white.get(),
+        (uint32_t*)surface->pixels, count, false);
+    surface->alpha_mode = transparent ? IMAGE_ALPHA_PREMULTIPLIED : IMAGE_ALPHA_STRAIGHT;
+    return ok;
+}
+
 // captures cost about two live paints each; spreading them keeps one frame from stalling
 static const int PAINT_LAYER_CAPTURES_PER_FRAME = 2;
 // a subtree painting no more than this many cheap items (a shade's one two-stop gradient)
@@ -117,19 +164,19 @@ struct PaintLayerRegistry : DomDocumentResourceData {
     lam::Up<DomDocument> document;
 };
 
-static void paint_layer_release_surface(PaintLayerRegistry* registry, PaintLayerEntry* entry) {
-    if (!entry->surface) return;
-    registry->cached_bytes -= (size_t)entry->surface->pitch * (size_t)entry->surface->height;
-    // a display list still holding it reads through its handle; destroy defers while read
-    image_surface_destroy(entry->surface);
-    entry->surface = nullptr;
+void render_layer_release_surface(size_t& cached_bytes, ImageSurface*& surface) {
+    if (!surface) return;
+    cached_bytes -= (size_t)surface->pitch * surface->height;
+    // image handles defer destruction while a replay reader is active.
+    image_surface_destroy(surface);
+    surface = nullptr;
 }
 
 static void paint_layer_registry_destroy(DomDocumentResourceData* data) {
     PaintLayerRegistry* registry = (PaintLayerRegistry*)data;
     if (!registry) return;
     for (PaintLayerEntry* entry = registry->entries; entry; entry = entry->next) {
-        paint_layer_release_surface(registry, entry);
+        render_layer_release_surface(registry->cached_bytes, entry->surface);
     }
     registry->document->services.paint_layer_registry = nullptr;
     mem_pool_destroy(registry->pool);
@@ -153,7 +200,7 @@ static PaintLayerEntry* paint_layer_entry_for_element(PaintLayerRegistry* regist
     }
     PaintLayerEntry* entry = reusable;
     if (entry) {
-        paint_layer_release_surface(registry, entry);
+        render_layer_release_surface(registry->cached_bytes, entry->surface);
         lam::Own<PaintLayerEntry> next = entry->next;
         *static_cast<PaintLayerStamp*>(entry) = {};
         entry->live_content = false;
@@ -171,11 +218,11 @@ static PaintLayerEntry* paint_layer_entry_for_element(PaintLayerRegistry* regist
 // Frees idle surfaces until `bytes` fits the document budget.
 static bool paint_layer_make_room(PaintLayerRegistry* registry, size_t bytes, uint64_t frame) {
     for (PaintLayerEntry* entry = registry->entries;
-         entry && registry->cached_bytes + bytes > PAINT_LAYER_TOTAL_MAX_BYTES; entry = entry->next) {
+         entry && registry->cached_bytes + bytes > RENDER_LAYER_TOTAL_MAX_BYTES; entry = entry->next) {
         if (entry->surface && frame - entry->last_frame > PAINT_LAYER_IDLE_FRAMES)
-            paint_layer_release_surface(registry, entry);
+            render_layer_release_surface(registry->cached_bytes, entry->surface);
     }
-    return registry->cached_bytes + bytes <= PAINT_LAYER_TOTAL_MAX_BYTES;
+    return registry->cached_bytes + bytes <= RENDER_LAYER_TOTAL_MAX_BYTES;
 }
 
 static bool paint_layer_has_presentation_transform(View* view) {
@@ -392,7 +439,7 @@ static bool paint_layer_paint(RasterRenderContext* rdcon, ViewBlock* block,
     if (!registry) return false;
     if (memtrack_get_pressure_level() >= MEM_PRESSURE_HIGH) {
         for (PaintLayerEntry* entry = registry->entries; entry; entry = entry->next)
-            paint_layer_release_surface(registry, entry);
+            render_layer_release_surface(registry->cached_bytes, entry->surface);
         return false;
     }
     DomElement* element = static_cast<DomNode*>(static_cast<View*>(block))->as_element();
@@ -426,7 +473,7 @@ static bool paint_layer_paint(RasterRenderContext* rdcon, ViewBlock* block,
                 fingerprinted && fingerprint == entry->fingerprint;
             log_debug("paint-layer: revalidated element %u: %s", element->DomNode::id, revalidated ? "kept" : "changed");
         }
-        if (!revalidated) paint_layer_release_surface(registry, entry);
+        if (!revalidated) render_layer_release_surface(registry->cached_bytes, entry->surface);
         *static_cast<PaintLayerStamp*>(entry) = stamp;
         entry->live_content = live;
         // the first paint of new content only arms the capture
@@ -466,13 +513,13 @@ static bool paint_layer_paint(RasterRenderContext* rdcon, ViewBlock* block,
     // waiting, live, until another capture slot
     if (!held && entry->surface && resting && rdcon->paint_layer_captures < PAINT_LAYER_CAPTURES_PER_FRAME &&
         !(paint_layer_aligned(entry->left, tx) && paint_layer_aligned(entry->top, ty)))
-        paint_layer_release_surface(registry, entry);
+        render_layer_release_surface(registry->cached_bytes, entry->surface);
     if (!entry->surface) {
         float left = floorf(extent.x * scale + tx) - tx, top = floorf(extent.y * scale + ty) - ty;
         int width = (int)ceilf((extent.x + extent.width) * scale - left);   // INT_CAST_OK: layer pixel size
         int height = (int)ceilf((extent.y + extent.height) * scale - top);  // INT_CAST_OK: layer pixel size
         size_t bytes = (size_t)(width > 0 ? width : 0) * (size_t)(height > 0 ? height : 0) * 4u;
-        if (width <= 0 || height <= 0 || bytes > PAINT_LAYER_MAX_BYTES ||
+        if (width <= 0 || height <= 0 || bytes > RENDER_LAYER_MAX_BYTES ||
             paint_layer_override == PAINT_LAYER_HOLD_CAPTURES ||
             rdcon->paint_layer_captures >= PAINT_LAYER_CAPTURES_PER_FRAME ||
             !paint_layer_make_room(registry, bytes, frame)) return abandon();

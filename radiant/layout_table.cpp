@@ -252,8 +252,6 @@ static bool table_cell_allows_percentage_resolution(LayoutContext* lycon,
                                                      ViewTableCell* cell);
 static bool table_cell_has_percentage_height_child(ViewTableCell* cell);
 static float table_inter_spacing(ViewTable* table, bool horizontal);
-static int table_effective_column_count(ViewTable* table, TableMetadata* meta,
-                                        const float* col_widths, int columns);
 static bool table_needs_vertical_geometry_publication(ViewTable* table);
 
 static bool table_grid_uses_vertical_inline_axis(ViewTable* table) {
@@ -2024,6 +2022,27 @@ static void table_scale_columns(float* col_widths, int columns, float scale) {
     });
 }
 
+static bool table_column_has_width(CssDeclaration* width) {
+    if (!width || !width->value) return false;
+    return width->value->type == CSS_VALUE_TYPE_PERCENTAGE ||
+        width->value->type == CSS_VALUE_TYPE_LENGTH ||
+        (width->value->type == CSS_VALUE_TYPE_NUMBER &&
+         width->value->data.number.value != 0.0);
+}
+
+// widths can change during distribution and collapse. Only the trailing empty
+// tracks need inspection, and occupancy is independent of the width stage.
+static int table_effective_column_count(ViewTable* table, TableMetadata* meta) {
+    for (int c = meta->column_count - 1; c >= 0; --c) {
+        const auto& track = meta->columns[c];
+        if (meta->col_widths[c] > 0.0001f || track.occupied) return c + 1;
+        if (track.column && track.column->specified_style && table_column_has_width(
+                style_tree_get_declaration(track.column->specified_style,
+                    table_grid_inline_size_property(table)))) return c + 1;
+    }
+    return 0;
+}
+
 static void table_position_row_group_box(ViewTable* table, TableMetadata* meta,
                                          ViewBlock* child, float* col_widths,
                                          float* col_x_positions, int columns,
@@ -2034,8 +2053,7 @@ static void table_position_row_group_box(ViewTable* table, TableMetadata* meta,
     } else {
         tbody_content_width = table_sum_span_columns(col_widths, 0, columns, columns);
         float column_spacing = table_inter_spacing(table, true);
-        int effective_columns = table_effective_column_count(
-            table, meta, col_widths, columns);
+        int effective_columns = table_effective_column_count(table, meta);
         if (column_spacing > 0.0f && effective_columns > 1) {
             tbody_content_width += (effective_columns - 1) * column_spacing;
         }
@@ -2376,7 +2394,7 @@ static float table_prepare_final_padding_box_width(ViewTable* table, TableMetada
     }
     float table_width = table_sum_span_columns(col_widths, 0, columns, columns);
     float column_spacing = table_inter_spacing(table, true);
-    int effective_columns = table_effective_column_count(table, meta, col_widths, columns);
+    int effective_columns = table_effective_column_count(table, meta);
     if (column_spacing > 0.0f) {
         if (effective_columns > 1) table_width += (effective_columns - 1) * column_spacing;
         if (effective_columns > 0) table_width += 2.0f * column_spacing;
@@ -2704,11 +2722,13 @@ typedef struct ColspanWidthContribution {
     float percentage;
 } ColspanWidthContribution;
 
-static int compare_colspan_width_contributions(ArrayListValue left, ArrayListValue right) {
-    ColspanWidthContribution* a = (ColspanWidthContribution*)left;
-    ColspanWidthContribution* b = (ColspanWidthContribution*)right;
-    if (!a || !b) return 0;
+// both solvers group shorter spans first. Source order breaks ties.
+template<bool by_column>
+static int compare_colspan_contributions(const void* left, const void* right) {
+    auto* a = static_cast<const ColspanWidthContribution*>(left);
+    auto* b = static_cast<const ColspanWidthContribution*>(right);
     if (a->span != b->span) return a->span - b->span;
+    if (by_column && a->col != b->col) return a->col - b->col;
     return a->order - b->order;
 }
 
@@ -2749,23 +2769,16 @@ static void apply_colspan_width_contribution(ViewTable* table, TableMetadata* me
     }
 }
 
-static int compare_colspan_percentage_contributions(ArrayListValue left, ArrayListValue right) {
-    auto* a = (ColspanWidthContribution*)left;
-    auto* b = (ColspanWidthContribution*)right;
-    if (a && b && a->span == b->span && a->col != b->col) return a->col - b->col;
-    return compare_colspan_width_contributions(left, right);
-}
-
-static void table_apply_colspan_percentages(TableMetadata* meta, ArrayList* contributions,
-    const float* non_spanning_maximum) {
-    // browsers resolve overlapping spans in logical column order; merge identical ranges before assigning their remainder.
-    arraylist_sort(contributions, compare_colspan_percentage_contributions);
-    for (int first = 0; first < contributions->length;) {
-        auto* cell = (ColspanWidthContribution*)contributions->data[first];
+static void table_apply_colspan_percentages(TableMetadata* meta, ColspanWidthContribution* spans,
+        int count, const float* non_spanning_maximum) {
+    // merge identical ranges in logical column order before assigning their remainder.
+    qsort(spans, count, sizeof(*spans), compare_colspan_contributions<true>);
+    for (int first = 0; first < count;) {
+        auto* cell = &spans[first];
         float percentage = cell->percentage;
         int end = first + 1;
-        while (end < contributions->length) {
-            auto* next = (ColspanWidthContribution*)contributions->data[end];
+        while (end < count) {
+            auto* next = &spans[end];
             if (next->span != cell->span || next->col != cell->col) break;
             percentage = max(percentage, next->percentage); end++;
         }
@@ -2962,21 +2975,11 @@ static void layout_column_elements(ViewTable* table, float* col_widths, float* c
     };
     auto span_has_cell = [&](int start, int span) {
         for (int col = start; col < start + span && col < columns; col++) {
-            for (int row = 0; meta && row < meta->row_count; row++) {
-                if (meta->grid(row, col)) return true;
-            }
+            if (meta->columns[col].occupied) return true;
         }
         return false;
     };
-    auto span_has_authored_width = [&](ViewElement* column) {
-        CssDeclaration* width = layout_cascaded_physical_declaration(
-            column, table_grid_inline_size_property(table));
-        if (!width || !width->value) return false;
-        return width->value->type == CSS_VALUE_TYPE_PERCENTAGE ||
-            width->value->type == CSS_VALUE_TYPE_LENGTH ||
-            (width->value->type == CSS_VALUE_TYPE_NUMBER &&
-             width->value->data.number.value != 0.0);
-    };
+    int effective_columns = table_effective_column_count(table, meta);
     table->each_column_source([&](ViewElement* source) {
         set_column_geometry(source, 0.0f, content_y_offset, 0.0f);
         if (source->view_type == RDT_VIEW_TABLE_COLUMN_GROUP)
@@ -2988,10 +2991,11 @@ static void layout_column_elements(ViewTable* table, float* col_widths, float* c
         int span = (int)min(count, (size_t)columns - first); // INT_CAST_OK: bounded column count.
         bool group = column->view_type == RDT_VIEW_TABLE_COLUMN_GROUP;
         int effective_span = span;
-        if (group) effective_span = min(span, max(0, table_effective_column_count(table, meta, col_widths, columns) - start));
+        if (group) effective_span = min(span, max(0, effective_columns - start));
         float x = layout_table_column_visual_x(table, col_widths, col_x_positions, start, span, columns);
         float width = table_column_span_width(table, col_widths, start, effective_span, columns);
-        if (!group && width <= 0.0f && !span_has_cell(start, span) && !span_has_authored_width(column)) x = 0.0f;
+        if (!group && width <= 0.0f && !span_has_cell(start, span) && !table_column_has_width(
+                layout_cascaded_physical_declaration(column, table_grid_inline_size_property(table)))) x = 0.0f;
         set_column_geometry(column, x, content_y_offset, width);
         if (container) radiant_each_table_colgroup_column(column, [&](ViewElement* child) {
             // an empty unassigned column already uses the group's local zero origin.
@@ -3058,47 +3062,26 @@ bool layout_table_column_range(ViewElement* source, size_t* first, size_t* span)
     return found;
 }
 
-ViewBlock* layout_table_find_column_source(ViewTable* table, int target_col, bool want_group) {
-    ViewBlock* found = nullptr;
-    layout_table_each_column(table, [&](ViewElement* source, size_t first, size_t span, bool) {
-        bool group = source->view_type == RDT_VIEW_TABLE_COLUMN_GROUP;
-        if (!found && group == want_group && (size_t)target_col >= first && (size_t)target_col - first < span)
-            found = lam::view_require_block(source);
-    });
-    return found;
-}
-
-static ViewBlock* find_column_element(ViewTable* table, int target_col) {
-    return layout_table_find_column_source(table, target_col, false);
-}
-
-static int table_effective_column_count(ViewTable* table, TableMetadata* meta,
-                                        const float* col_widths, int columns) {
-    int effective = 0;
-    for (int col = 0; col < columns; col++) {
-        bool active = col_widths && col_widths[col] > 0.0001f;
-        for (int row = 0; meta && row < meta->row_count && !active; row++) {
-            active = meta->grid(row, col);
-        }
-        ViewBlock* column = find_column_element(table, col);
-        if (column && column->specified_style) {
-            CssDeclaration* width = style_tree_get_declaration(
-                column->specified_style, table_grid_inline_size_property(table));
-            if (width && width->value &&
-                (width->value->type == CSS_VALUE_TYPE_PERCENTAGE ||
-                 width->value->type == CSS_VALUE_TYPE_LENGTH ||
-                 (width->value->type == CSS_VALUE_TYPE_NUMBER &&
-                  width->value->data.number.value != 0.0))) {
-                active = true;
+void layout_table_index_columns(DomElement* table, LayoutTableColumn* columns,
+        int count, bool* collapsed) {
+    struct Index {
+        LayoutTableColumn* columns;
+        size_t count;
+        bool* collapsed;
+    } index = {columns, (size_t)count, collapsed};
+    layout_table_visit_source_columns(table, &index,
+        [](void* context, DomElement* source, size_t first, size_t span, bool) {
+            auto& index = *static_cast<Index*>(context);
+            // a childless group is a span source too. Only geometric declarations own tracks.
+            bool group = layout_resolved_display(source).inner == CSS_VALUE_TABLE_COLUMN_GROUP;
+            bool collapse = index.collapsed && is_visibility_collapse(static_cast<ViewBlock*>(source));
+            for (size_t c = first; c < index.count && c - first < span; ++c) {
+                auto& track = index.columns[c];
+                DomElement*& owner = group ? track.group : track.column;
+                if (!owner) owner = source;
+                if (collapse) index.collapsed[c] = true;
             }
-        }
-        if (active) effective = col + 1;
-    }
-    return effective;
-}
-
-static ViewBlock* find_colgroup_element(ViewTable* table, int target_col) {
-    return layout_table_find_column_source(table, target_col, true);
+        });
 }
 
 static bool is_out_of_flow_table_cell_slot(View* view) {
@@ -3488,6 +3471,8 @@ static void parse_cell_attributes(LayoutContext* lycon, DomNode* cellNode, ViewT
     cell->td->col_span = 1;
     cell->td->row_span = 1;
     cell->td->col_index = -1;
+    cell->td->column = nullptr;
+    cell->td->column_group = nullptr;
     cell->td->row_index = -1;
     cell->td->first_row_baseline = -1.0f;
     cell->td->is_empty = is_cell_empty(cell) ? 1 : 0;
@@ -3867,8 +3852,9 @@ static bool table_fixup_is_outer_anonymous_table(DomElement* element) {
         strcmp(element->tag_name(), "::anon-table") == 0;
 }
 
-static void remerge_stale_anonymous_table_runs(DomElement* parent, bool table_children = false) {
-    if (!parent) return;
+static bool remerge_stale_anonymous_table_runs(DomElement* parent, bool table_children) {
+    // a source and its retained anonymous sibling must both be present.
+    if (!parent || !parent->first_child || !parent->first_child->next_sibling) return false;
     bool has_direct_source_table_internal = false;
     for (DomNode* child = parent->first_child; child; child = child->next_sibling) {
         if (!child->is_element()) continue;
@@ -3881,7 +3867,8 @@ static void remerge_stale_anonymous_table_runs(DomElement* parent, bool table_ch
             break;
         }
     }
-    if (!has_direct_source_table_internal) return;
+    if (!has_direct_source_table_internal) return false;
+    bool changed = false;
 
     for (DomNode* child = parent->first_child; child; ) {
         DomNode* next = child->next_sibling;
@@ -3890,9 +3877,11 @@ static void remerge_stale_anonymous_table_runs(DomElement* parent, bool table_ch
                 : table_fixup_is_outer_anonymous_table(child->as_element()))) {
             // new source rows/cells must join the retained anonymous run before row spans are clamped.
             layout_table_unwrap_fixup(child->as_element(), parent, next);
+            changed = true;
         }
         child = next;
     }
+    return changed;
 }
 
 static DomNode* table_run_insertion_point(ArrayList* run, DomNode* before) {
@@ -5979,7 +5968,7 @@ static CellIntrinsicWidths measure_cell_widths(LayoutContext* lycon, ViewTableCe
     bool vertical_grid = table_grid_uses_vertical_inline_axis(table);
     DomElement* cell_elem = cell->as_element();
     // CSS 2.1 §16.5: Resolve inherited text-transform for cell text measurement
-    CssEnum cell_text_transform = get_element_text_transform(cell_elem);
+    CssEnum cell_text_transform = layout_text_transform(cell_elem, TextTransformSource::Declarations);
     // CSS 2.1 §15.8: Resolve inherited font-variant for cell text measurement
     CssEnum cell_font_variant = get_element_font_variant(cell_elem);
     // CSS Generated Content §2: Materialize generated boxes before the table
@@ -6057,11 +6046,7 @@ static CellIntrinsicWidths measure_cell_widths(LayoutContext* lycon, ViewTableCe
     float min_width = 0.0f;
     // Check if we should collapse whitespace based on CSS white-space property
     bool collapse_ws = should_collapse_whitespace(cell);
-    // CSS Text 3 §5.2: word-break: break-word behaves as overflow-wrap: anywhere
-    CssEnum cell_overflow_wrap = CSS_VALUE_NORMAL;
-    CssEnum cell_word_break = CSS_VALUE_NORMAL;
-    layout_resolve_inherited_text_wrap(lycon, static_cast<DomNode*>(cell),
-                                       &cell_overflow_wrap, &cell_word_break);
+    LayoutTextBreakStyle breaks = layout_text_break_style(lycon, cell);
     // CSS 2.1: For inline content, consecutive text nodes flow on the same line.
     float inline_run_max = 0.0f;  // Running sum for current inline sequence
     float float_run_max = 0.0f;   // Sum of side-by-side floats in the current run
@@ -6137,8 +6122,9 @@ static CellIntrinsicWidths measure_cell_widths(LayoutContext* lycon, ViewTableCe
                 line_options.text_transform = cell_text_transform;
                 line_options.font_variant = cell_font_variant;
                 line_options.white_space = table_cell_white_space(cell);
-                line_options.overflow_wrap = cell_overflow_wrap;
-                line_options.word_break = cell_word_break;
+                line_options.overflow_wrap = breaks.overflow_wrap;
+                line_options.word_break = breaks.word_break;
+                line_options.line_break = breaks.line_break;
                 line_options.start_offset = inline_run_max;
                 if (cell->blk) {
                     if (cell->block()->rare().tab_size >= 0.0f) {
@@ -6373,6 +6359,7 @@ static int table_place_span(bool* occupied, TableMetadata* meta, int rows, int c
             bool& slot = meta ? meta->grid(r, c) : occupied[(size_t)r * (size_t)columns + (size_t)c];
             if (explicit_start && slot && overlap) *overlap = true;
             slot = true;
+            if (meta) meta->columns[c].occupied = true;
         }, start_col, max_col_used);
 }
 
@@ -6402,6 +6389,10 @@ static int table_place_row_cells(LayoutContext* lycon, ViewTableRow* row, int ro
         if (meta) {
             cell->td->col_index = start_col < columns ? start_col : columns - 1;
             cell->td->row_index = row_index;
+            if (cell->td->col_span > 1) ++meta->spanning_cells;
+            const auto& track = meta->columns[cell->td->col_index];
+            cell->td->column = lam::up(static_cast<ViewBlock*>(track.column));
+            cell->td->column_group = lam::up(static_cast<ViewBlock*>(track.group));
         }
     });
     return failed ? -1 : col;
@@ -6420,10 +6411,7 @@ static bool table_grid_count_admit(LayoutContext* lycon, DomElement* source, siz
     return false;
 }
 
-static TableMetadata* analyze_table_structure(LayoutContext* lycon, ViewTable* table,
-                                              ScratchScope* scope) {
-    int columns = 0;
-    int rows = 0;
+static bool analyze_table_structure(LayoutContext* lycon, ViewTable* table, int& columns, int& rows) {
     bool valid = true;
     // a numbered cell resets the source cursor; later implicit cells follow its endpoint.
     table->each_row([&](ViewTableRow* row) {
@@ -6451,8 +6439,8 @@ static TableMetadata* analyze_table_structure(LayoutContext* lycon, ViewTable* t
         if (!table_column_count_admit(lycon, source, first + span)) { valid = false; return; }
         columns = max(columns, (int)(first + span)); // INT_CAST_OK: count admitted before conversion.
     });
-    if (!valid) return nullptr;
-    if (columns <= 0 || !table_grid_count_admit(lycon, table, (size_t)columns, (size_t)rows)) return nullptr;
+    if (!valid) return false;
+    if (columns <= 0 || !table_grid_count_admit(lycon, table, (size_t)columns, (size_t)rows)) return false;
     // CSS 2.1 §17.5: a cell cannot extend beyond the last row box of its row group.
     // HTML rowspan=0 also spans only the remaining rows in the row group.
     {
@@ -6465,7 +6453,7 @@ static TableMetadata* analyze_table_structure(LayoutContext* lycon, ViewTable* t
         bool* occupied = occupied_scope.array_zero<bool>((size_t)rows * (size_t)est_cols);
         if (!occupied && rows) {
             paged_flow_layout_error(lycon, table, TYPESET_OUT_OF_MEMORY, "table grid allocation failed");
-            return nullptr;
+            return false;
         }
         int max_col_used = 0;
         int cur_row = 0;
@@ -6479,14 +6467,14 @@ static TableMetadata* analyze_table_structure(LayoutContext* lycon, ViewTable* t
             columns = max_col_used;
         }
     }
-    if (!valid) return nullptr;
-    if (!table_column_count_admit(lycon, table, (size_t)columns)) return nullptr;
-    if (!table_grid_count_admit(lycon, table, (size_t)columns, (size_t)rows)) return nullptr;
+    if (!valid) return false;
+    if (!table_column_count_admit(lycon, table, (size_t)columns)) return false;
+    if (!table_grid_count_admit(lycon, table, (size_t)columns, (size_t)rows)) return false;
     struct Definition { size_t column; uint32_t span; };
     TypedHashMap<Definition, HashMapIdentity2MemberKeyOps<Definition, &Definition::column, &Definition::span>> definitions = {};
     if (!definitions.init((size_t)columns)) {
         paged_flow_layout_error(lycon, table, TYPESET_OUT_OF_MEMORY, "table column allocation failed");
-        return nullptr;
+        return false;
     }
     layout_table_each_column(table, [&](ViewElement* source, size_t first, size_t repeat, bool container) {
         if (!valid || container) return;
@@ -6510,8 +6498,13 @@ static TableMetadata* analyze_table_structure(LayoutContext* lycon, ViewTable* t
         }
     }, true);
     definitions.destroy();
-    if (!valid) return nullptr;
-    TableMetadata* meta = table_metadata_create(scope, columns, rows);
+    return valid;
+}
+
+static bool table_place_cells(LayoutContext* lycon, ViewTable* table, TableMetadata* meta) {
+    int columns = meta->column_count, rows = meta->row_count;
+    layout_table_index_columns(table, meta->columns.get(), columns, meta->col_collapsed.get());
+    bool valid = true;
     int current_row = 0;
     table->each_row( [&](ViewTableRow* row) {
         // CSS 2.1 §17.5.5: Rows with visibility: collapse don't contribute to height
@@ -6521,13 +6514,331 @@ static TableMetadata* analyze_table_structure(LayoutContext* lycon, ViewTable* t
         if (table_place_row_cells(lycon, row, current_row, rows, columns, nullptr, meta, nullptr) < 0) valid = false;
         current_row++;
     });
-    if (!valid) return nullptr;
-    // visibility applies to each placed track, including repeated leaves and group gaps.
-    layout_table_each_column(table, [&](ViewElement* source, size_t first, size_t span, bool) {
-        if (!is_visibility_collapse(lam::view_require_block(source))) return;
-        for (size_t column = first; column < first + span; column++) meta->col_collapsed[column] = true;
+    return valid;
+}
+
+static bool table_collect_cell_widths(LayoutContext* lycon, ViewTable* table, TableMetadata* meta,
+        float table_content_width, ColspanWidthContribution* spans) {
+    int rows = meta->row_count, columns = meta->column_count;
+    float* col_widths = meta->col_widths;
+    int count = 0;
+    table->each_cell([&](ViewTableRow* row, ViewTableCell* tcell) {
+        (void)row;
+        int col = tcell->td->col_index;
+        LayoutFontScope font_scope(lycon, tcell->font);
+        bool cell_width_is_table_relative = false;
+        float cell_width = get_cell_css_width(lycon, table, tcell, table_content_width,
+            table->table_storage()->border_collapse, &cell_width_is_table_relative);
+        float cell_width_percent = get_cell_css_width_percent(lycon, table, tcell);
+        if (cell_width_percent > 0.0f && tcell->td->col_span == 1 && col >= 0 && col < meta->column_count) {
+            meta->col_percent_widths[col] = max(meta->col_percent_widths[col], cell_width_percent);
+        }
+        if (cell_width > 0 && tcell->td->col_span == 1 && col >= 0 && col < meta->column_count) {
+            meta->col_has_explicit_width[col] = true;
+        }
+        CellIntrinsicWidths widths = measure_cell_widths(
+            lycon, tcell, table->table_storage()->border_collapse);
+        float min_width = widths.min_width;
+        float pref_width = cell_width > 0.0f ? cell_width : widths.max_width;
+        if (cell_width == 0.0f) {
+            cell_width = pref_width;
+        }
+        if (should_prevent_wrapping(tcell) && pref_width < min_width) {
+            pref_width = min_width;
+            cell_width = min_width;
+        }
+        // CSS Tables 3 §3.8.2: a cell width contributes to outer max-content;
+        // outer min-content remains content/min-width based.
+        if (pref_width < min_width) pref_width = min_width;
+        if (cell_width < min_width) cell_width = min_width;
+        tcell->td->intrinsic_width = pref_width;
+        if (table->table_storage()->border_collapse) {
+            // tracks use source inline coordinates; winning edges remain physical.
+            LayoutTableAxis axis = layout_table_border_axis(table, rows, columns, false);
+            CollapsedBorder* start = layout_table_cell_resolved_border(tcell, axis.table_side(true));
+            CollapsedBorder* end = layout_table_cell_resolved_border(tcell, axis.table_side(false));
+            float half_inline_start = start ? start->width / 2.0f : 0.0f;
+            float half_inline_end = end ? end->width / 2.0f : 0.0f;
+            float collapsed_inline_edges = half_inline_start + half_inline_end;
+            pref_width += collapsed_inline_edges;
+            min_width += collapsed_inline_edges;
+            cell_width += collapsed_inline_edges;
+        }
+        if (tcell->td->col_span == 1) {
+            if (col >= 0 && col < meta->column_count) {
+                if (min_width > meta->col_min_widths[col]) {
+                    meta->col_min_widths[col] = min_width;
+                }
+                if (min_width > meta->col_single_min_widths[col]) {
+                    meta->col_single_min_widths[col] = min_width;
+                }
+                if (pref_width > meta->col_max_widths[col]) {
+                    meta->col_max_widths[col] = pref_width;
+                }
+                if (cell_width > col_widths[col]) {
+                    col_widths[col] = cell_width;
+                }
+            }
+        } else {
+            if (count < meta->spanning_cells) {
+                spans[count] = {tcell, col, tcell->td->col_span, count,
+                                min_width, pref_width, cell_width, cell_width_percent};
+            }
+            ++count;
+        }
     });
-    return meta;
+    return count == meta->spanning_cells;
+}
+
+static const float* table_collect_column_widths(LayoutContext* lycon, ViewTable* table,
+        TableMetadata* meta, float fixed_explicit_width, float* shares) {
+    int columns = meta->column_count;
+    float* col_widths = meta->col_widths;
+    bool shared = false;
+    for (int c = 0; c < columns; c++) {
+        const auto& track = meta->columns[c];
+        ViewBlock* column = static_cast<ViewBlock*>(track.column);
+        ViewBlock* group = static_cast<ViewBlock*>(track.group);
+        ViewBlock* col_elem = column ? column : group;
+        if (!col_elem) continue;
+        ViewBlock* width_source = col_elem;
+        // CSS Tables 3 §3.8.3: an automatic column takes its group's width in auto layout;
+        // fixed layout distributes the remainder among its authored auto columns instead.
+        if (column && group && fixed_explicit_width <= 0.0f &&
+            !table_css_size_is_specified(layout_cascaded_physical_declaration(
+                column->as_element(), table_grid_inline_size_property(table))))
+            width_source = group;
+        table_apply_column_constraints(lycon, table, meta, col_widths, c, col_elem,
+                                       width_source, track.occupied);
+        // paged layout validates authored shares even when the width is indefinite.
+        float share = lycon->paged ? paged_table_column_share(lycon, col_elem, fixed_explicit_width > 0.0f)
+            : radiant_table_column_share(col_elem->as_element());
+        if (shares) shares[c] = share;
+        shared |= share > 0.0f;
+    }
+    return shared ? shares : nullptr;
+}
+
+static float table_solve_fixed_columns(LayoutContext* lycon, ViewTable* table, TableMetadata* meta,
+        ArrayList* captions, float fixed_explicit_width, const float* shares) {
+    int columns = meta->column_count;
+    // caption min-content constrains the wrapper even under fixed layout;
+    // convert its track contribution back to the table's authored sizing box.
+    float caption_minimum = 0.0f;
+    for_each_table_caption(captions, [&](ViewBlock* caption, int) {
+        caption_minimum = fmaxf(caption_minimum, table_measure_caption_width_contribution(lycon, table, caption));
+    });
+    if (table->table_storage()->border_collapse || layout_uses_border_box(table))
+        caption_minimum += layout_box_metrics(table).pad_border_h;
+    fixed_explicit_width = fmaxf(fixed_explicit_width, caption_minimum);
+    float content_width = table_fixed_content_width_for_columns(
+        table, meta, fixed_explicit_width, columns);
+    ScratchScope explicit_scope(&lycon->scratch);
+    float* explicit_col_widths = explicit_scope.array_zero<float>(columns);
+    float total_explicit = 0.0f;  int unspecified_cols = 0;
+    layout_table_each_column(table, [&](ViewElement* column, size_t first, size_t, bool container) {
+        if (first >= (size_t)columns || container) return;
+        table_apply_fixed_column_css_width(lycon, column, explicit_col_widths,
+            (int)first, columns, content_width, &total_explicit); // INT_CAST_OK: validated metadata column index.
+    });
+    ViewTableRow* first_row = table->first_row();
+    if (first_row) {
+        int col = 0;
+        first_row->each_cell( [&](ViewTableCell* cell) {
+            if (col >= columns) return;
+            col += table_apply_fixed_first_row_cell_width(
+                lycon, table, cell, explicit_col_widths, col, columns,
+                content_width, &total_explicit, shares);
+        });
+    }
+    for (int col = 0; col < columns; col++) if (explicit_col_widths[col] <= 0.0f) unspecified_cols++;
+    layout_table_distribute_fixed_columns(
+        explicit_col_widths, columns, &content_width, total_explicit, unspecified_cols, shares);
+    memcpy(meta->col_widths.get(), explicit_col_widths, columns * sizeof(float));
+    table_apply_fixed_height_distribution(lycon, table, meta->row_count);
+    return fixed_explicit_width;
+}
+
+static void table_solve_auto_columns(LayoutContext* lycon, ViewTable* table, TableMetadata* meta,
+        ArrayList* captions, bool vertical_grid, bool has_direct_float, float column_spacing,
+        bool has_explicit_table_width, float explicit_table_width) {
+    int columns = meta->column_count;
+    float* col_widths = meta->col_widths;
+    float min_table_content_width = 0;  // MCW sum for table content
+    float pref_table_content_width = 0; // PCW sum for table content
+    float total_percent_col_width = 0.0f;
+    for (int i = 0; i < columns; i++) {
+        min_table_content_width += meta->col_min_widths[i];
+        pref_table_content_width += meta->col_max_widths[i];
+        // CSS Tables 3 §3.8.3 caps intrinsic percentages in logical grid order, before sizing or distribution.
+        float remaining = 100.0f - total_percent_col_width;
+        meta->col_percent_widths[i] = min(meta->col_percent_widths[i], remaining);
+        total_percent_col_width += meta->col_percent_widths[i];
+    }
+    LayoutTableColumnWidths column_measures = {meta->col_min_widths.get(), meta->col_max_widths.get(),
+        meta->col_single_min_widths.get(), meta->col_percent_widths.get(), meta->col_has_explicit_width.get(),
+        (size_t)columns};
+    float percent_preferred_content_width = layout_table_percent_preferred_width(
+        column_measures, total_percent_col_width);
+    if (percent_preferred_content_width > pref_table_content_width) {
+        pref_table_content_width = percent_preferred_content_width;
+    }
+    float border_spacing_total = 0;
+    if (column_spacing > 0.0f) {
+        int effective_columns = table_effective_column_count(table, meta);
+        border_spacing_total = effective_columns > 0
+            ? (effective_columns + 1) * column_spacing : 0.0f;
+    }
+    float min_table_width = min_table_content_width + border_spacing_total;
+    float pref_table_width = pref_table_content_width + border_spacing_total;
+    if (!vertical_grid) {
+        for_each_table_caption(captions, [&](ViewBlock* table_caption, int ci) {
+            float caption_width_contribution =
+                table_measure_caption_width_contribution(lycon, table, table_caption);
+            if (caption_width_contribution > pref_table_width) {
+                pref_table_width = caption_width_contribution;
+            }
+            if (caption_width_contribution > min_table_width) {
+                min_table_width = caption_width_contribution;
+            }
+        });
+    }
+
+    float max_available_width = 0.0f;
+    if (!has_explicit_table_width) {
+        max_available_width = table_apply_auto_available_width_constraint(
+            lycon, table, meta, &pref_table_width, min_table_width);
+    }
+    float used_table_width;
+    bool direct_float_expanded_auto_width = false;
+    if (has_explicit_table_width) {
+        float explicit_content_area = table_explicit_content_width(
+            table, meta, explicit_table_width);
+        used_table_width = explicit_content_area > min_table_width ? explicit_content_area : min_table_width;
+    } else {
+        used_table_width = max(pref_table_width, min_table_width);
+        if (has_direct_float && table->display.outer == CSS_VALUE_BLOCK &&
+            max_available_width > used_table_width) {
+            used_table_width = max_available_width;
+            direct_float_expanded_auto_width = true;
+        }
+    }
+    float available_content_width = used_table_width - border_spacing_total;
+    if (direct_float_expanded_auto_width) {
+        available_content_width = pref_table_content_width;
+    }
+    bool used_percent_distribution = layout_table_distribute_percent_columns(
+        column_measures, col_widths, total_percent_col_width,
+        available_content_width, min_table_content_width);
+    bool use_equal_distribution = table_columns_within_tolerance(meta->col_max_widths, columns, 3.0f);
+    if (!used_percent_distribution &&
+        use_equal_distribution && columns > 1 && !has_explicit_table_width) {
+        float avg_width = used_table_width / columns;
+        table_assign_columns(col_widths, columns, avg_width);
+    }
+    if (!used_percent_distribution) {
+        layout_table_distribute_auto_columns(
+            column_measures, col_widths, available_content_width,
+            min_table_content_width, pref_table_content_width);
+    }
+}
+
+struct TableWidthConstraints {
+    float specified;
+    float fixed;
+    bool valid = true;
+};
+
+static TableWidthConstraints table_solve_column_widths(LayoutContext* lycon, ViewTable* table, TableMetadata* meta,
+        ArrayList* captions, bool vertical_grid, bool has_direct_float, float column_spacing) {
+    int columns = meta->column_count;
+    float explicit_table_width = 0;
+    bool has_explicit_table_width = false;
+    float table_content_width = 0;
+    if (table->blk) {
+        // A vertical grid is stored in logical coordinates until publication,
+        // while used sizes from abspos/grid/flex layout remain physical.
+        float given_inline_size = vertical_grid ? table->block()->given_height
+                                                : table->block()->given_width;
+        if (given_inline_size >= 0.0f) {
+            explicit_table_width = given_inline_size;
+            has_explicit_table_width = true;
+        }
+    }
+    if (!has_explicit_table_width && table->node_type == DOM_NODE_ELEMENT) {
+        DomElement* dom_elem = table->as_element();
+        if (dom_elem->specified_style) {
+            CssDeclaration* width_decl = table_grid_size_declaration(
+                table, table, true);
+            if (width_decl && width_decl->value) {
+                if (width_decl->value->type == CSS_VALUE_TYPE_PERCENTAGE) {
+                    double percentage = width_decl->value->data.percentage.value;
+                    float grid_inline_basis = vertical_grid
+                        ? lycon->block.content_height
+                        : (lycon->available_space.width.is_definite()
+                            ? lycon->available_space.width.value
+                            : lycon->block.content_width);
+                    if (grid_inline_basis <= 0) {
+                        grid_inline_basis = vertical_grid
+                            ? lycon->block.given_height
+                            : lycon->line.right - lycon->line.left;
+                    }
+                    if (grid_inline_basis > 0) {
+                        explicit_table_width = grid_inline_basis * percentage / 100.0;
+                        has_explicit_table_width = true;
+                    }
+                }
+                else if (width_decl->value->type == CSS_VALUE_TYPE_LENGTH ||
+                         (width_decl->value->type == CSS_VALUE_TYPE_NUMBER &&
+                          width_decl->value->data.number.value == 0)) {
+                    float resolved_width = resolve_element_length_value(
+                        lycon, dom_elem, vertical_grid ? CSS_PROPERTY_HEIGHT : CSS_PROPERTY_WIDTH,
+                        width_decl->value);
+                    explicit_table_width = resolved_width;
+                    has_explicit_table_width = true;
+                }
+            }
+        }
+    }
+    if (explicit_table_width > 0) {
+        table_content_width = table_explicit_content_width(table, meta, explicit_table_width);
+        if (column_spacing > 0.0f) {
+            table_content_width -= (columns + 1) * column_spacing;
+        }
+    }
+    float fixed_explicit_width = table->table_storage()->table_layout == TableProp::TABLE_LAYOUT_FIXED
+        ? table_resolve_fixed_explicit_size(lycon, table, LAYOUT_AXIS_X) : 0.0f;
+    // contributions and weights expire together before row layout begins.
+    ScratchScope scope(&lycon->scratch);
+    // definite fixed tables only need cell minima when max-width constrains them.
+    bool measure_cells = fixed_explicit_width <= 0.0f ||
+        (table->blk && table->block()->given_max_width >= 0.0f);
+    int count = measure_cells ? meta->spanning_cells : 0;
+    auto* spans = count ? scope.array<ColspanWidthContribution>(count) : nullptr;
+    float* non_spanning_maximum = count ? scope.array<float>(columns) : nullptr;
+    float* weights = fixed_explicit_width > 0.0f ? scope.array_zero<float>(columns) : nullptr;
+    if ((count && (!spans || !non_spanning_maximum)) || (fixed_explicit_width > 0.0f && !weights)) {
+        paged_flow_layout_error(lycon, table, TYPESET_OUT_OF_MEMORY, "table width allocation failed");
+        return {0.0f, 0.0f, false};
+    }
+    if (measure_cells && !table_collect_cell_widths(lycon, table, meta, table_content_width, spans)) {
+        log_error("table width: spanning cells changed after placement");
+        return {0.0f, 0.0f, false};
+    }
+    const float* shares = table_collect_column_widths(lycon, table, meta, fixed_explicit_width, weights);
+    if (count) {
+        // both span solvers use the same non-spanning baseline (CSS Tables 3 §3.8.3).
+        memcpy(non_spanning_maximum, meta->col_max_widths.get(), columns * sizeof(float));
+        qsort(spans, count, sizeof(*spans), compare_colspan_contributions<false>);
+        for (int i = 0; i < count; ++i) apply_colspan_width_contribution(table, meta, &spans[i]);
+        table_apply_colspan_percentages(meta, spans, count, non_spanning_maximum);
+    }
+    if (fixed_explicit_width > 0.0f)
+        return {explicit_table_width,
+            table_solve_fixed_columns(lycon, table, meta, captions, fixed_explicit_width, shares)};
+    table_solve_auto_columns(lycon, table, meta, captions, vertical_grid, has_direct_float,
+        column_spacing, has_explicit_table_width, explicit_table_width);
+    return {explicit_table_width, 0.0f};
 }
 
 void table_auto_layout(LayoutContext* lycon, ViewTable* table,
@@ -6553,8 +6864,8 @@ void table_auto_layout(LayoutContext* lycon, ViewTable* table,
     ViewBlock* caption = caption_collection.first_caption;  // first caption (for backward-compat checks)
     float top_caption_height = caption_collection.top_height;
     float caption_height = caption_collection.total_height;
-    TableMetadata* meta = analyze_table_structure(lycon, table, &scope);
-    if (!meta) {
+    int columns = 0, rows = 0;
+    if (!analyze_table_structure(lycon, table, columns, rows)) {
         // CSS 2.1 §17.4: A table with only a caption is valid; the caption
         if (caption) {
             // CSS Tables 3 §3.5: without a grid, an auto table takes its
@@ -6669,8 +6980,12 @@ void table_auto_layout(LayoutContext* lycon, ViewTable* table,
         table_release_caption_collection(&caption_collection);
         return;
     }
-    int columns = meta->column_count;
-    int rows = meta->row_count;
+    TableMetadata storage(&scope, columns, rows);
+    TableMetadata* meta = &storage;
+    if (!table_place_cells(lycon, table, meta)) {
+        table_release_caption_collection(&caption_collection);
+        return;
+    }
     if (table->table_storage()->border_collapse) {
         layout_table_resolve_collapsed_borders(lycon, table, meta);
         const bool directions[] = {false, true};
@@ -6698,302 +7013,14 @@ void table_auto_layout(LayoutContext* lycon, ViewTable* table,
                 }
         });
     }
-    float explicit_table_width = 0;
-    bool has_explicit_table_width = false;
-    float table_content_width = 0;
     bool vertical_grid = table_grid_uses_vertical_inline_axis(table);
-    if (table->blk) {
-        // A vertical grid is stored in logical coordinates until publication,
-        // while used sizes from abspos/grid/flex layout remain physical.
-        float given_inline_size = vertical_grid ? table->block()->given_height
-                                                : table->block()->given_width;
-        if (given_inline_size >= 0.0f) {
-            explicit_table_width = given_inline_size;
-            has_explicit_table_width = true;
-        }
-    }
-    if (!has_explicit_table_width && table->node_type == DOM_NODE_ELEMENT) {
-        DomElement* dom_elem = table->as_element();
-        if (dom_elem->specified_style) {
-            CssDeclaration* width_decl = table_grid_size_declaration(
-                table, table, true);
-            if (width_decl && width_decl->value) {
-                if (width_decl->value->type == CSS_VALUE_TYPE_PERCENTAGE) {
-                    double percentage = width_decl->value->data.percentage.value;
-                    float grid_inline_basis = vertical_grid
-                        ? lycon->block.content_height
-                        : (lycon->available_space.width.is_definite()
-                            ? lycon->available_space.width.value
-                            : lycon->block.content_width);
-                    if (grid_inline_basis <= 0) {
-                        grid_inline_basis = vertical_grid
-                            ? lycon->block.given_height
-                            : lycon->line.right - lycon->line.left;
-                    }
-                    if (grid_inline_basis > 0) {
-                        explicit_table_width = grid_inline_basis * percentage / 100.0;
-                        has_explicit_table_width = true;
-                    }
-                }
-                else if (width_decl->value->type == CSS_VALUE_TYPE_LENGTH ||
-                         (width_decl->value->type == CSS_VALUE_TYPE_NUMBER &&
-                          width_decl->value->data.number.value == 0)) {
-                    float resolved_width = resolve_element_length_value(
-                        lycon, dom_elem, vertical_grid ? CSS_PROPERTY_HEIGHT : CSS_PROPERTY_WIDTH,
-                        width_decl->value);
-                    explicit_table_width = resolved_width;
-                    has_explicit_table_width = true;
-                }
-            }
-        }
-    }
-    if (explicit_table_width > 0) {
-        table_content_width = table_explicit_content_width(table, meta, explicit_table_width);
-        if (column_spacing > 0.0f) {
-            table_content_width -= (columns + 1) * column_spacing;
-        }
+    TableWidthConstraints constraints = table_solve_column_widths(lycon, table, meta,
+        captions, vertical_grid, has_direct_float, column_spacing);
+    if (!constraints.valid) {
+        table_release_caption_collection(&caption_collection);
+        return;
     }
     float* col_widths = meta->col_widths;
-    float fixed_explicit_width = table->table_storage()->table_layout == TableProp::TABLE_LAYOUT_FIXED
-        ? table_resolve_fixed_explicit_size(lycon, table, LAYOUT_AXIS_X) : 0.0f;
-    ArrayList* colspan_widths = arraylist_new(8);
-    // Definite fixed tables size tracks from columns and the first row, not cell
-    // contents. Retain intrinsic minima when max-width still consumes them.
-    bool need_intrinsic_cells = fixed_explicit_width <= 0.0f ||
-        (table->blk && table->block()->given_max_width >= 0.0f);
-    if (need_intrinsic_cells) table->each_cell( [&](ViewTableRow* row, ViewTableCell* tcell) {
-            (void)row;
-            int col = tcell->td->col_index;
-            LayoutFontScope font_scope(lycon);
-            if (tcell->font) {
-                setup_font(lycon->ui_context, &lycon->font, tcell->font);
-            }
-            bool cell_width_is_table_relative = false;
-            float cell_width = get_cell_css_width(lycon, table, tcell, table_content_width,
-                table->table_storage()->border_collapse, &cell_width_is_table_relative);
-            float cell_width_percent = get_cell_css_width_percent(lycon, table, tcell);
-            if (cell_width_percent > 0.0f && tcell->td->col_span == 1 && col >= 0 && col < meta->column_count) {
-                meta->col_percent_widths[col] = max(meta->col_percent_widths[col], cell_width_percent);
-            }
-            if (cell_width > 0 && tcell->td->col_span == 1 && col >= 0 && col < meta->column_count) {
-                meta->col_has_explicit_width[col] = true;
-            }
-            CellIntrinsicWidths widths = measure_cell_widths(
-                lycon, tcell, table->table_storage()->border_collapse);
-            float min_width = widths.min_width;
-            float pref_width = cell_width > 0.0f ? cell_width : widths.max_width;
-            if (cell_width == 0.0f) {
-                cell_width = pref_width;
-            }
-            if (should_prevent_wrapping(tcell) && pref_width < min_width) {
-                pref_width = min_width;
-                cell_width = min_width;
-            }
-            // CSS Tables 3 §3.8.2: a cell width contributes to outer max-content;
-            // outer min-content remains content/min-width based.
-            if (pref_width < min_width) pref_width = min_width;
-            if (cell_width < min_width) cell_width = min_width;
-            tcell->td->intrinsic_width = pref_width;
-            if (table->table_storage()->border_collapse) {
-                // tracks use source inline coordinates; winning edges remain physical.
-                LayoutTableAxis axis = layout_table_border_axis(table, rows, columns, false);
-                CollapsedBorder* start = layout_table_cell_resolved_border(tcell, axis.table_side(true));
-                CollapsedBorder* end = layout_table_cell_resolved_border(tcell, axis.table_side(false));
-                float half_inline_start = start ? start->width / 2.0f : 0.0f;
-                float half_inline_end = end ? end->width / 2.0f : 0.0f;
-                float collapsed_inline_edges = half_inline_start + half_inline_end;
-                pref_width += collapsed_inline_edges;
-                min_width += collapsed_inline_edges;
-                cell_width += collapsed_inline_edges;
-            }
-            if (tcell->td->col_span == 1) {
-                if (col >= 0 && col < meta->column_count) {
-                    if (min_width > meta->col_min_widths[col]) {
-                        meta->col_min_widths[col] = min_width;
-                    }
-                    if (min_width > meta->col_single_min_widths[col]) {
-                        meta->col_single_min_widths[col] = min_width;
-                    }
-                    if (pref_width > meta->col_max_widths[col]) {
-                        meta->col_max_widths[col] = pref_width;
-                    }
-                    if (cell_width > col_widths[col]) {
-                        col_widths[col] = cell_width;
-                    }
-                }
-            } else {
-                ColspanWidthContribution* contribution =
-                    (ColspanWidthContribution*)mem_calloc(1, sizeof(ColspanWidthContribution), MEM_CAT_LAYOUT); // OBJ_HEAP_OK: colspan contribution; released after the colspan pass in this function
-                contribution->cell = tcell;
-                contribution->col = col;
-                contribution->span = tcell->td->col_span;
-                contribution->order = colspan_widths->length;
-                contribution->min_width = min_width;
-                contribution->pref_width = pref_width;
-                contribution->cell_width = cell_width;
-                contribution->percentage = cell_width_percent;
-                arraylist_append(colspan_widths, contribution);
-            }
-    });
-    float* shares = scope.array_zero<float>(columns);
-    bool shared = false;
-    for (int c = 0; c < columns; c++) {
-        ViewBlock* column = find_column_element(table, c);
-        ViewBlock* group = find_colgroup_element(table, c);
-        ViewBlock* col_elem = column ? column : group;
-        if (!col_elem) continue;
-        ViewBlock* width_source = col_elem;
-        // CSS Tables 3 §3.8.3: an automatic column takes its group's width in auto layout;
-        // fixed layout distributes the remainder among its authored auto columns instead.
-        if (column && group && fixed_explicit_width <= 0.0f &&
-            !table_css_size_is_specified(layout_cascaded_physical_declaration(
-                column->as_element(), table_grid_inline_size_property(table))))
-            width_source = group;
-        bool has_cell = false;
-        for (int r = 0; r < meta->row_count && !has_cell; r++) {
-            has_cell = meta->grid(r, c);
-        }
-        table_apply_column_constraints(lycon, table, meta, col_widths, c, col_elem,
-                                       width_source, has_cell);
-        shares[c] = lycon->paged ? paged_table_column_share(lycon, col_elem, fixed_explicit_width > 0.0f)
-            : radiant_table_column_share(col_elem->as_element());
-        shared |= shares[c] > 0.0f;
-    }
-    // column constraints belong to the non-spanning baseline used by both span solvers (CSS Tables 3 §3.8.3).
-    float* non_spanning_maximum = scope.array_zero<float>(columns);
-    memcpy(non_spanning_maximum, meta->col_max_widths.get(), columns * sizeof(float));
-    arraylist_sort(colspan_widths, compare_colspan_width_contributions);
-    for (int i = 0; i < colspan_widths->length; i++) {
-        apply_colspan_width_contribution(table, meta, (ColspanWidthContribution*)colspan_widths->data[i]);
-    }
-    table_apply_colspan_percentages(meta, colspan_widths, non_spanning_maximum);
-    for (int i = 0; i < colspan_widths->length; i++) {
-        lam::Temp<ColspanWidthContribution> owned((ColspanWidthContribution*)colspan_widths->data[i]);
-    }
-    arraylist_free(colspan_widths);
-    float fixed_table_width = 0;
-    if (table->table_storage()->table_layout == TableProp::TABLE_LAYOUT_FIXED) {
-        // caption min-content constrains the wrapper even under fixed layout;
-        // convert its track contribution back to the table's authored sizing box.
-        if (fixed_explicit_width > 0.0f) {
-            float caption_minimum = 0.0f;
-            for_each_table_caption(captions, [&](ViewBlock* caption, int) {
-                caption_minimum = fmaxf(caption_minimum, table_measure_caption_width_contribution(lycon, table, caption));
-            });
-            if (table->table_storage()->border_collapse || layout_uses_border_box(table))
-                caption_minimum += layout_box_metrics(table).pad_border_h;
-            fixed_explicit_width = fmaxf(fixed_explicit_width, caption_minimum);
-        }
-        fixed_table_width = fixed_explicit_width;
-      if (fixed_explicit_width > 0) {
-        float content_width = table_fixed_content_width_for_columns(
-            table, meta, fixed_explicit_width, columns);
-        ScratchScope explicit_scope(&lycon->scratch);
-        float* explicit_col_widths = explicit_scope.array_zero<float>(columns);
-        float total_explicit = 0.0f;  int unspecified_cols = 0;
-        layout_table_each_column(table, [&](ViewElement* column, size_t first, size_t, bool container) {
-            if (first >= (size_t)columns || container) return;
-            table_apply_fixed_column_css_width(lycon, column, explicit_col_widths,
-                (int)first, columns, content_width, &total_explicit); // INT_CAST_OK: validated metadata column index.
-        });
-        ViewTableRow* first_row = table->first_row();
-        if (first_row) {
-            int col = 0;
-            first_row->each_cell( [&](ViewTableCell* cell) {
-                if (col >= columns) return;
-                col += table_apply_fixed_first_row_cell_width(
-                    lycon, table, cell, explicit_col_widths, col, columns,
-                    content_width, &total_explicit, shares);
-            });
-        }
-        for (int col = 0; col < columns; col++) if (explicit_col_widths[col] <= 0.0f) unspecified_cols++;
-        layout_table_distribute_fixed_columns(
-            explicit_col_widths, columns, &content_width, total_explicit, unspecified_cols, shared ? shares : nullptr);
-        memcpy(col_widths, explicit_col_widths, columns * sizeof(float));
-        table_apply_fixed_height_distribution(lycon, table, rows);
-      } // end if (fixed_explicit_width > 0)
-    }
-    if (table->table_storage()->table_layout != TableProp::TABLE_LAYOUT_FIXED || fixed_table_width == 0) {
-    float min_table_content_width = 0;  // MCW sum for table content
-    float pref_table_content_width = 0; // PCW sum for table content
-    for (int i = 0; i < columns; i++) {
-        min_table_content_width += meta->col_min_widths[i];
-        pref_table_content_width += meta->col_max_widths[i];
-    }
-    float total_percent_col_width = 0.0f;
-    for (int i = 0; i < columns; i++) {
-        // CSS Tables 3 §3.8.3 caps intrinsic percentages in logical grid order, before sizing or distribution.
-        float remaining = 100.0f - total_percent_col_width;
-        meta->col_percent_widths[i] = min(meta->col_percent_widths[i], remaining);
-        total_percent_col_width += meta->col_percent_widths[i];
-    }
-    LayoutTableColumnWidths column_measures = {meta->col_min_widths.get(), meta->col_max_widths.get(),
-        meta->col_single_min_widths.get(), meta->col_percent_widths.get(), meta->col_has_explicit_width.get(),
-        (size_t)columns};
-    float percent_preferred_content_width = layout_table_percent_preferred_width(
-        column_measures, total_percent_col_width);
-    if (percent_preferred_content_width > pref_table_content_width) {
-        pref_table_content_width = percent_preferred_content_width;
-    }
-    float border_spacing_total = 0;
-    if (column_spacing > 0.0f) {
-        int effective_columns = table_effective_column_count(table, meta, col_widths, columns);
-        border_spacing_total = effective_columns > 0
-            ? (effective_columns + 1) * column_spacing : 0.0f;
-    }
-    float min_table_width = min_table_content_width + border_spacing_total;
-    float pref_table_width = pref_table_content_width + border_spacing_total;
-    if (!vertical_grid) {
-        for_each_table_caption(captions, [&](ViewBlock* table_caption, int ci) {
-            float caption_width_contribution =
-                table_measure_caption_width_contribution(lycon, table, table_caption);
-            if (caption_width_contribution > pref_table_width) {
-                pref_table_width = caption_width_contribution;
-            }
-            if (caption_width_contribution > min_table_width) {
-                min_table_width = caption_width_contribution;
-            }
-        });
-    }
-
-    float max_available_width = 0.0f;
-    if (!has_explicit_table_width) {
-        max_available_width = table_apply_auto_available_width_constraint(
-            lycon, table, meta, &pref_table_width, min_table_width);
-    }
-    float used_table_width;
-    bool direct_float_expanded_auto_width = false;
-    if (has_explicit_table_width) {
-        float explicit_content_area = table_explicit_content_width(
-            table, meta, explicit_table_width);
-        used_table_width = explicit_content_area > min_table_width ? explicit_content_area : min_table_width;
-    } else {
-        used_table_width = max(pref_table_width, min_table_width);
-        if (has_direct_float && table->display.outer == CSS_VALUE_BLOCK &&
-            max_available_width > used_table_width) {
-            used_table_width = max_available_width;
-            direct_float_expanded_auto_width = true;
-        }
-    }
-    float available_content_width = used_table_width - border_spacing_total;
-    if (direct_float_expanded_auto_width) {
-        available_content_width = pref_table_content_width;
-    }
-    bool used_percent_distribution = layout_table_distribute_percent_columns(
-        column_measures, col_widths, total_percent_col_width,
-        available_content_width, min_table_content_width);
-    bool use_equal_distribution = table_columns_within_tolerance(meta->col_max_widths, columns, 3.0f);
-    if (!used_percent_distribution &&
-        use_equal_distribution && columns > 1 && !has_explicit_table_width) {
-        float avg_width = used_table_width / columns;
-        table_assign_columns(col_widths, columns, avg_width);
-    }
-    if (!used_percent_distribution) {
-        layout_table_distribute_auto_columns(
-            column_measures, col_widths, available_content_width,
-            min_table_content_width, pref_table_content_width);
-    }
-    } // End of auto layout algorithm guard
     float table_padding_horizontal = 0.0f;
     float table_width = table_prepare_final_padding_box_width(
         table, meta, col_widths, columns, &table_padding_horizontal);
@@ -7003,8 +7030,7 @@ void table_auto_layout(LayoutContext* lycon, ViewTable* table,
         vertical_grid_inline_extent = table_sum_span_columns(
             col_widths, 0, columns, columns);
         if (column_spacing > 0.0f) {
-            int effective_grid_columns = table_effective_column_count(
-                table, meta, col_widths, columns);
+            int effective_grid_columns = table_effective_column_count(table, meta);
             if (effective_grid_columns > 1) {
                 vertical_grid_inline_extent +=
                     (effective_grid_columns - 1) * column_spacing;
@@ -7023,15 +7049,15 @@ void table_auto_layout(LayoutContext* lycon, ViewTable* table,
         // The physical block-axis constraint is applied to the logical block
         // extent below; it must not replace the independently sized inline grid.
     }
-    if (table->table_storage()->table_layout == TableProp::TABLE_LAYOUT_FIXED && fixed_table_width > 0) {
-        float css_padding_box = table_fixed_css_padding_box_width(table, meta, fixed_table_width);
+    if (constraints.fixed > 0.0f) {
+        float css_padding_box = table_fixed_css_padding_box_width(table, meta, constraints.fixed);
         if (css_padding_box > table_width) {
             table_width = css_padding_box;
         }
     }
-    else if (explicit_table_width > 0 && table->table_storage()->border_collapse) {
+    else if (constraints.specified > 0 && table->table_storage()->border_collapse) {
         float bc_outer_half = meta->collapsed_border_left / 2.0f + meta->collapsed_border_right / 2.0f;
-        float bc_content_area = explicit_table_width - bc_outer_half;
+        float bc_content_area = constraints.specified - bc_outer_half;
         if (bc_content_area > table_width) {
             table_width = bc_content_area;
         }
@@ -7053,7 +7079,7 @@ void table_auto_layout(LayoutContext* lycon, ViewTable* table,
         col_x_positions[0] += column_spacing;
     }
     // CSS 2.1 Column Position Calculation (Section 17.5)
-    int effective_columns = table_effective_column_count(table, meta, col_widths, columns);
+    int effective_columns = table_effective_column_count(table, meta);
     for (int i = 1; i <= columns; i++) {
         col_x_positions[i] = i <= effective_columns
             ? col_x_positions[i-1] + col_widths[i-1] : col_x_positions[0];
@@ -7423,9 +7449,7 @@ void table_auto_layout(LayoutContext* lycon, ViewTable* table,
     arraylist_free(body_groups);
     arraylist_free(ordered_elements);
     if (lycon->paged) paged_table_grid(lycon, table, meta, col_x_positions);
-    table_metadata_destroy(meta);
     table_release_caption_collection(&caption_collection);
-    #undef GRID
 }
 
 
@@ -7475,28 +7499,24 @@ bool wrap_orphaned_table_children(LayoutContext* lycon, DomElement* parent) {
     // display:contents has no independent formatting context; its flattened
     // children must be repaired by the nearest real table parent.
     if (layout_resolved_display((void*)parent).outer == CSS_VALUE_CONTENTS) return false;
-    remerge_stale_anonymous_table_runs(parent);
+    // ordinary flow needs a single classification walk. Only a retained
+    // anonymous table can need merging with newly authored siblings.
     bool has_table_internal = false;
     bool has_retained_fixup = false;
-    for (DomNode* child = parent->first_child; child; child = child->next_sibling) {
-        if (!child->is_element()) continue;
-        if (child->as_element()->is_table_fixup()) {
-            has_retained_fixup = true;
-            continue;
+    auto classify_children = [&]() {
+        has_table_internal = has_retained_fixup = false;
+        for (DomNode* child = parent->first_child; child; child = child->next_sibling) {
+            if (!child->is_element()) continue;
+            if (child->as_element()->is_table_fixup()) has_retained_fixup = true;
+            else if (!has_table_internal) has_table_internal = table_child_requires_anonymous_fixup(child);
+            if (has_retained_fixup && has_table_internal) break;
         }
-        if (table_child_requires_anonymous_fixup(child)) {
-            has_table_internal = true;
-            break;
-        }
-    }
-    // Refresh only when this parent owns a retained fixup; recursively walking
-    // ordinary descendants here makes intrinsic sizing quadratic in deep trees.
-    if (has_retained_fixup || has_table_internal) {
-        layout_refresh_anonymous_table_fixup_inheritance(lycon, parent);
-    }
-    if (!has_table_internal) {
-        return false;
-    }
+    };
+    classify_children();
+    if (has_retained_fixup && remerge_stale_anonymous_table_runs(parent, false)) classify_children();
+    if (!has_retained_fixup && !has_table_internal) return false;
+    layout_refresh_anonymous_table_fixup_inheritance(lycon, parent);
+    if (!has_table_internal) return false;
     DomNode* child = parent->first_child;
     bool wrapped_any = false;
     while (child) {

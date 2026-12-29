@@ -91,8 +91,9 @@ build/test/test_layout_baseline: test/test_layout_baseline.cpp build/lib/$(PROFI
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(PLATFORM_FLAGS) $(RADIANT_CPPFLAGS) $(DEFINES) $(CXXFLAGS) -std=c++17 $< build/lib/$(PROFILE)/libradiant.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-input.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-lib.a $(GTEST_FLAGS) $(NATIVE_CLOSURE_LIBS) -o $@
 
-# Some isolated native suites supply their own host and renderer functions.
-build/test/test_layout_custom_gtest: test/test_layout_custom_gtest.cpp test/test_unlinked_layout_stubs.cpp build/lib/$(PROFILE)/libradiant.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-input.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-lib.a
+# custom layout uses isolated providers. Resolve style and form hooks here
+# so the archive does not pull in a second layout host.
+build/test/test_layout_custom_gtest: test/test_layout_custom_gtest.cpp test/test_unlinked_layout_stubs.cpp test/test_unlinked_style_stubs.cpp build/lib/$(PROFILE)/libradiant.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-input.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-lib.a
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(PLATFORM_FLAGS) $(RADIANT_CPPFLAGS) $(DEFINES) $(CXXFLAGS) -std=c++17 $^ $(GTEST_FLAGS) $(NATIVE_CLOSURE_LIBS) -o $@
 
@@ -116,13 +117,9 @@ build/test/test_retained_display_list_gtest: test/test_retained_display_list_gte
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(PLATFORM_FLAGS) $(RADIANT_CPPFLAGS) $(DEFINES) $(CXXFLAGS) -std=c++17 $^ $(GTEST_FLAGS) $(NATIVE_CLOSURE_LIBS) -o $@
 
-# The state-store slice uses input-owned test utility providers.
+# native tests share the input-owned test utilities.
 $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-test-utils.a: | input-deps
 	$(MAKE) -C "$(INPUT_ROOT)" PROFILE="$(PROFILE)" build/lib/$(PROFILE)/liblambda-test-utils.a
-
-build/test/test_state_store_gtest: test/test_state_store_gtest.cpp test/test_state_store_stubs.cpp build/lib/$(PROFILE)/libradiant.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-test-utils.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-input.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-lib.a
-	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(PLATFORM_FLAGS) $(RADIANT_CPPFLAGS) $(DEFINES) $(CXXFLAGS) -std=c++17 $^ $(GTEST_FLAGS) $(NATIVE_CLOSURE_LIBS) -o $@
 
 # The scheduler test supplies its isolated visibility host.
 build/test/test_animation_gtest: test/test_animation_gtest.cpp test/test_animation_host_stubs.cpp build/lib/$(PROFILE)/libradiant.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-lib.a
@@ -159,6 +156,9 @@ endif
 LAMBDA_RUNTIME_LIB = $(LAMBDA_ROOT)/build/lib/native/$(PROFILE)/liblambda-rt-cpp.a
 LAMBDA_ADAPTER_LIB = $(LAMBDA_ROOT)/build/lib/native/$(PROFILE)/liblambda-radiant-adapter-cpp.a
 LAMBDA_MIR_LIB = $(LAMBDA_ROOT)/lambda/mir/libmir.a
+# the optional scripting host can pull WebRTC from io_connectivity.o.
+# keep its installed providers outside the runtime-free archive and native tests.
+LAMBDA_CONNECTIVITY_LIBS ?= $(wildcard $(LAMBDA_ROOT)/build/deps/connectivity/lib/*.a)
 LAMBDA_RUNTIME_MAKE_CONFIG ?= $(PROFILE)_native
 LAYOUT_BASELINE_SUITES ?= baseline baseline-js
 LAYOUT_BASELINE_CONCURRENCY ?= 4
@@ -181,7 +181,8 @@ $(LAMBDA_MIR_LIB):
 	$(CXX) $(CPPFLAGS) $(PLATFORM_FLAGS) $(RADIANT_CPPFLAGS) $(DEFINES) $(CXXFLAGS) -std=c++17 $< \
 	  $(LAMBDA_RUNTIME_LIB) $(LAMBDA_ADAPTER_LIB) build/lib/$(PROFILE)/libradiant.a \
 	  $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-input.a $(INPUT_ROOT)/build/lib/$(PROFILE)/liblambda-lib.a \
-	  $(LAMBDA_RUNTIME_LIB) $(LAMBDA_ADAPTER_LIB) $(LAMBDA_MIR_LIB) $(NATIVE_CLOSURE_LIBS) -o $@
+	  $(LAMBDA_RUNTIME_LIB) $(LAMBDA_ADAPTER_LIB) $(LAMBDA_MIR_LIB) \
+	  $(LAMBDA_CONNECTIVITY_LIBS) $(NATIVE_CLOSURE_LIBS) -o $@
 .PHONY: test-navigation-cli
 test-navigation-cli: $(LAYOUT_EXE_DEP)
 	$(PYTHON) test/test_navigation_cli.py --host "$(LAMBDA_HOST)" --layout-host "$(RADIANT_EXE)" --lambda-root "$(LAMBDA_ROOT)"
@@ -385,21 +386,23 @@ test-scene3d-shader-environment:
 	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_ENVIRONMENT_TEST=owned "$(LAMBDA_HOST)" view test/fixtures/scene3d/shader-environment.ls --headless --event-file test/fixtures/scene3d/shader-environment-none.json > temp/shader-environment-owned.log 2>&1; then cat temp/shader-environment-owned.log; exit 1; fi
 	@grep -F "shader environment input uniforms are host-owned" temp/shader-environment-owned.log > /dev/null
 
+picture_comma := ,
+scene3d_picture = LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=$(1) "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture$(2).json
+define reject_picture
+	@if $(call scene3d_picture,$(1)) > temp/picture-$(1).log 2>&1; then cat temp/picture-$(1).log; exit 1; fi
+	@grep -F "$(2)" temp/picture-$(1).log > /dev/null
+endef
 .PHONY: test-scene3d-picture
 test-scene3d-picture:
-	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json
-	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=flat "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture-flat.json
+	$(call scene3d_picture)
+	$(call scene3d_picture,flat,-flat)
+	$(call scene3d_picture,limit)
 	@mkdir -p temp
-	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=self "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-self.log 2>&1; then cat temp/picture-self.log; exit 1; fi
-	@grep -F "a picture's content cannot sample its own picture" temp/picture-self.log > /dev/null
-	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=nested "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-nested.log 2>&1; then cat temp/picture-nested.log; exit 1; fi
-	@grep -F "pictures cannot sit inside environments, LODs or pictures" temp/picture-nested.log > /dev/null
-	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=camera "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-camera.log 2>&1; then cat temp/picture-camera.log; exit 1; fi
-	@grep -F "pictures hold groups and drawables only" temp/picture-camera.log > /dev/null
-	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=five "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-five.log 2>&1; then cat temp/picture-five.log; exit 1; fi
-	@grep -F "a scene holds at most four pictures" temp/picture-five.log > /dev/null
-	@if LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline SCENE3D_PICTURE_TEST=size "$(LAMBDA_HOST)" view test/fixtures/scene3d/picture.ls --headless --event-file test/fixtures/scene3d/picture.json > temp/picture-size.log 2>&1; then cat temp/picture-size.log; exit 1; fi
-	@grep -F "picture requires a unique ID without dots and integer width and height from 1 to 4096" temp/picture-size.log > /dev/null
+	$(call reject_picture,self,a picture's content cannot sample its own picture)
+	$(call reject_picture,nested,pictures cannot sit inside environments$(picture_comma) LODs or pictures)
+	$(call reject_picture,camera,pictures hold groups and drawables only)
+	$(call reject_picture,overflow,a scene holds at most eight pictures)
+	$(call reject_picture,size,picture requires a unique ID without dots and integer width and height from 1 to 4096)
 
 .PHONY: test-scene3d-linear-transparency
 test-scene3d-linear-transparency:

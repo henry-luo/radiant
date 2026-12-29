@@ -76,13 +76,17 @@ struct RenderPathSvgWriter {
     bool has_command;
 };
 
-static void render_path_svg_number(RenderPathSvgWriter* writer, float value) {
+void render_path_append_svg_number(StrBuf* out, float value, int precision, bool roundtrip) {
     char formatted[64];
-    str_fmt(formatted, sizeof(formatted), "%.*f", writer->precision, value);
-    // retain exact short spellings; rounded control points otherwise change curve coverage.
-    if (writer->roundtrip && strtof(formatted, nullptr) != value)
-        strbuf_append_format(writer->out, "%.9g", value);
-    else strbuf_append_str(writer->out, formatted);
+    str_fmt(formatted, sizeof(formatted), "%.*f", precision, value);
+    // rounded controls, dash periods and gradient vectors change pixel coverage on replay.
+    if (roundtrip && strtof(formatted, nullptr) != value)
+        strbuf_append_format(out, "%.9g", value);
+    else strbuf_append_str(out, formatted);
+}
+
+static void render_path_svg_number(RenderPathSvgWriter* writer, float value) {
+    render_path_append_svg_number(writer->out, value, writer->precision, writer->roundtrip);
 }
 
 static void render_path_svg_command(RenderPathSvgWriter* writer, char code,

@@ -32,11 +32,6 @@ static void render_raster_profile_block(RasterRenderContext* rdcon, ViewBlock* b
         time_elapsed_ms_f(start, end));
 }
 
-static void render_raster_retained_media(RasterRenderContext* rdcon, ViewBlock* block,
-                                         RenderRasterBlockFn render_content) {
-    render_block_view_content(rdcon,block,render_content);
-}
-
 static void render_raster_dispatch_block(RasterRenderContext* rdcon, ViewBlock* block,
                                          bool skip_positioned_in_normal_flow) {
     if (!rdcon || !block) return;
@@ -45,8 +40,12 @@ static void render_raster_dispatch_block(RasterRenderContext* rdcon, ViewBlock* 
         RasterRenderContext* context;
         BlockBlot saved;
         bool active;
-        ~FixedFrameScope() { if (active) context->block = saved; }
-    } fixed_frame = {rdcon, rdcon->block, fixed.x != 0.0f || fixed.y != 0.0f};
+        RenderBlockVisit* previous;
+        ~FixedFrameScope() {
+            context->visit = previous;
+            if (active) context->block = saved;
+        }
+    } fixed_frame = {rdcon, rdcon->block, fixed.x != 0.0f || fixed.y != 0.0f, rdcon->visit};
     rdcon->block.x += fixed.x * rdcon->raster_scale;
     rdcon->block.y += fixed.y * rdcon->raster_scale;
     render_profiler_increment(rdcon->profiler, RENDER_PROFILE_DISPATCH);
@@ -73,23 +72,22 @@ static void render_raster_dispatch_block(RasterRenderContext* rdcon, ViewBlock* 
         return;
     }
 
-    if (render_block_viewport_misses(rdcon, block)) {
-        return;
-    }
+    RenderBlockVisit visit = {};
+    rdcon->visit = &visit;
+    if (render_block_viewport_misses(rdcon, block)) return;
+    visit.viewport_admitted = true;
 
     if (block->view_type == RDT_VIEW_LIST_ITEM) {
         render_litem_view(rdcon, block);
         return;
     }
 
-    if (render_trace_enabled()) {
-    }
     if (block->form_control()) {
         if (render_trace_enabled()) log_debug("[RENDER DISPATCH] calling render_block_view for form control");
         render_block_view(rdcon, block);
     }
     else if (block->tag_id == MARKUP_NAME_GEOMAP) {
-        render_raster_retained_media(rdcon, block, render_geomap_content);
+        render_block_view_content(rdcon, block, render_geomap_content);
     }
     else if (block->tag_id == MARKUP_NAME_SCENE3D) {
         // project mutations before checking retained fragments, including changes to non-layout scene children;
@@ -97,11 +95,11 @@ static void render_raster_dispatch_block(RasterRenderContext* rdcon, ViewBlock* 
         Rect rect=render_geometry_block_content_rect(&rdcon->block,block,rdcon->raster_scale);
         scene3d_frame(block->as_element(),rdcon->ui_context,rect.width/rdcon->raster_scale,
             rect.height/rdcon->raster_scale,rdcon->raster_scale,!rdcon->compositor.get());
-        render_raster_retained_media(rdcon, block, render_scene3d_content);
+        render_block_view_content(rdcon, block, render_scene3d_content);
     }
     else if (block->tag_id == MARKUP_NAME_CANVAS) {
         if (render_trace_enabled()) log_debug("[RENDER DISPATCH] calling render_canvas_content for <canvas>");
-        render_raster_retained_media(rdcon, block, render_canvas_content);
+        render_block_view_content(rdcon, block, render_canvas_content);
     }
     else if ((block->embed && block->embedp()->img) || render_media_image_alternative(block)) {
         if (render_trace_enabled()) log_debug("[RENDER DISPATCH] calling render_image_view");
@@ -109,11 +107,11 @@ static void render_raster_dispatch_block(RasterRenderContext* rdcon, ViewBlock* 
     }
     else if (block->tag_id == MARKUP_NAME_VIDEO && block->embed) {
         if (render_trace_enabled()) log_debug("[RENDER DISPATCH] calling render_video_content for <video>");
-        render_raster_retained_media(rdcon, block, render_video_content);
+        render_block_view_content(rdcon, block, render_video_content);
     }
     else if (render_media_is_webview_layer(block)) {
         if (render_trace_enabled()) log_debug("[RENDER DISPATCH] calling render_webview_layer_content");
-        render_raster_retained_media(rdcon, block, render_webview_layer_content);
+        render_block_view_content(rdcon, block, render_webview_layer_content);
     }
     else if (block->embed && block->embedp()->doc) {
         render_embed_doc(rdcon, block);
@@ -124,12 +122,8 @@ static void render_raster_dispatch_block(RasterRenderContext* rdcon, ViewBlock* 
     else {
         // Skip only absolute/fixed positioned elements - they are rendered separately.
         // float roots are selected by the shared paint-phase walk.
-        if (skip_positioned_in_normal_flow && block->position &&
-            (block->positionp()->position == CSS_VALUE_ABSOLUTE ||
-             block->positionp()->position == CSS_VALUE_FIXED)) {
-        } else {
+        if (!skip_positioned_in_normal_flow || !layout_view_is_abs_or_fixed(block))
             render_block_view(rdcon, block);
-        }
     }
 }
 

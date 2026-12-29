@@ -2860,8 +2860,7 @@ static int64_t get_style_pass_cascade_priority(LayoutContext* lycon,
 
 // CSS 2.1 §9.7: Apply blockification for floated or absolutely positioned elements
 DisplayValue blockify_display(DisplayValue display) {
-    if (is_table_internal_display(display.inner) ||
-        css_display_is_ruby_internal(display.inner)) {
+    if (css_display_is_internal(display.inner)) {
         // CSS Display §2.7: blockifying an internal box removes its internal role.
         return DisplayValue{CSS_VALUE_BLOCK, CSS_VALUE_FLOW};
     }
@@ -2876,8 +2875,8 @@ DisplayValue blockify_display(DisplayValue display) {
     return display;
 }
 
-DisplayValue blockify_top_layer_display(DisplayValue display) {
-    // in the top layer, even display:contents has a principal box.
+DisplayValue blockify_root_or_top_layer_display(DisplayValue display) {
+    // the root and top-layer elements generate a principal box even for display:contents.
     return display.outer == CSS_VALUE_CONTENTS
         ? DisplayValue{CSS_VALUE_BLOCK, CSS_VALUE_FLOW} : blockify_display(display);
 }
@@ -2912,7 +2911,7 @@ DisplayValue css_default_display_for_element(DomElement* dom_elem, DomNode* node
         MARKUP_NAME_FOOTER, MARKUP_NAME_ARTICLE, MARKUP_NAME_ASIDE,
         MARKUP_NAME_NAV, MARKUP_NAME_ADDRESS, MARKUP_NAME_BLOCKQUOTE,
         MARKUP_NAME_DETAILS, MARKUP_NAME_DIALOG, MARKUP_NAME_FIGURE,
-        MARKUP_NAME_FIGCAPTION, MARKUP_NAME_HGROUP, MARKUP_NAME_PRE,
+        MARKUP_NAME_FIGCAPTION, MARKUP_NAME_HGROUP,
         MARKUP_NAME_FIELDSET, MARKUP_NAME_LEGEND, MARKUP_NAME_FORM,
         MARKUP_NAME_MENU, MARKUP_NAME_FRAMESET};
     static const NameId replaced_tags[] = {
@@ -2927,7 +2926,8 @@ DisplayValue css_default_display_for_element(DomElement* dom_elem, DomNode* node
         MARKUP_NAME_DATALIST};
     static const NameId flow_block_tags[] = {
         MARKUP_NAME_OPTION, MARKUP_NAME_OPTGROUP};
-    if (layout_tag_in_list(tag_id, block_tags, sizeof(block_tags) / sizeof(*block_tags)) ||
+    if (layout_tag_is_preformatted_block(tag_id) ||
+        layout_tag_in_list(tag_id, block_tags, sizeof(block_tags) / sizeof(*block_tags)) ||
         layout_tag_in_list(tag_id, flow_block_tags,
                            sizeof(flow_block_tags) / sizeof(*flow_block_tags))) {
         return {CSS_VALUE_BLOCK, CSS_VALUE_FLOW};
@@ -2969,7 +2969,8 @@ DisplayValue css_default_display_for_element(DomElement* dom_elem, DomNode* node
     if (tag_id == MARKUP_NAME_CAPTION) return {CSS_VALUE_BLOCK, CSS_VALUE_TABLE_CAPTION};
     if (tag_id == MARKUP_NAME_HR) return {CSS_VALUE_BLOCK, RDT_DISPLAY_REPLACED};
     if (tag_id == MARKUP_NAME_RUBY) return {CSS_VALUE_INLINE, CSS_VALUE_RUBY};
-    if (tag_id == MARKUP_NAME_RT) return {CSS_VALUE_INLINE, CSS_VALUE_RUBY_TEXT};
+    if (tag_id == MARKUP_NAME_RT)
+        return {CSS_VALUE_INLINE, layout_html_ua_is_ruby_reading(dom_elem) ? CSS_VALUE_RUBY_TEXT : CSS_VALUE_FLOW};
     if (layout_is_svg_viewport(tag_id)) return {CSS_VALUE_INLINE, RDT_DISPLAY_REPLACED};
     if (tag_id == MARKUP_NAME_TABLE) return {CSS_VALUE_BLOCK, CSS_VALUE_TABLE};
     if (tag_id == MARKUP_NAME_THEAD || tag_id == MARKUP_NAME_TBODY ||
@@ -3061,7 +3062,7 @@ static bool display_inlinified_by_ruby_ancestor(DomNode* node) {
 
 static DisplayValue inlinify_display(DisplayValue display) {
     if (display.outer == CSS_VALUE_NONE || display.outer == CSS_VALUE_CONTENTS ||
-        is_table_internal_display(display.inner) || css_display_is_ruby_internal(display.inner)) {
+        css_display_is_internal(display.inner)) {
         return display;
     }
     if (display.outer == CSS_VALUE_BLOCK || display.outer == CSS_VALUE_LIST_ITEM ||
@@ -3267,19 +3268,25 @@ static DisplayValue resolve_display_value_raw(void* child,
 DisplayValue resolve_display_value(void* child) {
     DisplayValue display = resolve_display_value_raw(child);
     DomNode* node = static_cast<DomNode*>(child);
-    if (node && layout_is_top_layer_box(node->as_element())) return blockify_top_layer_display(display);
-    if (!node || !node->is_element() || !node->parent ||
-        !node->parent->is_element()) {
-        return display;
+    if (!node || !node->is_element()) return display;
+    DomElement* element = node->as_element();
+    // CSS Display §2.8 applies even before a window's first layout. A detached
+    // style tree can also have a root, but has no initial containing block.
+    DomDocument* document = element->doc;
+    bool document_root = document && document->root == element &&
+        (document->has_browsing_context || document->view_tree);
+    if (document_root || layout_is_top_layer_box(element)) {
+        return blockify_root_or_top_layer_display(display);
     }
+    if (!node->parent || !node->parent->is_element()) return display;
 
     for (DomNode* parent = node->parent; parent && parent->is_element(); parent = parent->parent) {
         if (parent->tag() == MARKUP_NAME_SVG) break;
         if (parent->tag() != MARKUP_NAME_FOREIGNOBJECT) continue;
-        const char* uri = dom_element_namespace_uri(node->as_element());
+        const char* uri = dom_element_namespace_uri(element);
         bool html = uri && strcmp(uri, "http://www.w3.org/1999/xhtml") == 0;
         bool math = uri && strcmp(uri, "http://www.w3.org/1998/Math/MathML") == 0;
-        bool svg_root = node->tag() == MARKUP_NAME_SVG && dom_element_is_svg(node->as_element());
+        bool svg_root = node->tag() == MARKUP_NAME_SVG && dom_element_is_svg(element);
         // SVG2 §12.5: foreignObject invokes supported foreign vocabularies and complete nested SVG fragments.
         if (!html && !math && !svg_root) return {CSS_VALUE_NONE, CSS_VALUE_NONE};
         break;
@@ -3288,7 +3295,6 @@ DisplayValue resolve_display_value(void* child) {
     // CSS Ruby 1 §2.2 and CSS Display §2.7 transform computed display before
     // box generation, including descendants through non-atomic inline boxes.
     if (!display_inlinified_by_ruby_ancestor(node)) return display;
-    DomElement* element = node->as_element();
     CssEnum float_value = layout_specified_keyword(
         element, CSS_PROPERTY_FLOAT, CSS_VALUE_NONE);
     CssEnum position_value = layout_specified_keyword(
@@ -3310,14 +3316,23 @@ DisplayValue layout_resolved_display(void* child) {
     // authored display; keep the computed CSS value in resolve_display_value.
     if (layout_noscript_content_suppressed(element))
         return {CSS_VALUE_NONE, CSS_VALUE_NONE};
+    DisplayValue display;
     if (layout_is_active(element->doc)) {
         // layout reset invalidates this field; the first query publishes its role.
         if (element->display.outer == CSS_VALUE__UNDEF)
             element->display = resolve_display_value(child);
-        return element->display;
+        display = element->display;
+    } else {
+        display = element->display_resolved() && element->styles_resolved()
+            ? element->display : resolve_display_value(child);
     }
-    return element->display_resolved() && element->styles_resolved()
-        ? element->display : resolve_display_value(child);
+    // CSS Display §2.4 gives replaced ruby children and native widgets an
+    // inline box before anonymous box generation. Embedded table content
+    // retains the separate principal-box handling in layout_flow_node.
+    if ((css_display_is_ruby_internal(display.inner) && css_display_element_is_replaced(element)) ||
+        (is_table_internal_display(display.inner) && layout_tag_is_replaced_widget(element->tag())))
+        return {CSS_VALUE_INLINE, RDT_DISPLAY_REPLACED};
+    return display;
 }
 
 static void resolve_current_font_size(LayoutContext* lycon) {
@@ -4195,15 +4210,17 @@ static void parse_grid_track_list(LayoutContext* lycon, const CssValue* value,
     CssValue** values = value->data.list.values;
     GridTrackList* tracks = replace_grid_track_list(pool, track_list_ptr, 4);
     if (!tracks) return;
+    tracks->subgrid = css_grid_is_subgrid(value);
     int authored_line = 0;
     bool in_names = false;
     bool complete = true;
-    for (int i = 0; i < count && complete; i++) {
+    for (int i = tracks->subgrid ? 1 : 0; i < count && complete; i++) {
         const CssValue* item = values[i];
         if (!item) continue;
         int name = grid_consume_track_line_name(pool, &tracks->line_names,
                                                 authored_line, item, &in_names);
         if (name < 0) { complete = false; break; }
+        if (tracks->subgrid && name > 0 && !in_names) authored_line++;
         if (name > 0) continue;
         if (item->type == CSS_VALUE_TYPE_FUNCTION && item->data.function &&
             item->data.function->name && strcmp(item->data.function->name, "repeat") == 0) {
@@ -4258,7 +4275,7 @@ static void apply_grid_template_track_value(LayoutContext* lycon,
         value->type != CSS_VALUE_TYPE_FUNCTION &&
         value->type != CSS_VALUE_TYPE_LENGTH &&
         value->type != CSS_VALUE_TYPE_NUMBER &&
-        value->type != CSS_VALUE_TYPE_PERCENTAGE) {
+        value->type != CSS_VALUE_TYPE_PERCENTAGE && !css_grid_is_subgrid(value)) {
         return;
     }
     // single repeat() values and lists must share name merging and expansion.
@@ -4850,7 +4867,7 @@ static bool preserve_html_ua_font_size(LayoutContext* lycon, DomElement* element
     }
     HtmlUaElementDefault ua;
     if (layout_html_ua_element_default(tag, &ua) &&
-        (ua.keeps_medium || ua.font_scale != 1.0f)) {
+        (ua.keeps_medium || ua.font_scale_for(element) != 1.0f)) {
         // shared UA size rules include ruby annotations, not only headings and small text.
         return span->font && span->fontp()->font_size > 0 &&
             (ua.keeps_medium || !span->fontp()->font_size_from_medium);
@@ -5382,8 +5399,7 @@ static void resolve_css_inherited_properties(DomElement* dom_elem,
                     }
                 }
                 inheritance_span->ensure_font(lycon);
-                radiant_retain_font_family(inheritance_span->font,
-                                           lam::PoolPtr<char>(ancestor->fontp()->family));
+                radiant_copy_font_family(inheritance_span->font, ancestor->fontp());
                 continue;  // Move to next property
             }
             if ((prop_id == CSS_PROPERTY_LETTER_SPACING ||
@@ -5467,6 +5483,13 @@ static void resolve_css_inherited_properties(DomElement* dom_elem,
                 ancestor = dom_parent_element(ancestor);
             }
             if (inherited_decl && inherited_decl->value) {
+                if (prop_id == CSS_PROPERTY_WHITE_SPACE) {
+                    // inherit the parent's combined collapse and wrap behavior.
+                    // replaying its shorthand would discard a later collapse longhand.
+                    inheritance_span->ensure_block(lycon);
+                    inheritance_span->blk->white_space = get_white_space_value(dom_elem);
+                    continue;
+                }
                 // CRITICAL FIX: For font-size, do NOT re-resolve the specified value
                 // because em/percentage values would compound incorrectly.
                 // Instead, copy the computed font-size from lycon->font.style
@@ -5731,7 +5754,7 @@ void resolve_css_styles(DomElement* dom_elem, LayoutContext* lycon) {
         multicol_view->multicol_prop()->rule_color_is_current) {
         multicol_view->multicol_prop()->rule_color = get_current_color(lycon);
     }
-    // Finalize border widths: per CSS spec, border-width computes to 0
+    // resolve the used border width and the initial color after the cascade.
     ViewSpan* span = lam::view_require_element(lycon->view);
     if (span->bound && span->boundary_mut()->border) {
         BorderProp* border = span->boundary()->border;
@@ -5742,6 +5765,10 @@ void resolve_css_styles(DomElement* dom_elem, LayoutContext* lycon) {
         for (int side = CSS_BOX_SIDE_TOP; side <= CSS_BOX_SIDE_LEFT; side++) {
             CssBoxSide box_side = (CssBoxSide)side;
             RadiantBorderSide refs = radiant_border_side(border, box_side);
+            // separate width and style declarations leave the initial color at
+            // currentColor. Preserve UA colors and explicitly transparent sides.
+            if (*refs.color_specificity == 0 && refs.color->c == 0 && *refs.style_specificity > 0)
+                *refs.color = get_current_color_for_view(span);
             if (radiant_border_side_is_hidden(refs)) {
                 if (*refs.width != 0.0f) *refs.width = 0.0f;
             } else if (*refs.width == 0.0f && *refs.width_specificity == 0) {
@@ -6311,6 +6338,8 @@ static void resolve_gap_property(LayoutContext* lycon, ViewBlock* block,
         block->embedp()->flex->row_gap = gap;
         block->embedp()->flex->row_gap_is_percent = percent;
         block->embedp()->grid->row_gap = gap;
+        block->embedp()->grid->row_gap_specified = !css_value_keyword_equals(value, CSS_VALUE_NORMAL) &&
+            !css_value_is_global_keyword(value);
         block->embedp()->grid->row_gap_is_percent = percent;
     } else {
         block->embedp()->flex->column_gap = gap;
@@ -7238,7 +7267,10 @@ static bool css_property_is_ignored(CssPropertyCode property) {
         CSS_PROPERTY_ANIMATION_DURATION, CSS_PROPERTY_ANIMATION_TIMING_FUNCTION,
         CSS_PROPERTY_ANIMATION_DELAY, CSS_PROPERTY_ANIMATION_ITERATION_COUNT,
         CSS_PROPERTY_ANIMATION_DIRECTION, CSS_PROPERTY_ANIMATION_FILL_MODE,
-        CSS_PROPERTY_ANIMATION_PLAY_STATE
+        CSS_PROPERTY_ANIMATION_PLAY_STATE, CSS_PROPERTY_ANIMATION_TIMELINE,
+        CSS_PROPERTY_ANIMATION_RANGE, CSS_PROPERTY_ANIMATION_RANGE_START, CSS_PROPERTY_ANIMATION_RANGE_END,
+        CSS_PROPERTY_VIEW_TIMELINE, CSS_PROPERTY_VIEW_TIMELINE_NAME,
+        CSS_PROPERTY_VIEW_TIMELINE_AXIS, CSS_PROPERTY_VIEW_TIMELINE_INSET
     };
     for (CssPropertyCode ignored_property : ignored) {
         if (ignored_property == property) return true;
@@ -8087,6 +8119,7 @@ static bool compute_mask_geometry(LayoutContext* context, Pool* scratch,
                 break;
             case MASK_MODE:
                 options.luminance = source_options ? source_options->luminance : css_value_identifier_is(value, "luminance");
+                options.alpha = source_options ? source_options->alpha : css_value_identifier_is(value, "alpha");
                 break;
             case MASK_COMPOSITE:
                 options.composite = source_options ? source_options->composite : mask_composite_value(value);
@@ -8145,7 +8178,13 @@ static void resolve_mask_style(DomElement* element, LayoutContext* context) {
                 options.has_image = image && !css_value_keyword_equals(image, CSS_VALUE_NONE) &&
                     !css_value_is_global_keyword(image);
                 // an admitted but unavailable image remains a transparent mask layer.
-                if (options.has_image) compute_background_image(context, source.declaration, image, &layer);
+                if (options.has_image) {
+                    // fragment-only URLs reference the host tree, even in a linked stylesheet.
+                    const char* url = css_background_url_value(image);
+                    if (url && *url == '#')
+                        layer.image = (char*)view_tree_canonical_string(layout_context_view_tree(context), url, strlen(url));
+                    else compute_background_image(context, source.declaration, image, &layer);
+                }
             }
         }
         valid = valid && compute_mask_geometry(context, scratch, winners, parent, &result, index);
@@ -8994,7 +9033,7 @@ void css_apply_computed_property(CssPropertyCode prop_id,
                 if (value->data.keyword == CSS_VALUE_INHERIT) {
                     const FontProp* parent_font = lycon->font.style;
                     if (parent_font && parent_font->family) {
-                        radiant_retain_font_family(span->font, lam::PoolPtr<char>(parent_font->family));
+                        radiant_copy_font_family(span->font, parent_font);
                     } else {
                         radiant_clear_font_family(span->font);
                     }

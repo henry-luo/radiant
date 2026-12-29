@@ -591,9 +591,8 @@ static bool intrinsic_has_ua_font_defaults(NameId tag) {
     static const NameId ua_font_tags[] = {
         MARKUP_NAME_B, MARKUP_NAME_STRONG, MARKUP_NAME_TH, MARKUP_NAME_I,
         MARKUP_NAME_EM, MARKUP_NAME_CITE, MARKUP_NAME_DFN, MARKUP_NAME_VAR,
-        MARKUP_NAME_CODE, MARKUP_NAME_KBD, MARKUP_NAME_SAMP, MARKUP_NAME_TT,
-        MARKUP_NAME_PRE, MARKUP_NAME_LISTING, MARKUP_NAME_XMP};
-    return (tag >= MARKUP_NAME_H1 && tag <= MARKUP_NAME_H6) ||
+        MARKUP_NAME_CODE, MARKUP_NAME_KBD, MARKUP_NAME_SAMP, MARKUP_NAME_TT};
+    return layout_tag_is_preformatted_block(tag) || (tag >= MARKUP_NAME_H1 && tag <= MARKUP_NAME_H6) ||
         layout_tag_in_list(tag, ua_font_tags, sizeof(ua_font_tags) / sizeof(*ua_font_tags));
 }
 
@@ -1848,7 +1847,7 @@ static TextIntrinsicWidths measure_text_intrinsic_segments(LayoutContext* lycon,
     }
 
     uint8_t text_autospace = layout_text_autospace_flags(lycon);
-    bool text_autospace_bidi_unsupported = layout_text_contains_rtl_codepoint(
+    bool apply_autospace = text_autospace && !layout_text_contains_rtl_codepoint(
         text, length);
 
     uint32_t prev_codepoint = 0;
@@ -1955,7 +1954,7 @@ static TextIntrinsicWidths measure_text_intrinsic_segments(LayoutContext* lycon,
                             cluster_first);
                     }
                     float advance = cluster_width + kerning;
-                    if (!text_autospace_bidi_unsupported &&
+                    if (apply_autospace &&
                         layout_text_autospace_pair(
                             text_autospace, prev_text_autospace_codepoint,
                             cluster_first)) {
@@ -1993,7 +1992,7 @@ static TextIntrinsicWidths measure_text_intrinsic_segments(LayoutContext* lycon,
                                                prev_codepoint, shaped_first_cp);
                 }
                 float advance = shaped_width + kerning;
-                if (!text_autospace_bidi_unsupported && layout_text_autospace_pair(
+                if (apply_autospace && layout_text_autospace_pair(
                         text_autospace, prev_text_autospace_codepoint,
                         shaped_first_cp)) {
                     advance += layout_text_autospace_advance(lycon);
@@ -2100,7 +2099,7 @@ static TextIntrinsicWidths measure_text_intrinsic_segments(LayoutContext* lycon,
                 boundary_adjustment = 0.0f;
             }
         }
-        if (!text_autospace_bidi_unsupported && layout_text_autospace_pair(
+        if (apply_autospace && layout_text_autospace_pair(
                 text_autospace, prev_text_autospace_codepoint, codepoint)) {
             float autospace = layout_text_autospace_advance(lycon);
             advance += autospace;
@@ -2413,12 +2412,9 @@ float compute_text_height_at_width(LayoutContext* lycon,
 
     IntrinsicTextLinePacking packing(available_width, allow_soft_wrap,
         line_width_query, line_width_context);
-    CssEnum overflow_wrap = CSS_VALUE_NORMAL, word_break = CSS_VALUE_NORMAL;
-    layout_resolve_inherited_text_wrap(lycon, lycon->elmt, &overflow_wrap, &word_break);
-    packing.emergency_wrap = overflow_wrap == CSS_VALUE_ANYWHERE || overflow_wrap == CSS_VALUE_BREAK_WORD;
+    LayoutTextBreakStyle style = layout_text_break_style(lycon, lycon->elmt);
+    packing.emergency_wrap = style.overflow_wrap == CSS_VALUE_ANYWHERE || style.overflow_wrap == CSS_VALUE_BREAK_WORD;
     CssEnum white_space = get_white_space_value(lycon->elmt, lycon);
-    CssEnum line_break = get_inherited_text_enum(lycon, CSS_PROPERTY_LINE_BREAK,
-        &BlockPropExt::line_break, CSS_VALUE_AUTO, lycon->elmt);
 
     // pack the same shaped segments used by intrinsic widths, including ligatures and kerning.
     const char* end = text + length;
@@ -2429,7 +2425,7 @@ float compute_text_height_at_width(LayoutContext* lycon,
         if (packing.soft_wrap && line_end > start) {
             measure_text_intrinsic_segments(lycon, start, (size_t)(line_end - start),
                 text_transform, font_variant, white_space, CSS_VALUE_NORMAL,
-                word_break, line_break, &packing);
+                style.word_break, style.line_break, &packing);
         }
         // a terminal forced break does not create a trailing empty line box.
         if (!forced_break || forced_break + 1 == end) break;
@@ -2663,7 +2659,7 @@ static LayoutTextIntrinsicLineOptions intrinsic_text_line_options(LayoutContext*
         DomElement* owner, DomNode* source, bool processed_forced_breaks = false) {
     LayoutTextIntrinsicLineOptions options;
     if (owner) {
-        options.text_transform = get_element_text_transform(owner);
+        options.text_transform = layout_text_transform(owner, TextTransformSource::Declarations);
         options.font_variant = get_element_font_variant(owner);
         if (owner->blk) {
             if (owner->block()->rare().tab_size >= 0.0f) options.tab_size = owner->block()->rare().tab_size;
@@ -2673,9 +2669,10 @@ static LayoutTextIntrinsicLineOptions intrinsic_text_line_options(LayoutContext*
     options.white_space = get_white_space_value(source);
     options.text_wrap_mode = get_text_wrap_mode_value(owner ? static_cast<DomNode*>(owner) : source, lycon);
     DomNode* inheritance = owner ? static_cast<DomNode*>(owner) : source;
-    layout_resolve_inherited_text_wrap(lycon, inheritance, &options.overflow_wrap, &options.word_break);
-    options.line_break = get_inherited_text_enum(lycon, CSS_PROPERTY_LINE_BREAK,
-        &BlockPropExt::line_break, CSS_VALUE_AUTO, inheritance);
+    LayoutTextBreakStyle style = layout_text_break_style(lycon, inheritance);
+    options.overflow_wrap = style.overflow_wrap;
+    options.word_break = style.word_break;
+    options.line_break = style.line_break;
     options.processed_forced_breaks = processed_forced_breaks;
     options.collapse_segment_breaks = !processed_forced_breaks &&
         !layout_white_space_collapses_newlines(options.white_space) && layout_ruby_annotation_content(source);
@@ -2733,9 +2730,15 @@ static bool intrinsic_node_has_collapsible_space_at_edge(DomNode* node, bool end
     // An atomic inline establishes its own formatting context; collapsible
     // whitespace at its internal edge cannot collapse with its parent run.
     if (layout_intrinsic_element_is_atomic_inline(element)) return false;
+    bool ruby = layout_resolved_display(element).inner == CSS_VALUE_RUBY;
+    // a Ruby column already collapsed its leading space before comparing
+    // the base and reading widths. A wider reading can absorb the difference.
+    if (ruby && !end) return false;
     for (DomNode* child = end ? element->last_child : element->first_child;
          child; child = end ? child->prev_sibling : child->next_sibling) {
         if (child->is_comment()) continue;
+        // a terminal reading must not hide the base line's collapsible space.
+        if (ruby && (layout_ruby_annotation_node(child) || layout_ruby_space_outside_base(child))) continue;
         return intrinsic_node_has_collapsible_space_at_edge(child, end);
     }
     return false;
@@ -2749,23 +2752,44 @@ bool layout_intrinsic_boundary_break(LayoutContext* lycon, DomNode* previous,
     if (!owner) owner = child->parent;
     if (get_text_wrap_mode_value(owner, lycon) == CSS_VALUE_NOWRAP) return false;
     if (separator) return true;
+    LayoutRubyTextEdge leaving, entering;
     uint32_t before = layout_inline_text_edge_codepoint(previous, true,
-        LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE);
+        LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE, nullptr, used_breaks ? nullptr : &leaving);
     uint32_t after = layout_inline_text_edge_codepoint(child, false,
-        LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE);
+        LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE, nullptr, used_breaks ? nullptr : &entering);
     bool previous_atomic = previous->is_element() &&
         layout_intrinsic_element_is_atomic_inline(previous->as_element());
     bool child_atomic = child->is_element() &&
         layout_intrinsic_element_is_atomic_inline(child->as_element());
-    CssEnum line_break = get_inherited_text_enum(lycon, CSS_PROPERTY_LINE_BREAK,
-        &BlockPropExt::line_break, CSS_VALUE_AUTO, owner);
     if (child_atomic) return layout_atomic_wrap_neighbor_allows(before);
     if (previous_atomic) {
+        CssEnum line_break = get_inherited_text_enum(lycon, CSS_PROPERTY_LINE_BREAK,
+            &BlockPropExt::line_break, CSS_VALUE_AUTO, owner);
         return layout_atomic_wrap_neighbor_allows(after) &&
             layout_text_allows_letter_break(0xFFFC, after, line_break, false, false, owner);
     }
     if (!before || !after) return false;
-    if (is_space(before) || is_space(after) || before == 0x200B) return true;
+    if (is_space(before) || before == 0x200B) return true;
+    // a leading space offers a break after the space, inside its own wrapping scope.
+    if (is_space(after)) return !entering.container || entering.explicit_break ||
+        get_text_wrap_mode_value(entering.container, lycon) != CSS_VALUE_NOWRAP;
+    // FT-21 joins only the touching outer segments for min-content. The
+    // used pass still sees normal text breaks, including between ideographs.
+    if ((entering.container || leaving.container) && !layout_text_break_style(lycon, owner).anywhere()) {
+        if (leaving.explicit_break || entering.explicit_break) return true;
+        // a zero-width space is part of its text run. An explicit wbr
+        // remains a break even when the Ruby locally requests nowrap.
+        if (after == 0x200B) return !entering.container ||
+            get_text_wrap_mode_value(entering.container, lycon) != CSS_VALUE_NOWRAP;
+        if (entering.container) return false;
+        // a local nowrap run ends here. Its parent governs the next break.
+        if (get_text_wrap_mode_value(leaving.container, lycon) != CSS_VALUE_NOWRAP) {
+            if (layout_text_break_style(lycon, leaving.container).anywhere())
+                return intrinsic_node_has_inline_boundary_content(leaving.container);
+            if (!leaving.ends_in_reading) return false;
+            owner = leaving.container;
+        }
+    }
     return layout_inline_text_boundary_break(lycon, owner, before, after, used_breaks);
 }
 
@@ -2776,6 +2800,15 @@ void layout_intrinsic_break_min_run(LayoutIntrinsicMinRun* run) {
     run->has_break = true;
     run->has_used_break = true;
     run->previous = nullptr;
+}
+
+void layout_intrinsic_append_min_space(LayoutContext* context, LayoutIntrinsicMinRun* run,
+        DomNode* source, float width) {
+    // a nonwrapping separator joins neighboring runs even when one child restores wrapping.
+    if (get_text_wrap_mode_value(source, context) != CSS_VALUE_NOWRAP)
+        layout_intrinsic_break_min_run(run);
+    else if (width > 0.0f)
+        layout_intrinsic_append_min_segments(run, {width, width}, false);
 }
 
 static CssEnum intrinsic_element_box_decoration_break(DomElement* element) {
@@ -2828,13 +2861,18 @@ void layout_intrinsic_append_min_run(LayoutContext* lycon, LayoutIntrinsicMinRun
         segments.has_min_content_break = segments.has_forced_break = false;
         segments.has_used_content_break = false;
     }
-    bool boundary_break = layout_intrinsic_boundary_break(lycon, run->previous, child, separator);
-    bool used_boundary_break = boundary_break ||
-        layout_intrinsic_boundary_break(lycon, run->previous, child, separator, true);
-    layout_intrinsic_append_min_segments(run, segments, boundary_break);
-    run->has_used_break |= used_boundary_break;
+    layout_intrinsic_append_min_group(lycon, run, child, segments, separator);
     // empty inline boxes add decoration without erasing the surrounding text boundary.
     if (atomic || layout_inline_text_edge_codepoint(child, true)) run->previous = child;
+}
+
+void layout_intrinsic_append_min_group(LayoutContext* lycon, LayoutIntrinsicMinRun* run,
+        DomNode* first, const IntrinsicSizes& segments, bool separator) {
+    bool boundary_break = layout_intrinsic_boundary_break(lycon, run->previous, first, separator);
+    bool used_boundary_break = boundary_break ||
+        layout_intrinsic_boundary_break(lycon, run->previous, first, separator, true);
+    layout_intrinsic_append_min_segments(run, segments, boundary_break);
+    run->has_used_break |= used_boundary_break;
 }
 
 
@@ -2858,6 +2896,11 @@ float layout_intrinsic_collapsed_space_width(LayoutContext* lycon, DomNode* sour
         width += lycon->font.style->letter_spacing;
     }
     return width;
+}
+
+float layout_intrinsic_repeated_space_width(LayoutContext* context, DomNode* source) {
+    return intrinsic_node_has_collapsible_space_at_edge(source, false)
+        ? layout_intrinsic_collapsed_space_width(context, source) : 0.0f;
 }
 
 static bool intrinsic_pseudo_child_is_materialized(DomElement* element, bool is_before) {
@@ -3097,30 +3140,6 @@ float layout_child_intrinsic_height_contribution(LayoutContext* lycon,
         height = fmaxf(height, minimum);
     }
     return height;
-}
-
-CssEnum get_element_text_transform(DomElement* element) {
-    // Walk up the DOM tree to find inherited text-transform value.
-    // During intrinsic sizing, the view tree hasn't been created yet,
-    // so we ONLY check specified_style on DOM elements (not ViewBlock).
-    DomNode* node = element;
-    while (node) {
-        if (node->is_element()) {
-            DomElement* elem = node->as_element();
-            if (elem->specified_style) {
-                CssDeclaration* decl = style_tree_get_declaration(
-                    elem->specified_style, CSS_PROPERTY_TEXT_TRANSFORM);
-                if (decl && decl->value && decl->value->type == CSS_VALUE_TYPE_KEYWORD) {
-                    CssEnum val = decl->value->data.keyword;
-                    if (val != CSS_VALUE_INHERIT && val != CSS_VALUE__UNDEF) {
-                        return val;
-                    }
-                }
-            }
-        }
-        node = node->parent;
-    }
-    return CSS_VALUE_NONE;
 }
 
 static bool intrinsic_svg_is_ratio_only(DomElement* element, ViewBlock* view) {
@@ -3787,7 +3806,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
     // cached scalar queries do not touch fragments or invalidate containing flex content.
     // width estimation restores scalar boxes; nested flow probes and actual
     // used-style changes invalidate fragments at the stage that writes them.
-    radiant::LayoutMeasureScope layout_scope(preserve_layout ? lycon : nullptr, element, true);
+    radiant::LayoutMeasureScope layout_scope(preserve_layout ? lycon : nullptr, element, radiant::MeasureViews::PreserveFragments);
     LayoutMeasurementRootScope root_scope(lycon, element);
     radiant::LayoutProfileScope query_profile(lycon, radiant::LAYOUT_PROFILE_INTRINSIC, element);
     // descendant style materialization belongs to this scalar query, not the
@@ -4903,7 +4922,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
                         }
                         TextIntrinsicWidths text_widths = measure_text_intrinsic_widths(
                             lycon, text, length,
-                            owner ? get_element_text_transform(owner) : CSS_VALUE_NONE,
+                            owner ? layout_text_transform(owner, TextTransformSource::Declarations) : CSS_VALUE_NONE,
                             owner ? get_element_font_variant(owner) : CSS_VALUE_NONE);
                         inline_run_max += text_widths.max_content;
                         if (text_widths.min_content > inline_run_min) {
@@ -5670,8 +5689,10 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
             break;
         }
     }
+    DomNode* last_child = nullptr;
     for (DomNode* child = is_flex_container ? nullptr : intrinsic_children;
-         child; child = layout_paint_next(child)) {
+         child; child = layout_paint_next(last_child)) {
+        last_child = child;
         IntrinsicSizes child_sizes = {0, 0};
         bool is_inline = false;
         bool child_is_float = false;
@@ -5686,7 +5707,13 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
             continue;
         }
 
-        if (child->is_text()) {
+        LayoutRubyRun ruby_run = {};
+        if (layout_ruby_find_run(child, &ruby_run)) {
+            // the generated inline contributes one set of parallel columns.
+            child_sizes = layout_ruby_intrinsic_sizes(lycon, ruby_run.owner, &ruby_run);
+            last_child = ruby_run.last;
+            is_inline = true;
+        } else if (child->is_text()) {
             size_t text_len;
             const char* text = (const char*)child->text_data(&text_len);
             if (text) {
@@ -5911,7 +5938,6 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
 
             bool is_collapsible_space_only = layout_intrinsic_node_is_collapsible_space_only(child);
             if (is_collapsible_space_only) {
-                layout_intrinsic_break_min_run(&inline_min_run);
                 // Recursive inline measurement trims edge spaces inside each inline
                 // box, so the parent must own collapsed whitespace runs across boxes.
                 // a transparent wrapper's first separator can follow content
@@ -5919,11 +5945,13 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
                 bool has_inline_before = inline_max_sum > 0.0f ||
                     (propagates_inline_edge_space &&
                      intrinsic_has_inline_boundary_content_in_direction(child, false));
+                float separator_width = 0.0f;
                 if (has_inline_before && !inline_run_ends_with_collapsible_space &&
                     intrinsic_has_inline_boundary_content_in_direction(child, true)) {
-                    inline_max_sum += layout_intrinsic_collapsed_space_width(lycon, child);
-                    inline_run_ends_with_collapsible_space = true;
+                    separator_width = layout_intrinsic_collapsed_space_width(lycon, child);
+                    inline_max_sum += separator_width;
                 }
+                layout_intrinsic_append_min_space(lycon, &inline_min_run, child, separator_width);
                 // A collapsed separator ends the current unbreakable run; it must
                 // not reduce min-content to the widest individual inline child.
                 if (explicit_box_decoration_run_sizing) {
@@ -6045,12 +6073,15 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
                     sizes.min_content = max(sizes.min_content, inline_min_sum);
                     inline_min_sum = 0.0f;
                 }
-                // CSS Text 3 §4.1.1 collapses adjacent edge spaces across
-                // inline descendants into one advance in the max-content run.
-                if (inline_run_ends_with_collapsible_space &&
-                    intrinsic_node_has_collapsible_space_at_edge(child, false)) {
-                    inline_max_sum -= min(inline_max_sum,
-                        layout_intrinsic_collapsed_space_width(lycon, child));
+                // CSS Text §4.1.1: remove the repeated space from the
+                // unwrapped line and from a nonwrapping child's first segment.
+                float repeated = inline_run_ends_with_collapsible_space
+                    ? layout_intrinsic_repeated_space_width(lycon, child) : 0.0f;
+                if (repeated != 0.0f) {
+                    inline_max_sum -= min(inline_max_sum, repeated);
+                    if (get_text_wrap_mode_value(child, lycon) == CSS_VALUE_NOWRAP &&
+                        child_sizes.first_segment_min >= repeated)
+                        layout_intrinsic_add_min_segment_edges(&child_sizes, -repeated, 0.0f, nullptr);
                 }
                 inline_max_sum += child_sizes.max_content;
                 inline_run_ends_with_collapsible_space =
@@ -6398,10 +6429,9 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
             sizes.first_line_max = first_inline_break_sum;
             sizes.last_line_max = inline_max_sum;
         }
-        // the owner's wrap component cannot be replaced by its first inline child's override.
-        if (get_text_wrap_mode_value(element, lycon) == CSS_VALUE_NOWRAP) {
-            // Preserved/nowrap inline content has no wrapping opportunities;
-            // its min-content contribution is the unwrapped max-content line.
+        // CSS Text §5.5: nowrap governs this owner's seams. An explicit
+        // break or an opportunity inside a wrapping child survives here.
+        if (!sizes.has_min_content_break && get_text_wrap_mode_value(element, lycon) == CSS_VALUE_NOWRAP) {
             sizes.min_content = sizes.max_content;
             // preserved forced lines keep distinct head/tail segments for adjacent siblings.
             if (!sizes.has_forced_break) {
@@ -7183,7 +7213,7 @@ bool layout_measure_direct_inline_intrinsics(LayoutContext* lycon, ViewBlock* bl
     if (intrinsic_measure_direct_text(lycon, block, sizes)) return true;
     // D5.5.1 / D5.1.4: style-only descendant queries cannot publish
     // speculative geometry or replace the caller's active flow/font state.
-    radiant::LayoutMeasureScope measure_scope(lycon, block, true);
+    radiant::LayoutMeasureScope measure_scope(lycon, block, radiant::MeasureViews::PreserveFragments);
     radiant::LayoutRunModeScope run_scope(lycon, radiant::RunMode::ComputeSize);
     return intrinsic_measure_direct_inline_content(lycon, block, sizes);
 }
@@ -7236,7 +7266,7 @@ float layout_measure_inline_flow_content_height(LayoutContext* context,
         return -1.0f;
     radiant::LayoutFlowResult* selected = radiant::layout_flow_result_capture(context, element);
     if (!selected) return -1.0f;
-    radiant::LayoutMeasureScope measure(context, element, true);
+    radiant::LayoutMeasureScope measure(context, element, radiant::MeasureViews::PreserveFragments);
     // line height needs placed atoms and baselines even when their sizes are known.
     radiant::LayoutRunModeScope flow_mode(context, radiant::RunMode::MeasureFlow);
     LayoutViewScope view_scope(context);
@@ -7282,7 +7312,7 @@ static float intrinsic_text_br_content_height(LayoutContext* lycon, DomElement* 
     // nowrap can overflow the inline size, but only forced boundaries add lines.
     float height = compute_text_height_at_width(
         lycon, text->str, text->length, width, line_height,
-        get_element_text_transform(element), get_element_font_variant(element), true,
+        layout_text_transform(element, TextTransformSource::Declarations), get_element_font_variant(element), true,
         nullptr, nullptr, get_text_wrap_mode_value(element, lycon) != CSS_VALUE_NOWRAP);
     height = layout_line_clamp_intrinsic_height(view, height, line_height);
     strbuf_free(text);
@@ -7356,7 +7386,7 @@ static float calculate_max_content_height_uncached(LayoutContext* lycon, DomNode
 	            CssEnum text_transform = CSS_VALUE_NONE;
 	            CssEnum font_variant = CSS_VALUE_NONE;
 	            if (node->parent && node->parent->is_element()) {
-	                text_transform = get_element_text_transform(node->parent->as_element());
+	                text_transform = layout_text_transform(node->parent->as_element(), TextTransformSource::Declarations);
 	                font_variant = get_element_font_variant(node->parent->as_element());
 	            }
             TextIntrinsicWidths widths = measure_text_intrinsic_widths(lycon, measure_text, measure_len,
@@ -7431,7 +7461,7 @@ static float calculate_max_content_height_uncached(LayoutContext* lycon, DomNode
                 if (tfp) {
                     temp_height_font_guard.prop_a = lam::own(tfp);
                     if (lycon->font.style) {
-                        radiant_retain_font_family(tfp, lam::PoolPtr<char>(lycon->font.style->family));
+                        radiant_copy_font_family(tfp, lycon->font.style);
                     }
                     tfp->font_size = resolved_size;
                     tfp->font_size_from_medium = resolved_from_medium;

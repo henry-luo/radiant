@@ -1621,6 +1621,22 @@ bool editing_geometry_text_control_caret_rect_for_value(UiContext* uicon,
                                                         uint32_t offset,
                                                         EditingCaretRect* out);
 
+// editing and both paint paths must agree on the same visual lines.
+struct TextareaLineIterator {
+    const char* value;
+    uint32_t length;
+    uint32_t next;
+    float width;
+    float scale;
+    FontHandle* font;
+    FontProp* prop;
+    bool finished;
+};
+
+TextareaLineIterator editing_geometry_textarea_lines(UiContext* ui, FontProp* prop,
+        const char* value, uint32_t length, float width, FontBox* font = nullptr);
+bool editing_geometry_next_textarea_line(TextareaLineIterator* it,
+        uint32_t* start, uint32_t* end, bool* newline);
 bool editing_geometry_textarea_line_destination(UiContext* uicon, DomElement* elem,
                                                 uint32_t offset, const char* operation,
                                                 uint32_t* destination);
@@ -1995,7 +2011,7 @@ void tc_set_value(DomElement* elem, const char* new_val, size_t new_len);
 // Clamp + write a (start, end, dir) triple. dir: 0=none, 1=forward, 2=backward.
 void tc_set_selection_range(DomElement* elem,
                             uint32_t start, uint32_t end,
-                            uint8_t dir);
+                            uint8_t dir, uint32_t wrap_end = 0);
 
 // Phase 8E: queue a `selectionchange` event on this text control. Coalesced
 // per-element via DOM task state; dispatched as a microtask
@@ -2598,6 +2614,7 @@ typedef struct ViewState {
             uint8_t selection_direction;
             uint8_t has_current_value : 1;
             uint8_t text_reserved : 7;
+            uint32_t caret_wrap_end; // preserve visual affinity when relayout replaces the form prop
             char* current_value;
             uint32_t current_value_len;
             uint32_t current_value_u16_len;
@@ -4731,7 +4748,7 @@ typedef struct EventContext {
     RdtEvent event;
     RadiantPaintPhase paint_phase;
     View* target;
-    lam::Up<View> stacking_path; // borrowed target while replaying a lifted signed layer's ancestry
+    struct RadiantStackPath* stacking_path; // borrowed during a lifted layer visit
     TextRect* target_text_rect;
     bool target_text_offset_valid;
     int target_text_offset;

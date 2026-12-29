@@ -116,6 +116,7 @@ struct LayoutViewNode {
     float border_outset[4];
     bool first_fragment, last_fragment;
     bool paint_box;
+    bool flattened_paint;
     CssEnum display_inner;
     bool hidden;
 };

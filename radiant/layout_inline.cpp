@@ -51,12 +51,10 @@ struct InlineLineBoxScope {
 };
 
 float layout_inline_end_edge(ViewSpan* span) {
-    if (!span || !span->bound) return 0.0f;
-    float edge = span->boundary()->margin.right + span->boundary()->padding.right;
-    if (span->boundary()->border) {
-        edge += span->boundary()->border->width.right;
-    }
-    return edge;
+    const BoundaryProp* boundary = view_inline_edge_style(span);
+    if (!boundary) return 0.0f;
+    return boundary->margin.right + boundary->padding.right +
+        (boundary->border ? boundary->border->width.right : 0.0f);
 }
 
 static bool quirks_br_after_nested_inline_text(LayoutContext* lycon,
@@ -108,14 +106,14 @@ static bool inline_span_start_uses_bottom(ViewSpan* span, bool rtl) {
 
 float layout_inline_span_edge_extent(ViewSpan* span, bool rtl, bool start_edge,
                                       bool include_margin) {
-    if (!span || !span->bound) return 0.0f;
+    const BoundaryProp* boundary = view_inline_edge_style(span);
+    if (!boundary) return 0.0f;
     bool vertical = inline_span_uses_vertical_axis(span);
     bool use_right = start_edge == rtl;
     bool use_bottom = start_edge
         ? inline_span_start_uses_bottom(span, rtl)
         : !inline_span_start_uses_bottom(span, rtl);
     bool use_end = vertical ? use_bottom : use_right;
-    BoundaryProp* boundary = span->boundary_mut();
     float edge = 0.0f;
     if (include_margin) edge += vertical
         ? (use_end ? boundary->margin.bottom : boundary->margin.top)
@@ -293,11 +291,8 @@ static bool inline_contents_descendant_bounds(ViewSpan* span, float* min_x, floa
             continue;
         }
         if (child->view_type == RDT_VIEW_TEXT) {
-            if (child->width <= 0.0f || child->height <= 0.0f ||
-                layout_text_is_collapsible_whitespace(
-                    lam::dom_as<DOM_NODE_TEXT>(static_cast<DomNode*>(child)))) {
-                continue;
-            }
+            // a surviving separator contributes its measured advance through display:contents.
+            if (child->width <= 0.0f || child->height <= 0.0f) continue;
             float child_max_x = child->x + child->width;
             float child_max_y = child->y + child->height;
             inline_merge_bounds(&found, min_x, max_x, min_y, max_y,
@@ -418,8 +413,8 @@ bool layout_inline_is_collapsed_whitespace_only(ViewSpan* span) {
         edges.top != 0.0f || edges.bottom != 0.0f) {
         return false;
     }
-    if (span->bound && (span->boundary()->margin.left != 0.0f ||
-                        span->boundary()->margin.right != 0.0f)) {
+    const BoundaryProp* boundary = view_inline_edge_style(span);
+    if (boundary && (boundary->margin.left != 0.0f || boundary->margin.right != 0.0f)) {
         return false;
     }
     if (span->bound && span->boundary()->background) {
@@ -480,7 +475,8 @@ static bool has_following_content(DomNode* node, bool inline_only) {
             } else if (sib->is_element()) {
                 DomElement* elem = lam::dom_as<DOM_NODE_ELEMENT>(sib);
                 DisplayValue display = layout_resolved_display(elem);
-                if (inline_only) return display.outer == CSS_VALUE_INLINE;
+                // atomic siblings also occupy the line and activate its empty inline struts.
+                if (inline_only) return layout_display_is_inline_level(display.outer);
                 InlineOutOfFlowKind kind = inline_out_of_flow_kind(elem);
                 if (display.outer != CSS_VALUE_NONE && !kind.floated && !kind.positioned) {
                     return true;
@@ -498,7 +494,9 @@ static bool has_following_content(DomNode* node, bool inline_only) {
     return false;
 }
 
-bool layout_inline_boundary_allows_soft_wrap(LayoutContext* lycon, DomNode* inline_node) {
+bool layout_inline_boundary_allows_soft_wrap(LayoutContext* lycon, DomNode* inline_node,
+        bool* emergency_only) {
+    if (emergency_only) *emergency_only = false;
     DomNode* source = nullptr;
     uint32_t edge = layout_inline_text_edge_codepoint(inline_node, true,
         LAYOUT_INLINE_TEXT_KEEP_ASCII_SPACE, &source);
@@ -516,7 +514,7 @@ bool layout_inline_boundary_allows_soft_wrap(LayoutContext* lycon, DomNode* inli
     if (!owner || !next || !layout_inline_allows_soft_wrap(lycon, owner)) return false;
     // the ancestor permits wrapping at a real boundary; leaving nowrap does not create one.
     if (next == 0xFFFC) return layout_atomic_wrap_neighbor_allows(edge);
-    return layout_inline_text_boundary_break(lycon, owner, edge, next, true);
+    return layout_inline_text_boundary_break(lycon, owner, edge, next, true, emergency_only);
 }
 
 bool layout_inline_has_prior_in_flow_content(DomNode* inline_box) {
@@ -573,7 +571,7 @@ bool layout_inline_child_is_block_split(DomNode* node) {
         is_table_internal_display(display.outer);
 }
 
-static DomNode* inline_next_participating_child(DomNode* node) {
+DomNode* inline_next_participating_child(DomNode* node) {
     for (DomNode* sibling = node ? node->next_sibling : nullptr;
          sibling; sibling = sibling->next_sibling) {
         if (sibling->is_comment()) continue;
@@ -677,18 +675,17 @@ bool view_is_collapsed_whitespace_text(View* view) {
 }
 
 static bool ruby_annotation_is_outside_base_bounds(ViewSpan* span, View* child) {
-    if (!span || !child || span->display.inner != CSS_VALUE_RUBY ||
-        child->view_type != RDT_VIEW_INLINE) {
-        return false;
-    }
-    return layout_ruby_annotation_node(static_cast<DomNode*>(child));
+    if (!span || !child || span->display.inner != CSS_VALUE_RUBY) return false;
+    // the separator contributes to the reading's height, never to the base's font box.
+    if (ViewText* text = lam::view_as<RDT_VIEW_TEXT>(child))
+        return text->rect && text->rect->ruby_annotation_aligned;
+    return child->view_type == RDT_VIEW_INLINE && layout_ruby_annotation_node(child);
 }
 
 bool layout_ruby_annotation_node(DomNode* node) {
     if (!node || !node->is_element()) return false;
     // CSS Ruby 1 §2.1 assigns roles through computed display, including author overrides of rt.
-    CssEnum role = layout_resolved_display(node).inner;
-    return role == CSS_VALUE_RUBY_TEXT || role == CSS_VALUE_RUBY_TEXT_CONTAINER;
+    return layout_ruby_annotation_role(layout_resolved_display(node).inner);
 }
 
 bool layout_ruby_annotation_outside_scope(DomNode* node, DomElement* scope) {
@@ -709,39 +706,14 @@ bool layout_text_collapses_segment_breaks(DomNode* node) {
         layout_ruby_annotation_content(node);
 }
 
-static bool ruby_annotation_display_is_misparented(DomNode* node,
-                                                   DisplayValue display) {
-    if (!node || !node->is_element() ||
-        (display.inner != CSS_VALUE_RUBY_TEXT &&
-         display.inner != CSS_VALUE_RUBY_TEXT_CONTAINER)) {
-        return false;
-    }
-    if (!node->parent || !node->parent->is_element()) return true;
-    DisplayValue parent_display = layout_resolved_display(node->parent);
-    return parent_display.inner != CSS_VALUE_RUBY &&
-        parent_display.inner != CSS_VALUE_RUBY_TEXT_CONTAINER;
+bool layout_ruby_has_annotation_parent(DomNode* node) {
+    if (!node || !node->parent || !node->parent->is_element()) return false;
+    CssEnum parent_role = layout_resolved_display(node->parent).inner;
+    return parent_role == CSS_VALUE_RUBY || parent_role == CSS_VALUE_RUBY_TEXT_CONTAINER;
 }
 
-static void contribute_misparented_ruby_annotation_line_height(
-        LayoutContext* lycon, ViewSpan* annotation,
-        const Linebox* base_line_before_annotation) {
-    if (!lycon || !annotation || !base_line_before_annotation) return;
-    // an empty strut has no annotation line whose inherited leading could enlarge the base line.
-    if (inline_child_is_empty_strut(static_cast<View*>(annotation))) return;
-    float annotation_extent = max(annotation->height, annotation->content_height);
-    if (annotation_extent <= 0.0f) return;
-
-    float base_line_extent = max(
-        base_line_before_annotation->max_atomic_inline_height,
-        base_line_before_annotation->max_ascender +
-            base_line_before_annotation->max_descender);
-    // css-ruby §2.2/§3.6: a misparented annotation gets an anonymous empty
-    // base, whose line still contributes the containing block's line-height.
-    base_line_extent = max(base_line_extent, lycon->block.line_height);
-    if (base_line_extent <= 0.0f) return;
-    lycon->line.ruby_annotation_min_line_height = max(
-        lycon->line.ruby_annotation_min_line_height,
-        base_line_extent + annotation_extent);
+static bool ruby_annotation_display_is_misparented(DomNode* node, DisplayValue display) {
+    return layout_ruby_annotation_role(display.inner) && !layout_ruby_has_annotation_parent(node);
 }
 
 static void inline_fragment_line_range(View* view, bool* found,
@@ -790,7 +762,8 @@ static void inline_fragment_line_range(View* view, bool* found,
     }
 }
 
-bool layout_inline_span_owns_source_edge(ViewSpan* span, int line_number, bool end) {
+bool layout_inline_span_owns_fragment_edge(ViewSpan* span, int line_number, bool end) {
+    if (inline_box_decoration_break_value(span) == CSS_VALUE_CLONE) return true;
     // slice edges belong to the complete source, including children not visited on this line.
     DomNode* source = nullptr;
     uint32_t cp = layout_inline_text_edge_codepoint(end ? span->last_child : span->first_child,
@@ -822,12 +795,20 @@ struct InlinePaintLines {
     ViewSpan* span;
     lam::ArrayList<InlinePaintLine> lines{MEM_CAT_LAYOUT, 0};
     int selected_line = -1;
+    bool has_text = false;
+    bool decoration = false;
+    DomNode* left_leaf = nullptr;
+    DomNode* right_leaf = nullptr;
 };
 
-static bool inline_fragment_include(InlinePaintLines* collected, int number, RdtLogicalRect rect) {
+static bool inline_fragment_include(InlinePaintLines* collected, DomNode* leaf, int number, RdtLogicalRect rect) {
     InlinePaintLine* line = nullptr;
     for (InlinePaintLine& candidate : collected->lines)
         if (candidate.line == number) { line = &candidate; break; }
+    if (collected->selected_line >= 0) {
+        if (!line || rect.x < line->rect.x) collected->left_leaf = leaf;
+        if (!line || rect.x + rect.width > line->rect.x + line->rect.width) collected->right_leaf = leaf;
+    }
     if (!line) return collected->lines.append({number, rect});
     float right = fmaxf(line->rect.x + line->rect.width, rect.x + rect.width);
     float bottom = fmaxf(line->rect.y + line->rect.height, rect.y + rect.height);
@@ -839,9 +820,10 @@ static bool inline_fragment_include(InlinePaintLines* collected, int number, Rdt
 static bool inline_paint_line_collect(DomNode* node, void* context) {
     auto* collected = (InlinePaintLines*)context;
     bool selected = collected->selected_line >= 0;
+    bool base_line = selected || collected->decoration;
     if (node->view_type == RDT_VIEW_NONE || layout_view_is_out_of_flow(node)) return true;
     for (DomNode* parent = node; parent && parent != collected->span; parent = parent->parent) {
-        if (selected && layout_ruby_annotation_outside_scope(parent, collected->span)) {
+        if (base_line && layout_ruby_annotation_outside_scope(parent, collected->span)) {
             // a misparented annotation flows as an anonymous Ruby unit at its source position.
             if (parent != node || !ruby_annotation_display_is_misparented(parent,
                     layout_resolved_display(parent))) return true;
@@ -850,20 +832,36 @@ static bool inline_paint_line_collect(DomNode* node, void* context) {
         if (parent->view_type != RDT_VIEW_INLINE) return true;
     }
     if (node->view_type != RDT_VIEW_TEXT) {
-        bool anonymous_ruby = selected && layout_ruby_annotation_outside_scope(node, collected->span) &&
+        bool anonymous_ruby = base_line && layout_ruby_annotation_outside_scope(node, collected->span) &&
             ruby_annotation_display_is_misparented(node, layout_resolved_display(node));
-        if (selected && node->is_element() &&
-                (anonymous_ruby || layout_intrinsic_element_is_atomic_inline(node->as_element())) &&
-                node->inline_line_number == collected->selected_line)
-            return inline_fragment_include(collected, node->inline_line_number,
-                {node->x, node->y, node->width, node->height});
+        // a nested ruby with no base text still contributes its allocated
+        // column to the enclosing isolate. Its reading is on another line.
+        DomElement* element = node->as_element();
+        bool empty_base = base_line && element && element->fragment_geometry() &&
+            element->fragment_geometry()->has_empty_ruby_base;
+        if (node != collected->span && element &&
+                (selected ? node->inline_line_number == collected->selected_line : node->inline_line_number >= 0)) {
+            bool atomic = layout_intrinsic_element_is_atomic_inline(element);
+            if (!atomic && !anonymous_ruby && !empty_base) return true;
+            RdtLogicalRect bounds = {node->x, node->y, node->width, node->height};
+            // the isolate consumes each atom's margin box. Paint still uses its border box.
+            ViewBlock* box = selected && atomic ? lam::view_as_block(static_cast<View*>(node)) : nullptr;
+            if (box && box->bound) {
+                BoxEdges margin = layout_line_relative_margin_edges(box,
+                    layout_nearest_block_ancestor(box->parent_view()));
+                bounds.x -= margin.left;
+                bounds.width += margin.left + margin.right;
+            }
+            return inline_fragment_include(collected, node, node->inline_line_number, bounds);
+        }
         return true;
     }
     if (view_is_collapsed_whitespace_text(node)) return true;
     for (TextRect* rect = node->as_text()->rect; rect; rect = rect->next) {
-        if (selected && rect->line_number != collected->selected_line) continue;
+        if (selected && (rect->line_number != collected->selected_line || rect->ruby_annotation_aligned)) continue;
         if (rect->width <= 0.0f || rect->height <= 0.0f) continue;
-        if (!inline_fragment_include(collected, rect->line_number,
+        collected->has_text = true;
+        if (!inline_fragment_include(collected, node, rect->line_number,
                 {rect->x, rect->y, rect->width, rect->height})) return false;
     }
     return true;
@@ -884,37 +882,63 @@ void layout_inline_record_advance(LayoutContext* context, ViewSpan* span, float 
     context->line.inline_advances = lam::up(advance);
 }
 
-bool layout_inline_line_bounds(LayoutContext* context, ViewSpan* span, int line_number, Rect* bounds) {
+static float inline_line_edge_extent(ViewSpan* root, DomNode* leaf, int line_number, bool left) {
+    // bidi treats an isolate as one box. Descendant margins are inside that
+    // box, while the outer bidi run accounts for the isolate's own margin.
+    float total = 0.0f;
+    for (DomNode* node = leaf ? leaf->parent.get() : root; node; node = node->parent) {
+        ViewSpan* span = lam::view_as<RDT_VIEW_INLINE>(static_cast<View*>(node));
+        if (!span) break;
+        float edge = layout_inline_span_edge_extent(span, false, left, span != root);
+        if (edge != 0.0f) {
+            bool rtl = layout_inherited_direction_is_rtl(span->first_placed_child());
+            if (layout_inline_span_owns_fragment_edge(span, line_number, rtl == left)) total += edge;
+        }
+        if (span == root) break;
+    }
+    return total;
+}
+
+bool layout_inline_line_bounds(LayoutContext* context, ViewSpan* span, int line_number, Rect* bounds,
+                               bool include_inline_edges) {
     if (!span || !bounds) return false;
     InlinePaintLines collected = {span};
     collected.selected_line = line_number;
     if (!view_geometry_walk_dom_tree(span, inline_paint_line_collect, &collected) || collected.lines.empty()) return false;
     RdtLogicalRect rect = collected.lines[0].rect;
+    if (!include_inline_edges) {
+        *bounds = {rect.x, rect.y, rect.width, rect.height};
+        return true;
+    }
     if (context && context->block.line_number == line_number) {
         for (LayoutInlineAdvance* advance = context->line.inline_advances.get(); advance; advance = advance->next) {
             if (advance->owner != span) continue;
             // CSS Ruby §5.1: overhang reduces consumption while leaving glyphs outside the border fragment.
             rect.x = advance->start;
             rect.width = advance->end - advance->start;
+            // the consumed range already contains the nested inline edges.
+            collected.left_leaf = collected.right_leaf = nullptr;
             break;
         }
     }
-    bool clone = inline_box_decoration_break_value(span) == CSS_VALUE_CLONE;
-    bool has_box = span->display.outer != CSS_VALUE_CONTENTS;
-    float left = has_box && (clone || layout_inline_span_owns_source_edge(span, line_number, false))
-        ? layout_inline_span_edge_extent(span, false, true, false) : 0.0f;
-    float right = has_box && (clone || layout_inline_span_owns_source_edge(span, line_number, true))
-        ? layout_inline_span_edge_extent(span, false, false, false) : 0.0f;
+    float left = inline_line_edge_extent(span, collected.left_leaf, line_number, true);
+    float right = inline_line_edge_extent(span, collected.right_leaf, line_number, false);
     *bounds = {rect.x - left, rect.y, rect.width + left + right, rect.height};
     return true;
 }
 
-bool layout_inline_visit_fragments(ViewSpan* span, LayoutInlineFragmentFn visitor, void* context) {
+bool layout_inline_visit_fragments(ViewSpan* span, LayoutInlineFragmentFn visitor, void* context,
+                                   bool decoration) {
     if (!span || !visitor) return false;
     InlinePaintLines collected = {span};
+    // an enclosing inline decorates its base line. Ruby readings have their own boxes.
+    collected.decoration = decoration;
     if (!view_geometry_walk_dom_tree(span, inline_paint_line_collect, &collected)) return false;
-    if (collected.lines.empty()) return visitor(context, {span->x, span->y, span->width, span->height}, true, true, 0.0f, span->width);
-    const BoundaryProp* boundary = span->boundary();
+    // a single atomic child can protrude above the inline's own font box. Only
+    // split inlines need its line membership to reconstruct the decoration.
+    if (collected.lines.empty() || ((decoration || !collected.has_text) && collected.lines.size() == 1))
+        return visitor(context, {span->x, span->y, span->width, span->height}, true, true, 0.0f, span->width);
+    const BoundaryProp* boundary = view_inline_edge_style(span);
     bool clone = span->blk && span->block()->rare().box_decoration_break == CSS_VALUE_CLONE;
     float extent = 0.0f;
     for (size_t index = 0; index < collected.lines.size(); index++) {
@@ -1008,6 +1032,17 @@ static bool inline_span_slice_edge(ViewSpan* span, bool source_end, bool physica
         if (layout_inline_child_is_block_split(static_cast<DomNode*>(child))) return false;
         *edge = child->x + (physical_end ? child->width : 0.0f);
     }
+    // a forced break can reorder past the first glyph. The sliced start
+    // decoration still belongs outside the whole first visual fragment.
+    if (!source_end) {
+        auto include_break = [&](View* node, int) {
+            if (layout_view_is_out_of_flow(node)) return false;
+            if (node->view_type == RDT_VIEW_BR && node->inline_line_number == span->inline_line_number)
+                *edge = physical_end ? max(*edge, node->x) : min(*edge, node->x);
+            return node->view_type == RDT_VIEW_INLINE;
+        };
+        layout_walk_view_tree(span->first_child, include_break, [](View*, int) {}, true);
+    }
     *edge += physical_end ? right_decoration : -left_decoration;
     *edge -= relative_offset;
     return true;
@@ -1057,7 +1092,7 @@ static bool inline_span_has_list_item_atomic_child(ViewSpan* span) {
     return found_atomic;
 }
 
-static bool inline_span_has_out_of_flow_descendant(ViewSpan* span) {
+bool inline_span_has_out_of_flow_descendant(ViewSpan* span) {
     return span && layout_view_tree_any(
         span->first_placed_child(),
         [](View* candidate) { return layout_view_is_out_of_flow(candidate); });
@@ -1198,7 +1233,9 @@ bool inline_span_float_continuation_x(
 }
 
 void contribute_inline_strut(LayoutContext* lycon, DomNode* source, ViewSpan* span) {
-    if (!lycon || !font_box_handle(&lycon->font)) return;
+    if (!lycon) return;
+    lycon->line.note_inline_font(&lycon->font);
+    if (!font_box_handle(&lycon->font)) return;
     layout_commit_inline_boxes(lycon);
     float ascender = 0.0f, descender = 0.0f;
     layout_inline_font_metrics(lycon, font_box_handle(&lycon->font), lycon->block.line_height,
@@ -1254,7 +1291,7 @@ static void span_record_current_split_line_fragment(LayoutContext* lycon, ViewSp
     float baseline_pos = line_baseline_position(lycon, &line_height);
     float fragment_y = layout_inline_font_box_y(
         lycon, span, span_line_height,
-        font->ascender, font->descender, baseline_pos, 0.0f, 0.0f);
+        font->ascender, font->descender, baseline_pos, 0.0f);
     float fragment_height = font_get_cell_height(font_handle);
     if (fragment_height <= 0.0f) fragment_height = font->ascender + font->descender;
     if (fragment_height <= 0.0f) fragment_height = span_line_height;
@@ -1351,9 +1388,9 @@ static void compute_empty_span_bounding_box(ViewSpan* span, FontHandle* fallback
     // CSS 2.1 section 9.4.2: only inline-axis decorations keep an empty span present.
     float margin_left = 0.0f, margin_right = 0.0f;
     LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(span);
-    if (span->bound) {
-        margin_left = span->boundary()->margin.left;
-        margin_right = span->boundary()->margin.right;
+    if (const BoundaryProp* boundary = view_inline_edge_style(span)) {
+        margin_left = boundary->margin.left;
+        margin_right = boundary->margin.right;
     }
 
     float inline_size = edges.left + edges.right;
@@ -1374,8 +1411,7 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
         (source_flow->blk && source_flow->block()->rare().flow.vertical_geometry_published)) {
         source_flow = nullptr;
     }
-    if (span->has_collapsed_line_fragment_union() &&
-        layout_span_children_have_no_line_content(span)) {
+    if (layout_span_uses_collapsed_fragment(span)) {
         // CSS 2.1 §10.8.1: zero-content inline descendants use the collapsed
         // line fragment position; treating their zero-size child as content
         // anchors the decorated span at the containing block origin.
@@ -1481,7 +1517,7 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
         bool found = false;
         float edge = end_edge ? -FLT_MAX : FLT_MAX;
         for (TextRect* rect = text->rect; rect; rect = rect->next) {
-            if (rect->width <= 0.0f || rect->height <= 0.0f) continue;
+            if (rect->ruby_annotation_aligned || rect->width <= 0.0f || rect->height <= 0.0f) continue;
             float fragment_edge = horizontal
                 ? (end_edge ? rect->x + rect->width : rect->x)
                 : (end_edge ? rect->y + rect->height : rect->y);
@@ -1553,7 +1589,7 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
     };
 
     auto get_child_inline_margin = [source_flow](View* c, bool inline_start) -> float {
-        BoundaryProp* bound = nullptr;
+        const BoundaryProp* bound = nullptr;
         if (ViewBlock* block = lam::view_as_block<RDT_VIEW_INLINE_BLOCK>(c)) {
             if (source_flow) {
                 LayoutFloatMetrics metrics = layout_float_metrics(block, source_flow);
@@ -1561,7 +1597,7 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
             }
             bound = block->bound;
         } else if (ViewSpan* child_span = lam::view_as<RDT_VIEW_INLINE>(c)) {
-            bound = child_span->bound;
+            bound = view_inline_edge_style(child_span);
         }
         return inline_start ? layout_axis_margin_start(bound, LAYOUT_AXIS_X)
                             : layout_axis_margin_end(bound, LAYOUT_AXIS_X);
@@ -1612,6 +1648,7 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
     };
     bool has_out_of_flow_descendant = inline_span_has_out_of_flow_descendant(span);
 
+    View* first_in_flow = child;
     float min_x = contents_only_bounds ? contents_only_min_x : get_child_outer_left(child);
     float child_sy = contents_only_bounds ? contents_only_min_y : get_child_static_y(child);
     float visual_min_y = child_sy;
@@ -1751,6 +1788,11 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
     float content_width = max_x - min_x;
     float visual_height = visual_max_y - visual_min_y;
     if (content_width == 0 && visual_height == 0 && inline_sum == 0) {
+        // an empty inline's strut anchors Ruby alignment before its final
+        // height is known. A break opportunity has no strut or origin.
+        if (first_in_flow && first_in_flow->view_type == RDT_VIEW_INLINE &&
+                first_in_flow->as_element()->content_height > 0.0f)
+            span->x = min_x;
         span->width = 0;
         span->height = 0;
         return;
@@ -1762,21 +1804,21 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
         ? min(visual_min_y, parent_border_top_y) : parent_border_top_y;
     float final_max_y = span->has_split_inline_fragment_union()
         ? max(visual_max_y, parent_border_bottom_y) : parent_border_bottom_y;
-    bool has_decorated_inline_child = false;
-    for (View* descendant = span->first_child; descendant; descendant = descendant->next()) {
-        ViewSpan* inline_child = lam::view_as<RDT_VIEW_INLINE>(descendant);
-        if (!inline_child || layout_view_is_out_of_flow(descendant)) continue;
-        LayoutInlineDecorationEdges child_edges = layout_inline_decoration_edges(inline_child);
-        has_decorated_inline_child |= child_edges.top != 0.0f || child_edges.bottom != 0.0f;
-    }
-    auto include_child_decoration = [&]() {
-        if (!has_decorated_inline_child) return;
-        // Decorated inline fragments contribute their border extent even when
-        // their content is empty; an undecorated font strut still stays separate.
-        final_min_y = min(final_min_y, visual_min_y);
-        final_max_y = max(final_max_y, visual_max_y);
+    auto include_empty_decoration = [&]() {
+        // an empty decoration supplies a fragment of its own. A filled child's
+        // padding and border can protrude beyond the parent's font box (CSS 2 §10.6.1).
+        for (View* descendant = span->first_child; descendant; descendant = descendant->next()) {
+            ViewSpan* child_span = lam::view_as<RDT_VIEW_INLINE>(descendant);
+            if (!child_span || layout_view_is_out_of_flow(descendant) ||
+                ruby_annotation_is_outside_base_bounds(span, descendant)) continue;
+            LayoutInlineDecorationEdges child_edges = layout_inline_decoration_edges(child_span);
+            if ((child_edges.top != 0.0f || child_edges.bottom != 0.0f) &&
+                    layout_span_children_have_no_line_content(child_span)) {
+                final_min_y = min(final_min_y, get_child_static_y(child_span));
+                final_max_y = max(final_max_y, get_child_static_bottom(child_span));
+            }
+        }
     };
-    include_child_decoration();
     if (is_multi_line && span_has_direct_visible_text(span) &&
         inline_span_has_line_clamp_overflow(span) &&
         span->has_fragment_union(FRAGMENT_UNION_LINE_BOX)) {
@@ -1808,12 +1850,12 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
             }
         }
         content_width = max_x - min_x;
-        // CSS 2.1 §9.2.1.1: split inline boxes expose the union of their own
-        include_child_decoration();
+        include_empty_decoration();
         layout_set_view_geometry(span, min_x, final_min_y,
                                  content_width, final_max_y - final_min_y);
         return;
     }
+    include_empty_decoration();
     if (span->has_inline_fragment_union()) {
         // CSS Display 3: text participating through a display:contents inline
         // ancestor still contributes to the enclosing inline box's fragments.
@@ -1864,8 +1906,7 @@ void compute_span_bounding_box(ViewSpan* span, bool is_multi_line, FontHandle* f
 
 void recompute_span_bounding_box_after_line_layout(
         ViewSpan* span, bool is_multi_line, struct FontHandle* fallback_fh) {
-    bool collapsed_no_content = span && span->has_collapsed_line_fragment_union() &&
-        layout_span_children_have_no_line_content(span);
+    bool collapsed_no_content = layout_span_uses_collapsed_fragment(span);
     float collapsed_y = collapsed_no_content
         ? span->ensure_fragment_union(FRAGMENT_UNION_COLLAPSED_LINE)->min_y -
             roundf(layout_inline_decoration_edges(span).top)
@@ -2100,9 +2141,13 @@ void layout_inline_with_block_children(LayoutContext* lycon, DomElement* inline_
                 // before <br> resets the line ahead of a split block child.
                 span_record_current_split_line_fragment(lycon, span, span_line_height);
             }
-            layout_flow_node(lycon, child);
-            bool child_has_line_content = view_has_non_trailing_line_content(
-                static_cast<View*>(child));
+            DomNode* first = child;
+            child = layout_flow_run(lycon, first);
+            bool child_has_line_content = false;
+            for (DomNode* item = first; item; item = layout_formatting_next_child(inline_elem, item)) {
+                child_has_line_content |= view_has_non_trailing_line_content(static_cast<View*>(item));
+                if (item == child || child_has_line_content) break;
+            }
             if (child_has_line_content) visible_inline_in_sequence = true;
             if (!had_block_child && child_has_line_content) {
                 visible_inline_before_first_block = true;
@@ -2173,8 +2218,14 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
         layout_set_view_geometry(wbr_span, 0.0f, 0.0f, 0.0f, 0.0f);
         // HTML's explicit opportunity remains active in pre/nowrap; parallel Ruby keeps still bind the unit.
         if (!layout_inline_flow_is_kept(lycon)) {
+            // like U+200B, wbr occupies the line without adding a box of its own.
+            if (!lycon->line.start_view)
+                lycon->line.start_view = lam::up(layout_inline_fragment_root(wbr_span));
+            contribute_inline_strut(lycon, elmt, nullptr);
+            lycon->line.is_line_start = false;
+            lycon->line.has_non_c1_text = true;
             layout_record_line_break_opportunity(lycon, (unsigned char*)elmt,
-                lycon->line.advance_x, BRK_ZERO_WIDTH_BREAK);
+                lycon->line.advance_x, BRK_WBR);
             lycon->line.clear_trailing_space();
             lycon->line.wrap_opportunity_before_nowrap = true;
         }
@@ -2233,6 +2284,8 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
         // a forced line break. <br> is a forced break per CSS Text 3 §4.1.
         lycon->line.is_last_line = true;
         lycon->block.is_line_after_forced_break = true;
+        // cloned inlines close on the old line before alignment, then open again.
+        lycon->line.advance_x += layout_inline_fragment_edge_width(elmt, false, false);
         line_break(lycon);
         lycon->line.is_last_line = false;
         if (collapse_br_rect) {
@@ -2249,17 +2302,8 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
         // CSS 2.1 §9.5.2: check if the <br> has a 'clear' property and apply float clearance.
         if (elmt->is_element()) {
             DomElement* br_elem = lam::dom_as<DOM_NODE_ELEMENT>(elmt);
-            CssEnum clear_value = CSS_VALUE_NONE;
-            if (br_elem && br_elem->specified_style && br_elem->specified_style->tree) {
-                AvlNode* clear_node = avl_tree_search(br_elem->specified_style->tree, CSS_PROPERTY_CLEAR);
-                if (clear_node) {
-                    StyleNode* sn = (StyleNode*)clear_node->declaration;
-                    if (sn && sn->winning_decl && sn->winning_decl->value &&
-                        sn->winning_decl->value->type == CSS_VALUE_TYPE_KEYWORD) {
-                        clear_value = sn->winning_decl->value->data.keyword;
-                    }
-                }
-            }
+            // the HTML clear hint participates below author CSS, including explicit clear:none.
+            CssEnum clear_value = layout_specified_keyword(br_elem, CSS_PROPERTY_CLEAR, CSS_VALUE_NONE);
             if (clear_value == CSS_VALUE_LEFT || clear_value == CSS_VALUE_RIGHT ||
                 clear_value == CSS_VALUE_BOTH) {
                 BlockContext* bfc = block_context_find_bfc(&lycon->block);
@@ -2367,6 +2411,8 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
     span->x = lycon->line.advance_x;  span->y = lycon->block.advance_y;
     span->width = 0;  span->height = 0;
     span->display = display;
+    // an ordinary inline may have owned the edge of an anonymous ruby column before reflow.
+    if (span->fragment_geometry()) span->fragment_geometry()->has_ruby_column_geometry = false;
     if (span->position) span->position->inline_relative_x = span->position->inline_relative_y = 0.0f;
     // CSS Position 3 §4.1: preserve the first inline box origin separately
     // because the visible DOM rectangle may start on a later line fragment.
@@ -2426,12 +2472,7 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
     bool is_initial_letter = elmt->is_element() &&
         layout_get_initial_letter_info(lam::dom_as<DOM_NODE_ELEMENT>(elmt), &initial_letter);
     // CSS 2.1: <number> line-heights inherit the number, not the computed length,
-    bool has_own_line_height = false;
-    if (elmt->is_element()) {
-        DomElement* dom_elmt = lam::dom_as<DOM_NODE_ELEMENT>(elmt);
-        has_own_line_height = layout_style_declares_line_height(
-            dom_elmt->specified_style);
-    }
+    bool has_own_line_height = layout_element_has_line_height(elmt_elem);
     // <number> or 'normal'. CSS 2.1: number line-heights inherit the number (not
     bool font_size_changed = lycon->font.style && pa_font.style &&
         lycon->font.style->font_size != pa_font.style->font_size;
@@ -2466,8 +2507,8 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
     float inline_left_edge = 0;
     float inline_right_edge = layout_inline_end_edge(span);
     if (span->bound) {
-        // CSS Writing Modes maps inline decorations to physical top/bottom
-        bool rtl = lycon->block.direction == CSS_VALUE_RTL;
+        // a sliced inline opens on its own start side, even in an opposite-direction block.
+        bool rtl = layout_text_used_direction(span) == CSS_VALUE_RTL;
         inline_left_edge = layout_inline_span_edge_extent(span, rtl, true, true);
         inline_right_edge = layout_inline_span_edge_extent(span, rtl, false, true);
     }
@@ -2488,6 +2529,9 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
             layout_inline_decoration_edges(span);
         float unbreakable_content_width = calculate_max_content_width(lycon, elmt) -
             intrinsic_edges.left - intrinsic_edges.right;
+        // the preceding text already owns the collapsed separator in this line.
+        if (lycon->line.has_space)
+            unbreakable_content_width -= layout_intrinsic_repeated_space_width(lycon, elmt);
         if (unbreakable_content_width < 0.0f) unbreakable_content_width = 0.0f;
         float unbreakable_width = unbreakable_content_width +
             inline_left_edge + inline_right_edge;
@@ -2683,9 +2727,6 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
     float inline_fragment_start_x = lycon->line.advance_x;
     float inline_fragment_start_y = lycon->block.advance_y;
     bool is_ruby_container = display.inner == CSS_VALUE_RUBY;
-    bool misparented_ruby_annotation =
-        ruby_annotation_display_is_misparented(elmt, display);
-    Linebox base_line_before_ruby_annotation = lycon->line;
     if (is_ruby_container) {
         layout_ruby_children(lycon, span);
     } else if (layout_ruby_active_level_children(lycon, span)) {
@@ -2721,7 +2762,7 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
                     contribute_inline_strut(lycon, elmt, span);
                 }
             }
-            layout_flow_node(lycon, child);
+            child = layout_flow_run(lycon, child);
             if (child_can_close_inline_line &&
                 lycon->block.line_number == line_number_before_child) {
                 span->content_height = saved_span_content_height;
@@ -2897,20 +2938,10 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
         span->set_has_fragment_union(FRAGMENT_UNION_SPLIT_INLINE, false);
     }
     compute_span_bounding_box(span, span_is_multi_line, font_box_handle(&lycon->font));
-    if (misparented_ruby_annotation) {
-        contribute_misparented_ruby_annotation_line_height(
-            lycon, span, &base_line_before_ruby_annotation);
-    }
     if (!had_children && has_inline_axis_decoration) {
-        float border_left = 0.0f;
-        float padding_left = 0.0f;
-        if (span->bound) {
-            if (span->boundary()->border) {
-                border_left = span->boundary()->border->width.left;
-            }
-            padding_left = span->boundary()->padding.left > 0.0f ? span->boundary()->padding.left : 0.0f;
-        }
-        span->x = collapsed_inline_fragment_x - border_left - padding_left;
+        // undo the same logical start edge that advanced the empty cursor.
+        span->x = collapsed_inline_fragment_x - layout_inline_span_edge_extent(
+            span, lycon->block.direction == CSS_VALUE_RTL, true, false);
     }
     if (span->width == 0.0f && span->height == 0.0f && had_children &&
         layout_span_children_have_no_line_content(span)) {
@@ -2929,23 +2960,17 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
             update_line_for_bfc_floats(lycon, lycon->block.line_height);
         }
     }
-    // CSS 2.1 §10.6.1: For inline non-replaced elements, the bounding box height
-    if (span->height > 0.0f || span->width > 0.0f) {
+    // CSS Ruby §3.1.2 needs even an empty base's font box before deciding
+    // whether readings require line growth. A zero-size base still has a baseline.
+    bool empty_base = span->height == 0.0f && span->display.inner == CSS_VALUE_RUBY_BASE;
+    if (empty_base || span->height > 0.0f || span->width > 0.0f) {
         struct FontHandle* fh = span->font ? span->fontp()->font_handle : font_box_handle(&lycon->font);
         if (fh || span->font) {
             float content_area = layout_inline_content_area_height(lycon, span);
-            float bt = 0, bb = 0, pt_val = 0, pb_val = 0;
-            if (span->bound) {
-                if (span->boundary()->border) {
-                    bt = span->boundary()->border->width.top;
-                    bb = span->boundary()->border->width.bottom;
-                }
-                pt_val = span->boundary()->padding.top > 0 ? span->boundary()->padding.top : 0;
-                pb_val = span->boundary()->padding.bottom > 0 ? span->boundary()->padding.bottom : 0;
-            }
-            float expected_height = content_area + bt + pt_val + pb_val + bb;
+            LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(span);
+            float expected_height = content_area + edges.top + edges.bottom;
             if (!span_is_multi_line && !span->has_split_inline_fragment_union() &&
-                roundf(span->height) != roundf(expected_height)) {
+                (empty_base || roundf(span->height) != roundf(expected_height))) {
                 // the inline's font box is independent of child height and its own leading.
                 float span_asc = span->font ? span->fontp()->ascender :
                     (lycon->font.style ? lycon->font.style->ascender : 0.0f);
@@ -2961,7 +2986,11 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
                     layout_inline_span_has_direct_inline_atomic_child(span) &&
                     !span_has_direct_visible_text(span) &&
                     !layout_ruby_annotation_node(span);
-                if (!preserve_anonymous_table_line_origin &&
+                // a trimmed separator already has the completed line's origin.
+                // the current baseline belongs to the following line.
+                bool completed_collapsed_fragment = completed_line_while_laying_span &&
+                    layout_span_uses_collapsed_fragment(span);
+                if (!completed_collapsed_fragment && !preserve_anonymous_table_line_origin &&
                     !preserve_inline_atomic_line_origin) {
                     float baseline_pos = line_baseline_position(lycon, nullptr);
                     float replaced_baseline_y = 0.0f;
@@ -2974,11 +3003,11 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
                         inline_span_single_replaced_baseline_y(span, &replaced_baseline_y);
                     if (completed_replaced_line) {
                         // The positioned block has advanced to its next strut; retain this line's baseline.
-                        span->y = replaced_baseline_y - span_asc - bt - pt_val;
+                        span->y = replaced_baseline_y - span_asc - edges.top;
                     } else {
                         span->y = layout_inline_font_box_y(
                             lycon, span, span_resolved_line_height,
-                            span_asc, span_desc, baseline_pos, bt, pt_val);
+                            span_asc, span_desc, baseline_pos, edges.top);
                     }
                 }
                 span->height = expected_height;
@@ -2997,7 +3026,7 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
                     ascender = lycon->font.style->ascender;
                 }
                 if (ascender > 0 && lycon->block.line_height < content_area) {
-                    span->y = lycon->block.advance_y + lycon->line.max_ascender - ascender - bt - pt_val;
+                    span->y = lycon->block.advance_y + lycon->line.max_ascender - ascender - edges.top;
                 }
             }
         }
@@ -3048,12 +3077,16 @@ void layout_inline(LayoutContext* lycon, DomNode *elmt, DisplayValue display) {
 
     // CSS Text 3 §5.1: a boundary after a preformatted inline uses the
     // nearest common ancestor's wrapping mode, not the inline's own mode.
+    bool emergency_only = false;
     if ((span_is_unbreakable || layout_inline_span_isolate(span)) && !lycon->line.is_line_start &&
         has_following_content(elmt, true) &&
-        layout_inline_boundary_allows_soft_wrap(lycon, elmt)) {
-        // following normal text needs the candidate too; a nowrap-only flag loses the closing seam.
-        layout_record_line_break_opportunity(lycon, (unsigned char*)elmt,
-            lycon->line.advance_x, BRK_ZERO_WIDTH_BREAK);
+        layout_inline_boundary_allows_soft_wrap(lycon, elmt, &emergency_only)) {
+        // a following nowrap run can overflow here. Ordinary text must first
+        // fill the line, so lookahead cannot promote an emergency to a space.
+        if (!emergency_only) {
+            layout_record_line_break_opportunity(lycon, (unsigned char*)elmt,
+                lycon->line.advance_x, BRK_ZERO_WIDTH_BREAK);
+        }
         lycon->line.wrap_opportunity_before_nowrap = true;
     }
 

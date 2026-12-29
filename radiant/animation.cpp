@@ -404,6 +404,7 @@ static bool animation_is_reverse(const AnimationInstance* anim) {
 
 bool animation_easing_before(const AnimationInstance* anim) {
     bool reversed = animation_is_reverse(anim);
+    if (anim->view_driven) return reversed ? anim->view_progress >= 1 : anim->view_progress < 0;
     bool delayed = anim->sample_time - anim->start_time < anim->delay;
     bool completed = !delayed && (anim->duration <= 0.0 || (anim->iteration_count >= 0.0 &&
         anim->sample_time - anim->start_time - anim->delay >= anim->duration * anim->iteration_count));
@@ -413,10 +414,13 @@ bool animation_easing_before(const AnimationInstance* anim) {
 float animation_effect_progress(AnimationInstance* anim, double now) {
     anim->sample_time = now;
     double elapsed = now - anim->start_time;
-    anim->active_time = elapsed - anim->delay;
+    if (anim->view_driven && !isfinite(anim->view_progress)) return -1.0f;
+    // a view timeline maps its attachment range onto all iterations, independent of wall time.
+    double iterations = anim->iteration_count < 0.0 ? 1.0 : anim->iteration_count;
+    anim->active_time = anim->view_driven ? anim->view_progress * iterations : elapsed - anim->delay;
 
     // still in delay period
-    if (elapsed < anim->delay) {
+    if (anim->active_time < 0.0) {
         if (anim->fill_mode == ANIM_FILL_BACKWARDS || anim->fill_mode == ANIM_FILL_BOTH) {
             anim->current_iteration = 0;
             return anim->direction == ANIM_DIR_REVERSE ||
@@ -425,13 +429,11 @@ float animation_effect_progress(AnimationInstance* anim, double now) {
         return -1.0f; // not yet active
     }
 
-    double active_time = elapsed - anim->delay;
-
-    double cycles = anim->duration > 0.0 ? active_time / anim->duration :
-        (anim->iteration_count >= 0.0 ? anim->iteration_count : 1.0);
-    bool finished = anim->duration <= 0.0 ||
-        (anim->iteration_count >= 0.0 && cycles >= anim->iteration_count);
-    if (finished) cycles = anim->iteration_count >= 0.0 ? anim->iteration_count : 1.0;
+    double cycles = anim->view_driven ? anim->active_time :
+        anim->duration > 0.0 ? anim->active_time / anim->duration : iterations;
+    bool finished = anim->view_driven ? anim->view_progress >= 1.0f || iterations == 0.0 :
+        anim->duration <= 0.0 || (anim->iteration_count >= 0.0 && cycles >= anim->iteration_count);
+    if (finished) cycles = iterations;
     double whole = floor(cycles);
     double iteration_progress = cycles - whole;
     if (finished && cycles > 0.0 && iteration_progress == 0.0) {
@@ -466,7 +468,7 @@ static void animation_notify_finished(AnimationInstance* anim) {
 
 bool animation_scheduler_tick(AnimationScheduler* scheduler, double now,
                               DirtyTracker* dirty_tracker, bool force_css_sample,
-                              AnimationInstance* only, bool timelines_only) {
+                              AnimationInstance* only, bool timelines_only, bool views_only) {
     if (!scheduler || scheduler->count == 0) {
         if (scheduler) {
             scheduler->has_active_animations = false;
@@ -477,7 +479,7 @@ bool animation_scheduler_tick(AnimationScheduler* scheduler, double now,
 
     scheduler->current_time = now;
     scheduler->sampling_depth++;
-    bool subset=only||timelines_only;
+    bool subset=only||timelines_only||views_only;
     bool any_active = subset ? scheduler->has_active_animations : false;
     if (!subset) scheduler->needs_layout = false;
 
@@ -486,7 +488,8 @@ bool animation_scheduler_tick(AnimationScheduler* scheduler, double now,
         AnimationInstance* next = anim->next;
         if(anim->scheduler_removed||anim->sampling) {anim=next;continue;}
         // a style pass samples its own effects without overwriting pending targets.
-        if ((only && anim != only)||(timelines_only&&anim->type!=ANIM_TIMELINE)) {
+        if ((only && anim != only)||(timelines_only&&anim->type!=ANIM_TIMELINE) ||
+            (!only && anim->view_driven != views_only)) {
             anim = next;
             continue;
         }
@@ -496,13 +499,13 @@ bool animation_scheduler_tick(AnimationScheduler* scheduler, double now,
         if ((css_animation || anim->type == ANIM_CSS_TRANSITION) && anim->target &&
             view_content_visibility_hides((DomElement*)anim->target, CONTENT_VISIBILITY_PAINT)) {
             // retain clock service while sampling is deferred; explicit reads use that clock.
-            any_active |= anim->play_state != ANIM_PLAY_FINISHED;
+            any_active |= !anim->view_driven && anim->play_state != ANIM_PLAY_FINISHED;
             anim = next;
             continue;
         }
         bool paused = anim->play_state == ANIM_PLAY_PAUSED;
         if (paused && (!css_animation || (anim->sampled && !force_css_sample))) {
-            any_active = true;
+            any_active |= !anim->view_driven;
             anim = next;
             continue;
         }
@@ -534,9 +537,17 @@ bool animation_scheduler_tick(AnimationScheduler* scheduler, double now,
         if (paused) anim->play_state = ANIM_PLAY_PAUSED;
 
         if (raw_t < 0.0f) {
+            if (anim->view_driven && anim->view_applied) {
+                // the effect owns its sampled state. The scheduler has no CSS or DOM dependency.
+                anim->view_applied = false;
+                if (anim->on_clear_sample) anim->on_clear_sample(anim);
+                if (anim->scheduler_removed) { anim = next; continue; }
+                if (views_only && anim->layout_changed) scheduler->needs_layout = true;
+                anim->layout_changed = false;
+            }
             // not yet active (in delay, no fill-backwards) or finished (no fill)
             if (finished) animation_notify_finished(anim);
-            else any_active = true;
+            else if (!anim->view_driven) any_active = true;
             if (finished && !animation_keeps_finished(anim)) {
                 animation_scheduler_remove(scheduler, anim);
             }
@@ -556,11 +567,12 @@ bool animation_scheduler_tick(AnimationScheduler* scheduler, double now,
         if (anim->tick) {
             anim->sampling=true;
             anim->tick(anim, eased_t);
+            if (anim->view_driven) anim->view_applied = true;
             anim->sampling=false;
         }
         if(anim->scheduler_removed) {anim=next;continue;}
         // style-time samples are consumed by the current layout pass.
-        if (!subset && anim->layout_changed) scheduler->needs_layout = true;
+        if ((!subset || views_only) && anim->layout_changed) scheduler->needs_layout = true;
         anim->layout_changed = false;
 
         // mark dirty region for both old and new bounds (the old position
@@ -586,7 +598,7 @@ bool animation_scheduler_tick(AnimationScheduler* scheduler, double now,
                 anim = next;
                 continue;
             }
-        } else {
+        } else if (!anim->view_driven) {
             any_active = true;
         }
 

@@ -593,14 +593,18 @@ float layout_select_combo_intrinsic_width(float max_text_width, bool has_ua_arro
 static float layout_select_option_text_intrinsic_width(LayoutContext* lycon,
                                                        DomElement* option);
 
-float layout_select_option_text_width(LayoutContext* lycon, DomElement* select) {
+static float layout_select_option_text_width(LayoutContext* lycon, DomElement* select,
+        int selected_index = -1, float* selected_width = nullptr) {
     if (!select) return 0.0f;
 
     float max_text_width = 0.0f;
+    int index = 0;
     for (DomElement* option = dom_select_next_option(select, nullptr); option;
-         option = dom_select_next_option(select, option)) {
+         option = dom_select_next_option(select, option), ++index) {
         if (layout_select_child_is_hidden(option)) continue;
         float option_width = layout_select_option_text_intrinsic_width(lycon, option);
+        // only the row in the picker includes the optgroup indent.
+        if (selected_width && index == selected_index) *selected_width = option_width;
         DomElement* parent = option->parent ? option->parent->as_element() : nullptr;
         if (parent && parent->tag() == MARKUP_NAME_OPTGROUP) {
             option_width += FormDefaults::OPTGROUP_OPTION_INDENT;
@@ -723,19 +727,13 @@ static void calc_select_size(LayoutContext* lycon, ViewBlock* block, FormControl
     // listbox and combo labels both keep their complete normalized option text.
     bool is_multi_dropdown = form->multiple && form->select_size == 1;
     bool is_listbox = form->select_size > 1 || (form->multiple && !is_multi_dropdown);
-    float max_text_width = layout_select_option_text_width(lycon, block->as_element());
     float selected_text_width = 0;
     DocState* state = lycon && lycon->doc ? (DocState*)lycon->doc->state : nullptr;
     // Selection lives in ViewState; the form property is not an authoritative state cache.
     int selected_index = form_control_get_selected_index(state, (View*)block);
 
-    int option_index = 0;
-    for (DomElement* option = dom_select_next_option(block, nullptr); option;
-         option = dom_select_next_option(block, option), option_index++) {
-        if (layout_select_child_is_hidden(option)) continue;
-        float width = layout_select_option_text_intrinsic_width(lycon, option);
-        if (option_index == selected_index) selected_text_width = width;
-    }
+    float max_text_width = layout_select_option_text_width(lycon, block->as_element(),
+        selected_index, &selected_text_width);
     // HTML §4.10.7 permits a platform multi-select drop-down when multiple
     // has display size 1; larger and default multi-selects remain list boxes.
     // Listbox: no arrow, width = text content; height = visible_rows * row_height + 2px border
@@ -769,7 +767,7 @@ static void calc_select_size(LayoutContext* lycon, ViewBlock* block, FormControl
                 if (!is_generated || !child->is_element()) {
                     continue;
                 }
-                IntrinsicSizes generated = measure_element_intrinsic_widths(
+                IntrinsicSizes generated = layout_measure_intrinsic_widths(
                     lycon, child->as_element());
                 // Listbox generated blocks participate in its intrinsic content;
                 // native option metrics must not overwrite that wider contribution.
@@ -892,7 +890,7 @@ IntrinsicSize layout_measure_native_control_intrinsics(LayoutContext* lycon, Vie
     IntrinsicSize result = {};
     if (!lycon || !lycon->ui_context || !block ||
         !layout_form_control_has_native_intrinsic_size(block)) return result;
-    radiant::LayoutMeasureScope measure_scope(lycon, block);
+    radiant::LayoutMeasureScope measure_scope(lycon, block, radiant::MeasureViews::BoxOnly);
     LayoutFontScope font_scope(lycon, block->font ? block->font : lycon->font.style);
     // natural metrics precede authored dimensions and baseline publication; the trial owns only role metrics.
     form_control_update_intrinsic_size(lycon, block, nullptr);
@@ -907,15 +905,9 @@ IntrinsicSize layout_measure_native_control_intrinsics(LayoutContext* lycon, Vie
     return result;
 }
 
-/**
- * Layout a form control element.
- * Called from layout_block when the element owns the form-control role.
- */
-void layout_form_control(LayoutContext* lycon, ViewBlock* block) {
-    if (!block || !block->form_control()) {
-        return;
-    }
-
+// scalar measurements stop before option placement or child style publication.
+void layout_form_control_box(LayoutContext* lycon, ViewBlock* block) {
+    if (!block || !block->form_control()) return;
     FormControlProp* form = block->form_storage();
     FontProp* font = block->font ? block->font : lycon->font.style;
     LayoutTextIntrinsicLineMetrics label_metrics;
@@ -1083,6 +1075,13 @@ void layout_form_control(LayoutContext* lycon, ViewBlock* block) {
             form->last_text_baseline = min(last_baseline, block_extent);
         }
     }
+}
+
+void layout_form_control(LayoutContext* lycon, ViewBlock* block) {
+    if (!block || !block->form_control()) return;
+    layout_form_control_box(lycon, block);
+    FormControlProp* form = block->form_storage();
+    FontProp* font = block->font ? block->font : lycon->font.style;
     // For select (and other form controls with option/optgroup children):
     // - Listbox mode (multiple or size>1): position each option as a row inside the select.
     //   Each option gets the full content-area width and row_height, stacked from top.

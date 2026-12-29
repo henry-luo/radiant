@@ -54,34 +54,36 @@ bool save_surface_to_jpeg(ImageSurface* surface, const char* filename, int quali
     return status == IMAGE_OK;
 }
 
-// Main function to layout HTML and render to PNG
-// output_scale: Explicit export density (default 1.0).
-// device_scale: Device pixel density (default 1.0, use 2.0 for Retina displays).
-// Final output size is viewport * output_scale * device_scale.
-static bool render_png_resolve_auto_size(DomDocument* doc, float raster_scale,
-                                         bool auto_width, bool auto_height,
-                                         int* output_width, int* output_height,
-                                         int* content_max_x, int* content_max_y) {
-    if ((!auto_width && !auto_height) || !doc || !doc->view_tree || !doc->view_tree->root) {
-        return false;
-    }
+// opening an auto-sized axis must not change later exports or the live document.
+struct PngRootClipScope {
+    Bound* clip = nullptr;
+    Bound saved = {};
+    ~PngRootClipScope() { if (clip) *clip = saved; }
 
-    calculate_content_bounds(doc->view_tree->root, content_max_x, content_max_y);
-    *content_max_x += 50;
-    *content_max_y += 50;
-    if (auto_width) *output_width = (int)(*content_max_x * raster_scale);
-    if (auto_height) *output_height = (int)(*content_max_y * raster_scale);
-
-    View* root_view = doc->view_tree->root;
-    if (root_view->view_type == RDT_VIEW_BLOCK) {
-        ViewBlock* root_block = lam::view_require_block(root_view);
-        if (root_block->scroller && root_block->scroll_mut()->has_clip) {
-            if (auto_width) root_block->scroll_mut()->clip.right = (float)*content_max_x;
-            if (auto_height) root_block->scroll_mut()->clip.bottom = (float)*content_max_y;
+    bool resolve(DomDocument* doc, float scale, bool auto_width, bool auto_height,
+                 int& width, int& height, const RenderExportSession* session = nullptr) {
+        if ((!auto_width && !auto_height) || !doc || !doc->view_tree || !doc->view_tree->root)
+            return false;
+        View* root = doc->view_tree->root;
+        int right = 0, bottom = 0;
+        if (session && session->measurement.root == root && !session->has_page_geometry) {
+            right = session->content_width;
+            bottom = session->content_height;
+        } else {
+            render_export_padded_bounds(root, &right, &bottom);
         }
+        if (auto_width) width = (int)(right * scale); // INT_CAST_OK: PNG pixel width.
+        if (auto_height) height = (int)(bottom * scale); // INT_CAST_OK: PNG pixel height.
+        ViewBlock* block = root->view_type == RDT_VIEW_BLOCK ? lam::view_require_block(root) : nullptr;
+        if (block && block->scroller && block->scroll()->has_clip) {
+            clip = &block->scroll_mut()->clip;
+            saved = *clip;
+            if (auto_width) clip->right = (float)right;
+            if (auto_height) clip->bottom = (float)bottom;
+        }
+        return true;
     }
-    return true;
-}
+};
 
 int render_export_session_to_png(RenderExportSession* session, const char* png_file,
                                   bool transparent_background) {
@@ -90,6 +92,7 @@ int render_export_session_to_png(RenderExportSession* session, const char* png_f
 
     UiContext* ui_context = session->ui_context;
     DomDocument* doc = session->document;
+    render_export_refresh_bounds(session);
     float raster_scale = session->raster_scale;
     int output_width = (int)(session->content_width * raster_scale);
     int output_height = (int)(session->content_height * raster_scale);
@@ -107,10 +110,9 @@ int render_export_session_to_png(RenderExportSession* session, const char* png_f
     ui_context->render_failed = false;
     bool rendered = false;
 
-    int content_max_x = 0, content_max_y = 0;
-    if (render_png_resolve_auto_size(doc, raster_scale,
-            session->auto_width, session->auto_height,
-            &output_width, &output_height, &content_max_x, &content_max_y)) {
+    PngRootClipScope root_clip;
+    if (root_clip.resolve(doc, raster_scale, session->auto_width, session->auto_height,
+            output_width, output_height, session)) {
         log_info("Auto-sized output dimensions: %dx%d (content bounds with 50px padding, output_scale=%.2f, device_scale=%.2f)",
                  output_width, output_height, session->output_scale,
                  session->device_scale);
@@ -281,9 +283,7 @@ int render_uicontext_to_svg(UiContext* uicon, const char* svg_file) {
     int content_max_x = uicon->viewport_width;
     int content_max_y = uicon->viewport_height;
 
-    calculate_content_bounds(uicon->document->view_tree->root, &content_max_x, &content_max_y);
-    content_max_x += 50;
-    content_max_y += 50;
+    render_export_padded_bounds(uicon->document->view_tree->root, &content_max_x, &content_max_y);
 
     // Render to SVG (now includes caret if present)
     // density scales the outer dimensions while the viewBox keeps CSS units.
@@ -375,36 +375,33 @@ static bool render_batch_single(
         layout_update_document(ui_context, doc);
     }
 
-    int output_width = surface_width;
-    int output_height = surface_height;
-
-    bool rendered = false;
-    static const int64_t PNG_TILE_THRESHOLD = (int64_t)32 * 1024 * 1024;
-
-    bool auto_width = (viewport_width == 0);
-    bool auto_height = (viewport_height == 0);
-    int content_max_x = 0, content_max_y = 0;
-    if (render_png_resolve_auto_size(doc, raster_scale, auto_width, auto_height,
-            &output_width, &output_height, &content_max_x, &content_max_y)) {
-        if ((int64_t)output_width * output_height > PNG_TILE_THRESHOLD) {
-            render_html_doc_tiled(ui_context, doc->view_tree, png_file,
-                output_width, output_height);
-            rendered = true;
-        } else {
-            ui_context_create_surface(ui_context, output_width, output_height);
-        }
+    if (!doc->view_tree) {
+        log_error("render-batch: no view tree for %s", html_file);
+        render_batch_cleanup_doc(ui_context);
+        return false;
     }
+    {
+        int output_width = surface_width;
+        int output_height = surface_height;
 
-    if (!rendered) {
-        if (doc->view_tree) {
-            render_html_doc(ui_context, doc->view_tree, png_file);
-        } else {
-            log_error("render-batch: no view tree for %s", html_file);
-            render_batch_cleanup_doc(ui_context);
-            return false;
+        bool rendered = false;
+        static const int64_t PNG_TILE_THRESHOLD = (int64_t)32 * 1024 * 1024;
+
+        bool auto_width = (viewport_width == 0);
+        bool auto_height = (viewport_height == 0);
+        PngRootClipScope root_clip;
+        if (root_clip.resolve(doc, raster_scale, auto_width, auto_height, output_width, output_height)) {
+            if ((int64_t)output_width * output_height > PNG_TILE_THRESHOLD) {
+                render_html_doc_tiled(ui_context, doc->view_tree, png_file,
+                    output_width, output_height);
+                rendered = true;
+            } else {
+                ui_context_create_surface(ui_context, output_width, output_height);
+            }
         }
-    }
 
+        if (!rendered) render_html_doc(ui_context, doc->view_tree, png_file);
+    }
     bool success = !ui_context->render_failed;
     bool retired = render_batch_cleanup_doc(ui_context);
     return success && retired;

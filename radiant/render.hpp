@@ -1,7 +1,6 @@
 #pragma once
 #include "lib/arraylist.hpp"
 #include "lib/ref_count.h"
-#include "lib/mem_factory.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -72,11 +71,22 @@ struct CssMaskPaint {
     Rect content_box;
     RdtMatrix inverse;
     bool invertible;
+    bool fragmented;
 
     bool active() const { return bool(style); }
 };
 
-CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect, const RdtMatrix& frame);
+struct MaskFragment {
+    Rect clip;
+    CssMaskPaint paint;
+    lam::OwnArr<lam::Own<ImageSurface>> viewports;
+    size_t source;
+};
+
+CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect, const RdtMatrix& frame,
+    bool single_fragment = false);
+ImageSurface* render_css_svg_mask(UiContext* ui, DomDocument* document, const char* url,
+    Rect box, const MaskLayerOptions& options);
 
 struct BackgroundTilePlan {
     float origin_x;
@@ -240,6 +250,8 @@ typedef struct RdtVectorImpl RdtVectorImpl;
 
 typedef struct RdtVector {
     lam::Own<RdtVectorImpl> impl;
+    bool failed;
+    unsigned unpushed_clips;
 } RdtVector;
 
 typedef struct RdtVectorTarget {
@@ -492,18 +504,6 @@ bool text_measure_batch(FontContext* fonts, const TextMeasureRequest* requests,
 // caller-owned character-cell geometry shares the painter's positioned layout.
 RdtPath* svg_text_geometry_path(DomElement* element, const SvgLengthContext* lengths,
     FontContext* font_context);
-
-typedef struct SvgTextMetrics {
-    float width;
-    float ascent;
-    float descent;
-    bool used_font_metrics;
-} SvgTextMetrics;
-
-bool svg_measure_text_metrics(const char* text, float font_size_px,
-                              FontContext* font_ctx, const char* font_family,
-                              int weight, FontSlant slant,
-                              SvgTextMetrics* out_metrics);
 
 // ---------------------------------------------------------------------------
 // Fill
@@ -1097,6 +1097,7 @@ typedef struct DisplayListValidationResult {
 
 struct DisplayListProperties {
     bool has_glyphs = false;
+    bool samples_neighbors = false;
     bool has_video = false;
 };
 
@@ -1516,7 +1517,6 @@ typedef enum {
     X(PAINT_DRAW_IMAGE, PAINT_OP_FLAG_NONE) \
     X(PAINT_DRAW_IMAGE_RESOURCE, PAINT_OP_FLAG_OWNED_PAYLOAD) \
     X(PAINT_DRAW_GLYPH, PAINT_OP_FLAG_NONE) \
-    X(PAINT_DRAW_PICTURE, PAINT_OP_FLAG_NONE) \
     X(PAINT_VIDEO_PLACEHOLDER, PAINT_OP_FLAG_NONE) \
     X(PAINT_WEBVIEW_LAYER_PLACEHOLDER, PAINT_OP_FLAG_NONE) \
     X(PAINT_PUSH_CLIP, PAINT_OP_FLAG_OWNED_PAYLOAD | PAINT_OP_FLAG_CLIP_STACK | PAINT_OP_FLAG_STACK_PUSH) \
@@ -1627,7 +1627,6 @@ typedef struct {
     uint64_t resource_generation;
 } PaintDrawGlyph;
 
-typedef DlDrawPicture PaintDrawPicture;
 
 typedef struct {
     struct RdtVideo* video;  // borrowed; checked by video_generation when retained (handle in M6)
@@ -1809,6 +1808,7 @@ typedef struct PaintGlyphRun {
     lam::Up<FontBox> font;
     FontBox captured_font; // records the selected style without borrowing a mutable paint context
     bool has_captured_font; // a captured empty font box still differs from an absent box
+    bool alpha_mask; // shadow layers use coverage even for color glyphs
     Color color;
     lam::Up<const char> text;       // optional native text payload; UTF-8, borrowed, or owned_text
     int text_len;            // bytes; 0 means empty, negative means strlen(text)
@@ -1841,8 +1841,10 @@ inline const FontBox* paint_glyph_run_font(const PaintGlyphRun* run) {
 
 // caller owns the outline; all targets share the selected glyph IDs and offsets.
 RdtPath* render_path_create_glyph_run(const PaintGlyphRun* run);
-RdtPath* render_path_create_text_run(const PaintGlyphRun* run, FontContext* font_context);
-RdtPath* render_path_create_paint_glyph_run(const PaintGlyphRun* run, FontContext* font_context);
+RdtPath* render_path_create_text_run(const PaintGlyphRun* run, FontContext* font_context,
+                                     bool* bitmap_only = nullptr);
+RdtPath* render_path_create_paint_glyph_run(const PaintGlyphRun* run, FontContext* font_context,
+                                            bool* bitmap_only = nullptr);
 
 // selected faces are borrowed only during each synchronous visitor call (D5.5.1).
 typedef bool (*RenderTextRunGlyphFn)(void* context, uint32_t codepoint,
@@ -1899,7 +1901,6 @@ typedef struct PaintCmd {
         PaintDrawImage          draw_image;
         PaintDrawImageResource  draw_image_resource;
         PaintDrawGlyph          draw_glyph;
-        PaintDrawPicture        draw_picture;
         PaintVideoPlaceholder   video_placeholder;
         PaintWebviewLayerPlaceholder webview_layer_placeholder;
         PaintPushClip           push_clip;
@@ -1966,7 +1967,6 @@ bool paint_ir_validate(const PaintList* pl, PaintIrValidationResult* result);
 bool paint_ir_validate_or_log(const PaintList* pl, const char* context);
 const char* paint_op_name(PaintOp op);
 bool paint_op_has_flags(PaintOp op, unsigned flags);
-bool paint_list_has_op_flags(const PaintList* pl, unsigned flags);
 
 // ---------------------------------------------------------------------------
 // PaintBuilder — recording API (mirrors the rc_* painter gateway)
@@ -2009,8 +2009,6 @@ bool render_image_resource_pixels(ImageSurface* image, float dst_w, float dst_h,
 void paint_draw_glyph(PaintList* pl, GlyphBitmap* bitmap, int x, int y,
                       Color color, bool is_color_emoji, const Bound* clip,
                       const RdtMatrix* transform, uint64_t resource_generation);
-void paint_draw_picture(PaintList* pl, RdtPicture* picture,
-                        uint8_t opacity, const RdtMatrix* transform);
 void paint_video_placeholder(PaintList* pl, struct RdtVideo* video,
                              float dst_x, float dst_y, float dst_w, float dst_h,
                              int object_fit, const Bound* clip,
@@ -2063,6 +2061,7 @@ void paint_begin_effect_group(PaintList* pl, const PaintEffectGroup* group);
 void paint_end_effect_group(PaintList* pl);
 void paint_svg_subscene(PaintList* pl, const PaintSvgSubscene* subscene);
 void paint_glyph_run(PaintList* pl, const PaintGlyphRun* glyph_run);
+bool paint_owned_glyph_run(PaintList* paint, PaintGlyphRun* run, lam::Temp<char>& text);
 // the recording owner must outlive synchronous lowering, as for borrowed glyph/image payloads.
 void paint_begin_semantic_group(PaintList* pl, const RenderSemanticGroup* group);
 void paint_end_semantic_group(PaintList* pl);
@@ -2309,7 +2308,16 @@ struct UiCompositorState {
 // adds a device-pixel rectangle, merging overlaps; past the cap it all merges into one
 void compositor_damage_add(CompositorDamage* damage, Bound rect);
 
+// borrowed for one raster dispatch, after fixed-position scroll adjustment
+struct RenderBlockVisit {
+    ViewBlock* view;
+    float x, y, scale;
+    Rect border, visual;
+    bool measured, overflow_checked, overflow, viewport_admitted, transformed;
+};
+
 typedef struct RasterRenderContext : RenderContext {
+    RenderBlockVisit* visit;
     bool coarse_text;
     ListBlot list;
     RdtVector vec;      // platform-agnostic vector renderer
@@ -2331,6 +2339,8 @@ typedef struct RasterRenderContext : RenderContext {
     RdtMatrix4 children_transform_3d;
     bool has_transform_3d;
     bool paint_failed;             // abort replay when preserved-context composition fails
+    bool svg_capture_pending;        // observed only while recording this document
+    lam::Up<DisplayList> document_list;
     bool has_foreign_paint_dependencies; // embedded documents need their own generation summaries
     lam::Up<Css3dPaintContext> css3d_context; // borrowed only during a preserved-context walk
     // set on a live-window frame that may cut a native viewport out for the GPU presenter
@@ -2349,7 +2359,7 @@ typedef struct RasterRenderContext : RenderContext {
 
     // per-frame memoization of immutable post-layout descendant bounds used by
     // viewport and dirty-region culling.
-    lam::Up<HashMap> content_bounds_cache;
+    HashMap** content_bounds_cache; // optional slot owned by the enclosing RenderFrameScope
 
     // Per-render profiling counters and timers.
     lam::Up<RenderProfiler> profiler;
@@ -2379,6 +2389,7 @@ typedef struct RasterRenderContext : RenderContext {
 } RasterRenderContext;
 
 struct RenderFrameScope {
+    HashMap* content_bounds = nullptr;
     lam::Up<RasterRenderContext> rdcon;
     DisplayList display_list;
     lam::Up<ViewTree> storage_owner;
@@ -2507,6 +2518,7 @@ typedef struct RadiantStackPaintList {
 } RadiantStackPaintList;
 
 enum RenderClipKind { RENDER_CLIP_SHAPE, RENDER_CLIP_CONTENTS, RENDER_CLIP_LEGACY };
+typedef void (*RenderBoundFn)(RenderContext*, ViewBlock*, float abs_x, float abs_y);
 
 struct RenderBackend {
     lam::Up<RenderContext> ctx;   // the backend's context: RasterRenderContext, SvgRenderContext or PdfRenderContext
@@ -2522,7 +2534,7 @@ struct RenderBackend {
     // ── Boundary rendering (background, borders, shadow, outline) ──────
     // Called for every block/inline element that has a BoundaryProp.
     // abs_x/abs_y = absolute CSS-px position of the element on the page.
-    void (*render_bound)(RenderContext* ctx, ViewBlock* view, float abs_x, float abs_y);
+    RenderBoundFn render_bound;
     bool (*fill_rect)(void* ctx, Color color, RdtLogicalRect rect);
 
     // ── Text rendering ─────────────────────────────────────────────────
@@ -2532,7 +2544,7 @@ struct RenderBackend {
                         FontBox* font, Color color);
 
     // ── Image rendering ────────────────────────────────────────────────
-    // loaded image/canvas content or a nonempty missing-image alternative.
+    // replaced content, including image alternatives and textarea values.
     void (*render_image)(RenderContext* ctx, ViewBlock* block, float abs_x, float abs_y,
                          const FontBox* font, Color color);
 
@@ -2603,6 +2615,9 @@ typedef struct {
 // Traverses the View tree and dispatches through `backend` callbacks.
 void render_walk_block(RenderBackend* backend, RenderWalkState* state, ViewBlock* block);
 void render_walk_inline(RenderBackend* backend, RenderWalkState* state, ViewSpan* span);
+bool render_inline_has_nested_box(DomElement* span);
+bool render_inline_nested_boundary(RenderContext* context, ViewSpan* span, float origin_x, float origin_y,
+                                   RenderBoundFn paint);
 void render_walk_children(RenderBackend* backend, RenderWalkState* state, View* first_child, bool defer_positioned = false);
 void render_walk_positioned_children(RenderBackend* backend, RenderWalkState* state, ViewBlock* block);
 void render_walk_positive_z_descendants(RenderBackend* backend, RenderWalkState* state, View* owner);
@@ -2855,10 +2870,6 @@ typedef struct DisplayReplayBackdropStack {
 
 void dl_replay_backdrop_init(DisplayReplayBackdropStack* stack);
 int dl_replay_backdrop_depth(const DisplayReplayBackdropStack* stack);
-void dl_replay_backdrop_save(DisplayReplayBackdropStack* stack,
-                             ImageSurface* surface,
-                             ScratchArena* scratch,
-                             const DlSaveBackdrop* backdrop);
 void dl_replay_backdrop_save_at_offset(DisplayReplayBackdropStack* stack,
                                        ImageSurface* surface,
                                        ScratchArena* scratch,
@@ -2915,6 +2926,7 @@ void dl_replay_shadow_clip_discard(DisplayReplayShadowClip* clip);
 // ===== display_list_replay_effects.hpp =====
 void dl_replay_offset_clip_params(int clip_type, const float* source, float* destination,
                                   float offset_x, float offset_y);
+Bound dl_replay_clip_at_offset(const Bound* clip, const ImageSurface* surface, float offset_x, float offset_y);
 void dl_replay_apply_filter(ScratchArena* scratch,
                             ImageSurface* surface,
                             const RenderBackendCaps* caps,
@@ -3035,6 +3047,7 @@ typedef struct TileJob {
     lam::Up<DisplayList> display_list;  // shared, read-only
     float raster_scale;
     uint32_t bg_color;          // tile background clear color (ABGR8888)
+    IRect sample;               // physical input including effect support, empty for exact tile
     // a compositor segment's side of the cut, and the representation of a transparent or matte tile
     lam::Up<const struct DisplayReplaySegment> segment;
     ImageAlphaMode alpha_mode;
@@ -3071,10 +3084,11 @@ typedef struct RenderPool {
     int next_job;               // index into jobs array (guarded by mutex)
     int completed_jobs;
     bool shutdown;
+    bool failed;
 #ifdef __cplusplus
     void init(int threads);
     void destroy();
-    void dispatch(TileJob* jobs, int count);
+    bool dispatch(TileJob* jobs, int count);
 #endif
 } RenderPool;
 
@@ -3087,9 +3101,16 @@ void render_pool_destroy(RenderPool* pool);
 
 // Submit a batch of tile jobs and wait for all to complete.
 // The display list must be fully recorded and immutable.
-void render_pool_dispatch(RenderPool* pool, TileJob* jobs, int count);
+bool render_pool_dispatch(RenderPool* pool, TileJob* jobs, int count);
 bool render_pool_is_worker_thread();
+bool render_replay_tile_job(TileJob* job, RdtVector* vec, ScratchArena* scratch);
 int render_output_dispatch_jobs(TileJob* jobs, int count);
+int render_output_dispatch_tiles(const ValidatedDisplayList& recording, TileJob* jobs,
+                                 int count, const ImageSurface* page);
+IRect render_output_region_tile(int x0, int y0, int x1, int y1);
+enum RenderReplayStatus { REPLAY_NOT_SELECTED, REPLAY_FAILED, REPLAY_EMPTY, REPLAY_COMPLETED };
+RenderReplayStatus render_compositor_replay(RasterRenderContext& rdcon, const ValidatedDisplayList& recording,
+    uint32_t canvas_bg, RenderCompositorFrame& frame, bool& page_partial);
 
 // ---------------------------------------------------------------------------
 // Tile-aware replay — replays display list items intersecting a tile
@@ -3110,6 +3131,8 @@ void dl_replay_tile(DisplayList* dl, RdtVector* vec,
 // ===== retained_fields.hpp =====
 inline void radiant_retain_font_family(FontProp* font, lam::PoolPtr<char> family) {
     font->family = lam::up(family.get());
+    // a new family list supersedes the inherited UA fallback as well as the primary.
+    font->platform_fallback_family = nullptr;
 }
 
 // A built-in family name (a string literal). No GcPtr overload: retained props never
@@ -3117,10 +3140,12 @@ inline void radiant_retain_font_family(FontProp* font, lam::PoolPtr<char> family
 // literal's const here is safe.
 inline void radiant_retain_font_family(FontProp* font, lam::StaticPtr<const char> family) {
     font->family = lam::up(const_cast<char*>(family.get()));
+    font->platform_fallback_family = nullptr;
 }
 
 inline void radiant_clear_font_family(FontProp* font) {
     font->family = nullptr;
+    font->platform_fallback_family = nullptr;
 }
 
 inline void radiant_copy_font_spacing(FontProp* target, const FontProp* source, bool letter) {
@@ -3138,9 +3163,7 @@ inline void radiant_copy_font_spacing(FontProp* target, const FontProp* source, 
 
 inline void radiant_copy_font_values(FontProp* target, const FontProp* source) {
     if (!target || !source) return;
-    if (source->family) radiant_retain_font_family(
-        target, lam::PoolPtr<char>(source->family));
-    else radiant_clear_font_family(target);
+    radiant_copy_font_family(target, source);
     target->font_size = source->font_size;
     target->initial_letter_computed_font_size = source->initial_letter_computed_font_size;
     target->font_style = source->font_style;
@@ -3158,15 +3181,13 @@ inline void radiant_copy_font_values(FontProp* target, const FontProp* source) {
     target->text_underline_offset = source->text_underline_offset;
     radiant_copy_font_spacing(target, source, true);
     radiant_copy_font_spacing(target, source, false);
-    target->platform_fallback_family = source->platform_fallback_family;
 }
 
 inline void radiant_fill_missing_font_values(FontProp* target, const FontProp* source,
                                              bool preserve_zero_size) {
     if (!target || !source) return;
     if (!target->family && source->family) {
-        radiant_retain_font_family(target, lam::PoolPtr<char>(source->family));
-        target->platform_fallback_family = source->platform_fallback_family;
+        radiant_copy_font_family(target, source);
     }
     if (target->font_size <= 0.0f && !preserve_zero_size) {
         // zero is a valid authored size; only unresolved size inherits from the parent.
@@ -3392,7 +3413,17 @@ RdtLogicalPoint radiant_top_layer_offset(ViewBlock* box);
 bool radiant_stack_is_float(View* view);
 bool radiant_stack_is_paint_atomic(View* view);
 unsigned radiant_stack_flow_phases(View* first_child);
-bool radiant_stack_in_paint_phase(View* view, RadiantPaintPhase phase);
+RadiantPaintPhase radiant_stack_child_phase(View* view, RadiantPaintPhase phase);
+enum RadiantFlowVisit { FLOW_SKIP, FLOW_NORMAL, FLOW_POSITIONED };
+RadiantFlowVisit radiant_stack_flow_visit(View* view, RadiantPaintPhase phase);
+struct RadiantStackPath {
+    View* target;
+    lam::ArrayList<View*> ancestors{MEM_CAT_RENDER, 0};
+    size_t remaining = 0;
+    bool scan = false;
+    RadiantStackPath(View* owner, View* layer);
+    View* next(View* parent);
+};
 RadiantPaintPhase radiant_stack_paint_phase(unsigned index);
 View* radiant_stack_path_child(View* ancestor, View* descendant);
 bool radiant_stack_overflow_applies(View* layer, View* ancestor);
@@ -3487,12 +3518,14 @@ bool render_paint_boundary_emit_fragmented_simple(PaintList* paint_list, ViewBlo
 bool render_paint_boundary_emit_box(PaintList* paint_list, BoundaryProp* boundary, Rect rect);
 bool render_paint_background_is_simple(const BackgroundProp*);
 bool render_paint_boundary_emit_full(PaintList* paint, UiContext* ui, ViewBlock* view, Rect rect);
+bool render_paint_boundary_emit_sides(PaintList* paint, const BorderProp* border, Rect rect);
 bool render_paint_boundary_emit_border_side(PaintList* paint, const BorderProp* border, Rect rect, size_t side);
 bool render_paint_boundary_box(PaintList* paint, UiContext* ui, ViewBlock* view, Rect rect,
     RenderExportTargetKind target, const Rect* background_area = nullptr);
 bool render_paint_boundary_layers(PaintList* paint, UiContext* ui, ViewBlock* view, Rect rect,
     RenderExportTargetKind target, bool outer_shadows, const Rect* background_area = nullptr);
 bool render_border_is_uniform_solid(const BorderProp* border);
+bool render_border_has_uniform_color(const BorderProp* border, bool opaque_only = false);
 bool render_paint_boundary_emit_solid_border(PaintList* paint_list, BorderProp* border, Rect rect);
 bool render_paint_boundary_emit_outer_shadows(PaintList* paint_list, ViewBlock* view,
                                               float x, float y);
@@ -3898,8 +3931,6 @@ Rect render_text_inline_padding_box(const DomElement* parent, const TextRect* te
 Rect render_text_inline_border_box(Rect padding_box, const BorderProp* border, float scale);
 bool render_paint_text_inline_box(PaintList* paint, UiContext* ui, DomElement* parent,
     const TextRect* text_rect, float x, float y);
-void render_background_layer_rects(UiContext* ui, ViewBlock* view, BackgroundGeometry* background,
-    Rect rect, float scale, Rect* position_rect, Rect* paint_rect);
 PaintRecordTarget rc_record_target(RasterRenderContext* rdcon);
 bool render_painter_can_blit_surface(const RasterRenderContext* context);
 void rc_fill_rect(RasterRenderContext* rdcon, float x, float y, float w, float h, Color color);
@@ -4398,6 +4429,10 @@ void render_svg_filter_resample_source(const RdtSvgFilterRun* run, const ImageSu
 bool render_svg_filter_spend_work(const RdtSvgFilterRun* run, size_t work);
 bool render_memory_allow_allocation(MemContext* memory, size_t bytes);
 
+constexpr size_t RENDER_LAYER_MAX_BYTES = (size_t)48 << 20;
+constexpr size_t RENDER_LAYER_TOTAL_MAX_BYTES = (size_t)256 << 20;
+void render_layer_release_surface(size_t& cached_bytes, ImageSurface*& surface);
+
 // the registry owns its pool once its cleanup is registered with the document.
 template <typename Registry>
 Registry* render_document_registry_create(DomDocument* document, const char* label,
@@ -4601,7 +4636,7 @@ void view_pool_release_detached_subtree(DomNode* root);
 void view_pool_release_detached_subtree_in_tree(ViewTree* tree, DomNode* root);
 void image_cache_cleanup(UiContext* uicon);
 
-void calculate_content_bounds(View* view, int* max_x, int* max_y);
+void render_export_padded_bounds(View* view, int* width, int* height, unsigned open_axes = 0);
 
 // ===== render_form.hpp =====
 struct DocState;
@@ -4639,6 +4674,7 @@ ImageSurface* render_display_list_snapshot_with_backdrop(DisplayList* list, MemC
 ImageSurface* render_secondary_view_snapshot(ViewTree* tree, float raster_scale = 1.0f,
     Color backdrop = Color{0xffe8e8e8u});
 // physical page numbers ignore the preview root's selection, placement and scale.
+struct ViewPageBox* render_secondary_page(ViewTree* tree, uint32_t number);
 ImageSurface* render_secondary_page_snapshot(ViewTree* tree, uint32_t page_number,
     float raster_scale = 1.0f, Color backdrop = Color{0});
 struct RenderPageSnapshotCache;
@@ -4728,6 +4764,8 @@ void render_media_image_content(RasterRenderContext* rdcon, ViewBlock* view);
 void render_media_selection_overlay(RasterRenderContext* rdcon, ViewBlock* view);
 bool render_media_paint_image_content(PaintList* paint, UiContext* ui, ViewBlock* view,
                                      const Rect* content_rect, const FontBox* font, Color color);
+bool render_paint_textarea_content(PaintList* paint, UiContext* ui, ViewBlock* block,
+                                   Rect content);
 Rect render_media_image_rect(ViewBlock* view, ImageSurface* image, Rect content_rect, float raster_scale);
 Rect render_media_object_rect(const EmbedStyle* embed, ImageSurface* image, Rect content_rect, float raster_scale);
 Rect render_media_positioned_rect(const EmbedStyle* embed, Rect viewport, float width, float height, float raster_scale);
@@ -4778,6 +4816,8 @@ typedef enum RenderOutputKind {
     RENDER_OUTPUT_SVG
 } RenderOutputKind;
 
+const char* render_output_path_trace_target(RenderOutputKind kind);
+
 struct RenderPagedOptions {
     ViewPreviewOptions preview;
     lam::Up<const char> preview_pages, export_pages;
@@ -4789,6 +4829,7 @@ struct RenderPagedOptions {
 RenderPagedOptions render_paged_options_default();
 bool render_paged_input_supported(const char* path);
 // window presentation borrows a registry-owned edition and rasterizes only its viewport.
+int render_paged_window(UiContext* ui);
 bool render_paged_window_compose(UiContext* ui);
 void render_paged_window_scroll(UiContext* ui, float x, float y);
 // complete finite numeric arguments shared by output density and preview geometry.
@@ -4815,7 +4856,16 @@ typedef struct RenderOutputTarget {
     lam::Up<const RenderPagedOptions> paged_options;
 } RenderOutputTarget;
 
+struct RenderExportMeasurement {
+    lam::Up<View> root;
+    uint64_t layout_count, content_version;
+    uint32_t layout_generation, mutation_epoch, style_epoch;
+    float viewport_width, viewport_height;
+    bool auto_width, auto_height;
+};
+
 typedef struct RenderExportSession {
+    RenderExportMeasurement measurement;
     lam::Up<UiContext> ui_context;
     lam::Own<UiContext> owned_ui_context;
     lam::Own<Url> base_url;
@@ -4841,10 +4891,14 @@ typedef struct RenderExportSession {
     bool closing;
 } RenderExportSession;
 
+void render_export_refresh_bounds(RenderExportSession* session);
+
 bool preview_paged_options(const char* path, RenderPagedOptions* options);
 bool render_document_thumbnail(const char* path, const char* output, int width, int height);
 int view_document_preview(const char* path);
 
+bool render_output_save_surface(ImageSurface* surface, const char* output_file,
+    RenderOutputKind kind, int quality, bool new_file = false);
 void render_output_target_init(RenderOutputTarget* target, RenderOutputKind kind,
                                const char* output_file);
 void render_output_target_apply_session(RenderOutputTarget* target,
@@ -5215,6 +5269,7 @@ void render_inline_svg(RasterRenderContext* rdcon, ViewBlock* view);
 // Starts a paint pass: inline SVGs painted in it share one host style context.
 void render_svg_begin_paint_pass(void);
 bool render_svg_layers_pending(DomDocument* document);
+void render_svg_layers_commit(DomDocument* document, bool pending);
 bool render_svg_image_layer(RasterRenderContext* rdcon, ViewBlock* view,
                             ImageSurface* image, const Rect* image_rect);
 void render_custom_svg_subscene(RasterRenderContext* rdcon, Element* svg_element,

@@ -80,7 +80,21 @@ TEST(RadiantInputValueTest, NativeInlineStylesheetsTrackTextAndDocumentOrder) {
     ASSERT_TRUE(radiant_sync_inline_stylesheet(first));
     ASSERT_EQ(document->stylesheet_count, 1);
     EXPECT_EQ(document->stylesheets[0]->owner_element, second);
+
+    // an exposed CSSOM handle remains detached when its owner returns.
+    CssStylesheet* exposed = document->stylesheets[0];
+    exposed->cssom_exposed = true;
+    ASSERT_TRUE(root->remove_child(second));
+    ASSERT_TRUE(radiant_sync_inline_stylesheet(second));
+    EXPECT_EQ(exposed->owner_element, nullptr);
+    EXPECT_EQ(document->stylesheet_count, 0);
+    ASSERT_TRUE(root->append_child(second));
+    ASSERT_TRUE(radiant_sync_inline_stylesheet(second));
+    ASSERT_EQ(document->stylesheet_count, 1);
+    EXPECT_NE(document->stylesheets[0], exposed);
+    EXPECT_EQ(exposed->owner_element, nullptr);
 }
+
 TEST(RadiantInputValueTest, InlineStylesheetTextUpdatesAreConsumedBeforeCssomEdits) {
     NativeInputDocument fixture;
     DomDocument* document = fixture.document;
@@ -119,37 +133,52 @@ TEST(RadiantInputValueTest, InlineStylesheetTextUpdatesAreConsumedBeforeCssomEdi
     EXPECT_FALSE(document->stylesheets[0]->disabled);
 }
 
+struct DownloadedStylesheetFixture : NativeInputDocument {
+    NetworkResource resource = {};
+    inline static char url[] = "https://example.test/order.css";
+    char path[PATH_MAX];
+
+    bool prepare() {
+        if (!document || !css_property_system_init(document->document_pool) ||
+            !radiant_test_fixture_path("stylesheet-order.css", path, sizeof(path))) return false;
+        resource.url = url;
+        resource.local_path = path;
+        document->root = lam::up(dom_create_backed_element_identity(document, "head", nullptr, false));
+        return document->root != nullptr;
+    }
+
+    // completion is accepted only while the connected owner still requests this URL.
+    DomElement* append_link() {
+        DomElement* link = dom_create_backed_element_identity(document, "link", nullptr, false);
+        if (!link || !link->set_attribute("rel", "stylesheet") || !link->set_attribute("href", url) ||
+            !document->root->append_child(link)) return nullptr;
+        return link;
+    }
+
+    void request(DomElement* link, ResourceState state) {
+        resource.state = state;
+        network_resource_set_owner(&resource, link);
+    }
+};
+
 TEST(RadiantInputValueTest, DownloadedStylesheetsUseOwnerOrderAcrossCompletionOrder) {
-    NativeInputDocument fixture;
+    DownloadedStylesheetFixture fixture;
+    ASSERT_TRUE(fixture.prepare());
     DomDocument* document = fixture.document;
-    ASSERT_NE(document, nullptr);
-    ASSERT_TRUE(css_property_system_init(document->document_pool));
-    DomElement* root = dom_create_backed_element_identity(document, "head", nullptr, false);
-    DomElement* first = dom_create_backed_element_identity(document, "link", nullptr, false);
+    DomElement* first = fixture.append_link();
     DomElement* middle = dom_create_backed_element_identity(document, "style", nullptr, false);
-    DomElement* last = dom_create_backed_element_identity(document, "link", nullptr, false);
-    ASSERT_TRUE(root && first && middle && last);
-    document->root = lam::up(root);
-    ASSERT_TRUE(root->append_child(first));
-    ASSERT_TRUE(root->append_child(middle));
-    ASSERT_TRUE(root->append_child(last));
+    ASSERT_TRUE(first && middle && document->root->append_child(middle));
+    DomElement* last = fixture.append_link();
+    ASSERT_NE(last, nullptr);
     const char* css = ".sample { color: red; }";
     DomText* text = DomText::create_detached_copy(document, css, strlen(css));
     ASSERT_NE(text, nullptr);
     ASSERT_TRUE(middle->append_child(text));
     ASSERT_TRUE(radiant_sync_inline_stylesheet(middle));
-    NetworkResource resource = {};
-    char url[] = "https://example.test/order.css";
-    char path[PATH_MAX];
-    ASSERT_TRUE(radiant_test_fixture_path("stylesheet-order.css", path, sizeof(path)));
-    resource.url = url;
-    resource.local_path = path;
-    resource.state = STATE_COMPLETED;
-    network_resource_set_owner(&resource, last);
-    process_css_resource(&resource, document);
-    resource.state = STATE_CACHED;
-    network_resource_set_owner(&resource, first);
-    process_css_resource(&resource, document);
+    fixture.request(last, STATE_COMPLETED);
+    process_css_resource(&fixture.resource, document);
+    fixture.request(first, STATE_CACHED);
+    process_css_resource(&fixture.resource, document);
     ASSERT_EQ(document->stylesheet_count, 3);
     EXPECT_EQ(document->stylesheets[0]->owner_element, first);
     EXPECT_EQ(document->stylesheets[1]->owner_element, middle);
@@ -159,58 +188,52 @@ TEST(RadiantInputValueTest, DownloadedStylesheetsUseOwnerOrderAcrossCompletionOr
 }
 
 TEST(RadiantInputValueTest, DownloadedStylesheetDoesNotPublishAfterOwnerRetires) {
-    NativeInputDocument fixture;
+    DownloadedStylesheetFixture fixture;
+    ASSERT_TRUE(fixture.prepare());
     DomDocument* document = fixture.document;
-    ASSERT_NE(document, nullptr);
-    ASSERT_TRUE(css_property_system_init(document->document_pool));
-    DomElement* head = dom_create_backed_element_identity(document, "head", nullptr, false);
-    DomElement* link = dom_create_backed_element_identity(document, "link", nullptr, false);
-    ASSERT_TRUE(head && link);
-    document->root = lam::up(head);
-    ASSERT_TRUE(head->append_child(link));
-
-    NetworkResource resource = {};
-    char url[] = "https://example.test/retired.css";
-    char path[PATH_MAX];
-    ASSERT_TRUE(radiant_test_fixture_path("stylesheet-order.css", path, sizeof(path)));
-    resource.url = url;
-    resource.local_path = path;
-    resource.state = STATE_CACHED;
-    network_resource_set_owner(&resource, link);
-    ASSERT_TRUE(head->remove_child(link));
+    DomElement* link = fixture.append_link();
+    ASSERT_NE(link, nullptr);
+    fixture.request(link, STATE_CACHED);
+    ASSERT_TRUE(document->root->remove_child(link));
     ASSERT_EQ(dom_retire_sweep(document), 1u);
-    process_css_resource(&resource, document);
+    process_css_resource(&fixture.resource, document);
     EXPECT_EQ(document->stylesheet_count, 0);
 }
 
+TEST(RadiantInputValueTest, DownloadedStylesheetRejectsStaleHrefAndRel) {
+    DownloadedStylesheetFixture fixture;
+    ASSERT_TRUE(fixture.prepare());
+    DomElement* link = fixture.append_link();
+    ASSERT_NE(link, nullptr);
+    fixture.request(link, STATE_COMPLETED);
+    ASSERT_TRUE(link->set_attribute("href", "https://example.test/other.css"));
+    process_css_resource(&fixture.resource, fixture.document);
+    EXPECT_EQ(fixture.document->stylesheet_count, 0);
+    ASSERT_TRUE(link->set_attribute("href", fixture.url));
+    ASSERT_TRUE(link->remove_attribute("rel"));
+    process_css_resource(&fixture.resource, fixture.document);
+    EXPECT_EQ(fixture.document->stylesheet_count, 0);
+    ASSERT_TRUE(link->set_attribute("rel", "stylesheet"));
+    process_css_resource(&fixture.resource, fixture.document);
+    ASSERT_EQ(fixture.document->stylesheet_count, 1);
+    EXPECT_EQ(fixture.document->stylesheets[0]->owner_element, link);
+}
+
 TEST(RadiantInputValueTest, DownloadedStylesheetsRespectLinkMediaAndDisabledState) {
-    NativeInputDocument fixture;
+    DownloadedStylesheetFixture fixture;
+    ASSERT_TRUE(fixture.prepare());
     DomDocument* document = fixture.document;
-    ASSERT_NE(document, nullptr);
-    ASSERT_TRUE(css_property_system_init(document->document_pool));
-    DomElement* root = dom_create_backed_element_identity(document, "head", nullptr, false);
-    ASSERT_NE(root, nullptr);
-    document->root = lam::up(root);
     CssEngine* engine = css_engine_create(document->document_pool);
     ASSERT_NE(engine, nullptr);
     const char* queries[] = {"(prefers-color-scheme: dark)", "(prefers-color-scheme: light)", "all"};
     for (int i = 0; i < 3; i++) {
         SCOPED_TRACE(queries[i]);
-        DomElement* link = dom_create_backed_element_identity(document, "link", nullptr, false);
+        DomElement* link = fixture.append_link();
         ASSERT_NE(link, nullptr);
-        ASSERT_TRUE(link->set_attribute("rel", "stylesheet"));
         ASSERT_TRUE(link->set_attribute("media", queries[i]));
         if (i == 2) ASSERT_TRUE(link->set_attribute("disabled", ""));
-        ASSERT_TRUE(root->append_child(link));
-        NetworkResource resource = {};
-        char url[] = "https://example.test/theme.css";
-        char local_path[PATH_MAX];
-        ASSERT_TRUE(radiant_test_fixture_path("stylesheet-order.css", local_path, sizeof(local_path)));
-        resource.url = url;
-        resource.local_path = local_path;
-        resource.state = i % 2 ? STATE_CACHED : STATE_COMPLETED;
-        network_resource_set_owner(&resource, link);
-        process_css_resource(&resource, document);
+        fixture.request(link, i % 2 ? STATE_CACHED : STATE_COMPLETED);
+        process_css_resource(&fixture.resource, document);
         ASSERT_EQ(document->stylesheet_count, i + 1);
         CssStylesheet* sheet = document->stylesheets[i];
         EXPECT_STREQ(sheet->media, queries[i]);
@@ -482,10 +505,10 @@ TEST(RadiantInputValueTest, LoaderRuntimeHostIsOptionalAndChecksRegistration) {
     EXPECT_EQ(shared, nullptr);
 
     loader_test_runtime = nullptr;
-    ASSERT_EQ(file_ensure_dir("temp"), 0);
-    const char* fixture = "temp/radiant_unusable_script.html";
-    ASSERT_EQ(write_text_file_atomic(fixture,
-        "<!doctype html><p>script load boundary</p><script>0;</script>"), 0);
+    // the loader requires an absolute URL when no base is supplied.
+    lam::Temp<char> fixture(write_test_document_url("temp/radiant_unusable_script.html",
+        "<!doctype html><p>script load boundary</p><script>0;</script>"));
+    ASSERT_NE(fixture.get(), nullptr);
     struct Case { bool deferred; bool usable; } cases[] = {
         {false, true}, {false, false}, {true, false}
     };
@@ -493,7 +516,7 @@ TEST(RadiantInputValueTest, LoaderRuntimeHostIsOptionalAndChecksRegistration) {
         SCOPED_TRACE(entry.deferred ? "deferred" : entry.usable ? "healthy" : "unusable");
         int previous_handlers = loader_test_handler_calls;
         loader_test_script_usable = entry.deferred || entry.usable;
-        DomDocument* loaded = load_html_doc(nullptr, const_cast<char*>(fixture), 320, 200,
+        DomDocument* loaded = load_html_doc(nullptr, fixture.get(), 320, 200,
                                             nullptr, nullptr, entry.deferred);
         loader_test_script_usable = true;
         bool accepted = loaded != nullptr;

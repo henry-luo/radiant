@@ -145,43 +145,29 @@ static void layout_view_snapshot_restore(const LayoutViewSnapshot* snapshot, Poo
 }
 
 // Snapshots live in the measurement's scope, ended after they are restored.
-static void layout_measure_snapshot_append(::LayoutContext* lycon, ScratchMark* scope,
-                                            ArrayList* snapshots, ::DomNode* node,
-                                            bool preserves_fragments) {
-    if (!lycon || !snapshots || !node) return;
-    // trial snapshots restore scalar boxes, not the live fragments of contained flex items.
-    if (!preserves_fragments && node->is_element())
+// snapshot storage already belongs to the scratch mark. Prepending restores
+// children before parents without a second, growable array of pointers.
+struct LayoutMeasureSnapshot {
+    LayoutViewSnapshot box;
+    LayoutMeasureSnapshot* previous;
+};
+
+static void layout_measure_snapshot_append(LayoutMeasureScope& scope, DomNode* node, MeasureViews views) {
+    if (!node) return;
+    if (views == MeasureViews::TrialFlow && node->is_element())
         flex_retained_forget_content(node->as_element());
 
-    LayoutViewSnapshot* snapshot = (LayoutViewSnapshot*)scratch_scope_calloc(
-        &lycon->scratch, scope, sizeof(LayoutViewSnapshot));
-    if (!snapshot) return;
+    auto* entry = static_cast<LayoutMeasureSnapshot*>(scratch_scope_calloc(
+        &scope.lycon->scratch, &scope.snapshot_scope, sizeof(LayoutMeasureSnapshot)));
+    if (!entry) return;
+    layout_view_snapshot_capture(node, &entry->box);
+    entry->previous = scope.saved_views;
+    scope.saved_views = lam::up(entry);
 
-    layout_view_snapshot_capture(node, snapshot);
-
-    if (!arraylist_append(snapshots, snapshot)) {
-        return;
+    if (views != MeasureViews::BoxOnly && node->is_element()) {
+        for (DomNode* child = node->as_element()->first_child; child; child = child->next_sibling)
+            layout_measure_snapshot_append(scope, child, views);
     }
-
-    if (node->is_element()) {
-        for (::DomNode* child = node->as_element()->first_child; child; child = child->next_sibling) {
-            layout_measure_snapshot_append(lycon, scope, snapshots, child, preserves_fragments);
-        }
-    }
-}
-
-static void layout_measure_snapshot_restore(::LayoutContext* lycon, ArrayList* snapshots) {
-    if (!lycon || !snapshots) return;
-
-    for (int i = snapshots->length - 1; i >= 0; i--) {
-        LayoutViewSnapshot* snapshot = (LayoutViewSnapshot*)snapshots->data[i];
-        if (!snapshot || !snapshot->node) {
-            continue;
-        }
-
-        layout_view_snapshot_restore(snapshot, layout_prop_pool(lycon));
-    }
-    arraylist_free(snapshots);
 }
 
 template<typename T, size_t offset>
@@ -570,7 +556,7 @@ LayoutRunModeScope::~LayoutRunModeScope() {
 }
 
 LayoutMeasureScope::LayoutMeasureScope(::LayoutContext* l, ::DomNode* measure_elmt,
-                                      bool preserves_fragments)
+                                      MeasureViews views)
     : lycon(l),
       saved_block{},
       saved_line{},
@@ -590,13 +576,11 @@ LayoutMeasureScope::LayoutMeasureScope(::LayoutContext* l, ::DomNode* measure_el
     saved_run_mode = lycon->run_mode;
     saved_sizing_mode = lycon->sizing_mode;
     saved_available_space = lycon->available_space;
-    saved_views = lam::up(arraylist_new(8));
     snapshot_scope = scratch_scope_begin(&lycon->scratch);
-    layout_measure_snapshot_append(lycon, &snapshot_scope, saved_views, measure_elmt,
-                                  preserves_fragments);
+    layout_measure_snapshot_append(*this, measure_elmt, views);
     // a trial layout rewrites line and text geometry the snapshot does not
     // restore, so no enclosing flex item may replay its recorded content pass.
-    if (!preserves_fragments) flex_retained_forget_containing_content(measure_elmt);
+    if (views == MeasureViews::TrialFlow) flex_retained_forget_containing_content(measure_elmt);
 
     lycon->run_mode = RunMode::ComputeSize;
     lycon->elmt = lam::up(measure_elmt);
@@ -612,8 +596,9 @@ LayoutMeasureScope::~LayoutMeasureScope() {
     lycon->run_mode = saved_run_mode;
     lycon->sizing_mode = saved_sizing_mode;
     lycon->available_space = saved_available_space;
-    layout_measure_snapshot_restore(lycon, saved_views);
-    saved_views = nullptr;
+    Pool* pool = layout_prop_pool(lycon);
+    for (auto* entry = saved_views.get(); entry; entry = entry->previous)
+        layout_view_snapshot_restore(&entry->box, pool);
     scratch_scope_end(&lycon->scratch, &snapshot_scope);
 }
 

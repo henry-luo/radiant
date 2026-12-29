@@ -105,27 +105,6 @@ static bool render_walk_block_effect_group(ViewBlock* block, float abs_x, float 
     return true;
 }
 
-static bool render_walk_inline_effect_group(ViewSpan* span, PaintEffectGroup* group) {
-    if (!span || !group) return false;
-    *group = {};
-    float opacity = render_walk_css_opacity(span->in_line);
-    CssEnum blend = (span->in_line &&
-                     render_walk_blend_mode_effective(span->inl()->mix_blend_mode))
-                    ? span->inl()->mix_blend_mode : (CssEnum)0;
-    bool has_filter = render_filter_effective(span->filter_prop());
-    bool has_backdrop_filter = render_effect_has_visible_backdrop(span, span->backdrop_filter_prop());
-    if (opacity >= 0.9995f && !blend && !has_filter && !has_backdrop_filter) {
-        return false;
-    }
-
-    group->opacity = opacity;
-    group->blend_mode = (int)blend; // INT_CAST_OK: CssEnum is serialized through PaintIR as an integer enum value.
-    group->filter = lam::up(has_filter ? span->filter_prop() : NULL);
-    group->backdrop = has_backdrop_filter;
-    group->backdrop_filter = lam::up(has_backdrop_filter ? span->backdrop_filter_prop() : NULL);
-    return true;
-}
-
 static bool render_walk_block_begin(RenderPaintBlockDriver* ctx, ViewBlock* block, void** phase) {
     RenderWalkBlockDriver* driver = static_cast<RenderWalkBlockDriver*>(ctx);
     if (!driver || !driver->backend || !driver->state || !block || !phase) return false;
@@ -246,8 +225,14 @@ static bool render_walk_block_paint_self(RenderPaintBlockDriver* ctx, ViewBlock*
         return false;
     }
 
-    if ((render_media_image_surface(block) || render_media_image_alternative(block)) && backend->render_image) {
+    bool textarea = form_control_is_textarea(block->form_storage());
+    if ((textarea || render_media_image_surface(block) || render_media_image_alternative(block)) && backend->render_image) {
         backend->render_image(backend->ctx, block, state->x, state->y, &state->font, state->color);
+        if (textarea) {
+            // the child text is only the initial value, even when the live value is empty.
+            p->stop_after_self = true;
+            return false;
+        }
     }
 
     if (block->embed && block->embedp()->webview &&
@@ -420,7 +405,8 @@ void render_walk_inline(RenderBackend* backend, RenderWalkState* state, ViewSpan
         bool paint_layers = owns_stack && render_paint_phase_has_content(backend->ctx->paint_phase);
         ViewBlock* box = lam::unsafe_view_block_api_span(span);
         PaintEffectGroup group = {};
-        bool has_effect_group = render_walk_inline_effect_group(span, &group);
+        bool has_effect_group = render_walk_block_effect_group(box, state->x + span->x,
+            state->y + span->y, &group, state->ui_context);
         bool opened_effect_group = has_effect_group &&
                                    backend->begin_effect_group && backend->end_effect_group;
 
@@ -428,6 +414,10 @@ void render_walk_inline(RenderBackend* backend, RenderWalkState* state, ViewSpan
             backend->begin_effect_group(backend->ctx, &group);
         }
 
+        if (span->bound && !view_visibility_is_hidden(span) && render_inline_has_nested_box(span) &&
+            !render_inline_nested_boundary(backend->ctx, span, state->x, state->y, backend->render_bound)) {
+            log_error("[INLINE_BOUNDARY] cannot collect nested inline fragments");
+        }
         if (backend->begin_inline_children) {
             backend->begin_inline_children(backend->ctx, span);
         }
@@ -460,9 +450,7 @@ static void render_walk_view(RenderBackend* backend, RenderWalkState* state, Vie
     if (render_walk_aborted(backend)) return;
     if (view_backface_is_hidden(view, view->is_block() ? BACKFACE_SUBTREE : BACKFACE_SELF)) return;
     RadiantPaintPhaseScope phase(&backend->ctx->paint_phase,
-        radiant_stack_is_paint_atomic(view) || radiant_stack_is_float(view) ||
-        radiant_stack_is_out_of_flow_positioned(view) || radiant_stack_is_in_flow_positioned_step8(view)
-            ? RADIANT_PAINT_ALL : backend->ctx->paint_phase);
+        radiant_stack_child_phase(view, backend->ctx->paint_phase));
 
     switch (view->view_type) {
         case RDT_VIEW_BLOCK:
@@ -539,8 +527,9 @@ void render_walk_document(RenderBackend* backend, RenderWalkState* state, ViewTr
 }
 // replay only the ancestry scopes, so lifted layers keep their local geometry and clipping.
 static void render_walk_stacking_path(RenderBackend* backend, RenderWalkState* state,
-                                      View* owner, View* target, bool outline_only = false) {
-    View* child = radiant_stack_path_child(owner, target);
+                                      View* owner, RadiantStackPath& path, bool outline_only) {
+    View* target = path.target;
+    View* child = path.next(owner);
     if (!child) return;
     if (child == target) {
         RenderWalkState saved = *state;
@@ -572,7 +561,7 @@ static void render_walk_stacking_path(RenderBackend* backend, RenderWalkState* s
             if (backend->on_font_change) backend->on_font_change(backend->ctx, span->font);
         }
         if (span && span->in_line && span->inl()->has_color) state->color = span->inl()->color;
-        render_walk_stacking_path(backend, state, child, target, outline_only);
+        render_walk_stacking_path(backend, state, child, path, outline_only);
         *state = saved;
         return;
     }
@@ -591,7 +580,7 @@ static void render_walk_stacking_path(RenderBackend* backend, RenderWalkState* s
         backend->begin_clip(backend->ctx, block, state->x, state->y, RENDER_CLIP_LEGACY);
     bool overflow_applies = radiant_stack_overflow_applies(target, block);
     bool content_clip = overflow_applies && render_walk_begin_contents_clip(backend, state, block);
-    render_walk_stacking_path(backend, state, child, target, outline_only);
+    render_walk_stacking_path(backend, state, child, path, outline_only);
     render_walk_end_contents_clip(backend, content_clip);
     if (legacy_clip) backend->end_clip(backend->ctx);
     if (shape_clip) backend->end_clip(backend->ctx);
@@ -603,7 +592,8 @@ static void render_walk_owner_layer(RenderBackend* backend, RenderWalkState* sta
     ViewBlock* block = lam::view_as_block(owner);
     bool overflow_applies = block && radiant_stack_overflow_applies(layer, owner);
     bool content_clip = overflow_applies && render_walk_begin_contents_clip(backend, state, block);
-    render_walk_stacking_path(backend, state, owner, layer, outline_only);
+    RadiantStackPath path(owner, layer);
+    render_walk_stacking_path(backend, state, owner, path, outline_only);
     render_walk_end_contents_clip(backend, content_clip);
 }
 
@@ -634,13 +624,9 @@ void render_walk_children(RenderBackend* backend, RenderWalkState* state, View* 
     bool has_step8 = false;
     for (View* child = view; child; child = layout_paint_next(child)) {
         if (render_walk_aborted(backend)) break;
-        if (radiant_stack_is_deferred_from_normal_flow(child)) continue;
-        if (radiant_stack_is_in_flow_positioned_step8(child)) {
-            has_step8 = render_paint_phase_has_content(backend->ctx->paint_phase);
-            continue;
-        }
-        if (!radiant_stack_in_paint_phase(child, backend->ctx->paint_phase)) continue;
-        render_walk_view(backend, state, child);
+        RadiantFlowVisit visit = radiant_stack_flow_visit(child, backend->ctx->paint_phase);
+        if (visit == FLOW_POSITIONED) has_step8 = true;
+        if (visit == FLOW_NORMAL) render_walk_view(backend, state, child);
     }
     // CSS 2.1 Appendix E step 8: in-flow positioned siblings paint above the
     // others, in tree order; target_children hit-tests them in reverse.
@@ -648,8 +634,8 @@ void render_walk_children(RenderBackend* backend, RenderWalkState* state, View* 
     if (!has_step8 || defer_positioned) return;
     for (View* child = view; child; child = layout_paint_next(child)) {
         if (render_walk_aborted(backend)) break;
-        if (!radiant_stack_is_deferred_from_normal_flow(child) &&
-            radiant_stack_is_in_flow_positioned_step8(child) && !radiant_stack_zero_layer_is_lifted(child)) {
+        if (radiant_stack_flow_visit(child, backend->ctx->paint_phase) == FLOW_POSITIONED &&
+            !radiant_stack_zero_layer_is_lifted(child)) {
             render_walk_view(backend, state, child);
         }
     }
@@ -688,7 +674,6 @@ void render_walk_positioned_children(RenderBackend* backend, RenderWalkState* st
     RadiantPaintPhaseScope phase(&backend->ctx->paint_phase, RADIANT_PAINT_ALL);
     ArrayList* layers = radiant_stack_collect_positioned_children(block, "[RAD_STACK_POSITIONED]");
     if (!layers) return;
-    radiant_stack_sort_in_paint_order(layers);
     int index = 0;
     while (index < layers->length && !render_walk_aborted(backend))
         render_walk_positioned_layer(backend, state, block, layers, &index);

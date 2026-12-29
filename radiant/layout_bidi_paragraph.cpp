@@ -1,4 +1,5 @@
 #include "layout_bidi.hpp"
+#include "tagged.hpp"
 #include "lib/log.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -206,6 +207,7 @@ struct BidiSourceToken {
     uint32_t codepoint;
     int paragraph;
     bool upright;
+    bool split_isolate;
 };
 struct BidiSourceIndex {
     DomNode* source;
@@ -227,18 +229,26 @@ struct LayoutBidiParagraphCache {
     size_t index_count;
     BidiSourceParagraph* paragraphs;
     size_t paragraph_count;
+    int selected_line, selected_paragraph;
+    bool split_isolates;
 };
 
 struct BidiParagraphCollector {
     struct InlineFrame {
         InlineFrame* previous;
         BidiScopeControls controls;
+        bool starts_isolate;
     };
     lam::ArrayList<BidiSourceToken> tokens;
     lam::ArrayList<BidiSourceParagraph> paragraphs;
     InlineFrame* frame = nullptr;
     bool valid = true;
     int paragraph = 0;
+    DomElement* isolate = nullptr;
+    int isolate_start = 0;
+    size_t isolate_token = 0;
+    bool split_isolates = false;
+    bool has_static_inline = false;
     DomElement* scope;
     CssEnum direction;
 
@@ -263,6 +273,7 @@ struct BidiParagraphCollector {
         controls(current->controls.start,current->controls.count);
     }
     void leave_inline(InlineFrame* current) {
+        if (current->starts_isolate) isolate = nullptr;
         controls(current->controls.end,current->controls.count);
         frame = current->previous;
     }
@@ -280,17 +291,26 @@ struct BidiParagraphCollector {
         paragraph++;
         valid = valid && paragraphs.append({tokens.size(),0,direction,false});
         reopen(frame);
+        // CSS Writing Modes §2.2 projects each uninterrupted part of an
+        // isolate as one object. Only hard breaks escape to the outer scope.
+        if (isolate && valid) {
+            split_isolates = true;
+            tokens[isolate_token].split_isolate = true;
+            emit(isolate, (size_t)(paragraph - isolate_start), 0xFFFC);
+            if (valid) tokens[tokens.size() - 1].split_isolate = true;
+        }
     }
     void boundary(DomNode* node) { paragraph_break(node,0); }
     bool text_begin(DomText* text) {
         if (!layout_text_combine_upright_applies(text)) return true;
-        emit(text,0,0xFFFC,true);
+        if (!isolate) emit(text,0,0xFFFC,true);
         return false;
     }
     void text_end(DomText*) {}
     void codepoint(DomText* text,size_t byte,size_t,uint32_t cp,
                    bool paragraph_boundary,bool upright,bool) {
         if (paragraph_boundary) { paragraph_break(text,byte); return; }
+        if (isolate) return;
         cp = bidi_source_codepoint(text,cp);
         if (layout_white_space_collapses(get_white_space_value(text)) &&
             (cp == '\n' || cp == '\t')) cp = ' ';
@@ -300,18 +320,28 @@ struct BidiParagraphCollector {
     bool enter_inline(DomElement* element,CssEnum mode,InlineFrame* current) {
         if (layout_is_shadow_slot(element)) { valid = false; return false; }
         if (layout_ruby_annotation_outside_scope(element, scope)) return false;
+        if (isolate) {
+            open(current,CSS_VALUE_NORMAL,direction);
+            return true;
+        }
         if (layout_resolved_display(element).outer != CSS_VALUE_CONTENTS && element->specified_style &&
             style_tree_get_declaration(element->specified_style,CSS_PROPERTY_UNICODE_BIDI)) {
             mode = css_prop_compute_cascaded_keyword(element,CSS_PROPERTY_UNICODE_BIDI,CSS_VALUE_NORMAL);
         }
         if (layout_unicode_bidi_isolate(mode)) {
+            isolate_token = tokens.size();
             object(element);
-            return false;
+            if (tokens.size() == isolate_token) return false;
+            isolate = element;
+            isolate_start = paragraph;
+            current->starts_isolate = true;
+            mode = CSS_VALUE_NORMAL;
         }
         open(current,mode,layout_text_used_direction(element));
         return true;
     }
     void object(DomElement* element) {
+        if (isolate) return;
         uint32_t cp = element->tag() == MARKUP_NAME_BR && layout_ruby_annotation_content(element)
             ? ' ' : 0xFFFC;
         if (element->view_type == RDT_VIEW_MARKER) {
@@ -322,11 +352,106 @@ struct BidiParagraphCollector {
         emit(element,0,cp);
     }
     void out_of_flow(DomElement* element) {
-        if (layout_element_is_abs_or_fixed(element) && element->position &&
-            element->positionp()->static_inline_bidi_candidate)
+        if (!isolate && layout_element_is_abs_or_fixed(element) && element->position &&
+            element->positionp()->static_inline_bidi_candidate &&
+            !element->positionp()->static_inline_bidi_placed) {
+            has_static_inline = true;
             emit(element,0,0xFFFC);
+        }
     }
 };
+
+// a neutral can appear between visual runs of a single text node.
+// preserve the shaped total and divide it only when the levels split.
+static void bidi_ruby_text_advances(LayoutContext* context, BidiParagraphCollector& collector,
+        const FriBidiLevel* levels, size_t count, float* advances) {
+    for (size_t begin = 0, end; begin < count; begin = end) {
+        end = begin + 1;
+        ViewText* text = lam::view_as<RDT_VIEW_TEXT>(collector.tokens[begin].source);
+        if (!text) continue;
+        bool split = false;
+        while (end < count && collector.tokens[end].source == text) {
+            split |= levels[end] != levels[begin];
+            end++;
+        }
+        float measured = 0.0f;
+        for (TextRect* rect = text->rect; rect; rect = rect->next)
+            measured += rect->width - rect->ruby_alignment_advance;
+        if (!split) {
+            advances[begin] = measured;
+            continue;
+        }
+        float raw = 0.0f;
+        for (size_t i = begin; i < end; i++) {
+            advances[i] = bidi_char_raw_width(context, text, collector.tokens[i].codepoint, true);
+            raw += advances[i];
+        }
+        if (raw > 0.0f) {
+            for (size_t i = begin; i < end; i++) advances[i] *= measured / raw;
+        } else advances[begin] = measured;
+    }
+}
+
+// CSS Position needs a hypothetical inline in the allocated base.
+// resolve its neutrals with the following reading in source order, but never
+// add the reading's advance or its levels to the actual base paragraph.
+void bidi_place_ruby_static_positions(LayoutContext* context, DomElement* ruby,
+        DomNode** sources, int count, float start, float width, float natural, float inset) {
+    CssEnum base_direction = layout_text_used_direction(ruby);
+    BidiParagraphCollector collector(base_direction, ruby);
+    int index = 0;
+    for (; index < count && !layout_ruby_annotation_node(sources[index]); index++)
+        bidi_walk_paragraph_source(sources[index], collector);
+    size_t base = collector.tokens.size();
+    if (!collector.valid || !collector.has_static_inline || collector.paragraph) return;
+    if (index < count) {
+        collector.scope = sources[index]->as_element();
+        for (DomNode* node = collector.children(collector.scope); node; node = node->next_sibling)
+            bidi_walk_paragraph_source(node, collector);
+    }
+    size_t length = collector.tokens.size();
+    if (!collector.valid || length > INT_MAX) return;
+    ScratchScope scratch(&context->scratch);
+    auto* logical = scratch.array<FriBidiChar>(length);
+    auto* order = scratch.array<FriBidiStrIndex>(length);
+    auto* levels = scratch.array<FriBidiLevel>(length);
+    auto* advances = scratch.array_zero<float>(base);
+    if (!logical || !order || !levels || !advances) return;
+    for (size_t i = 0; i < length; i++) logical[i] = collector.tokens[i].codepoint;
+    FriBidiParType direction = base_direction == CSS_VALUE_RTL ? FRIBIDI_PAR_RTL : FRIBIDI_PAR_LTR;
+    int size = (int)length; // INT_CAST_OK: checked codepoint count
+    if (!fribidi_log2vis(logical, size, &direction, nullptr, nullptr, order, levels)) return;
+    bidi_ruby_text_advances(context, collector, levels, base, advances);
+    size_t initial_run = 0;
+    if (direction == FRIBIDI_PAR_RTL)
+        while (initial_run < base && levels[initial_run] > 1) initial_run++;
+    float advance = 0.0f;
+    for (size_t i = 0; i < length; i++) {
+        if ((size_t)order[i] >= base) continue;
+        const auto& token = collector.tokens[order[i]];
+        View* view = token.source;
+        if (!view) continue;
+        if (layout_view_is_out_of_flow(view)) {
+            // edge anchors lie outside the distributed space. With no
+            // in-flow base the two edges coincide at its alignment point.
+            float edge = advance + inset;
+            if (initial_run && (size_t)order[i] == initial_run) {
+                // an opposite-direction run at inline-start keeps its
+                // natural width. Its adjoining neutral owns the alignment
+                // space, shared with a further run only at the outer edge.
+                if (advance > 0.0f) edge = advance + width - natural;
+            } else if (natural > 0.0f) {
+                if (advance <= 0.0f) edge = 0.0f;
+                else if (advance >= natural) edge = width;
+            }
+            layout_place_bidi_static_inline(lam::view_as_block(view), start + edge, levels[order[i]]);
+        } else if (view->is_text()) {
+            advance += advances[order[i]];
+        } else {
+            advance += flex_item_outer_axis_size(lam::view_require_element(view), LAYOUT_AXIS_X);
+        }
+    }
+}
 
 template<class T>
 static T* bidi_pass_array(Arena* arena,size_t count) {
@@ -388,7 +513,7 @@ LayoutBidiParagraphCache* bidi_source_paragraphs(LayoutContext* context,
     for (size_t i = 0; i < count; i++) {
         const BidiSourceToken& token = collector.tokens[i];
         if (token.source && !index.append({token.source,token.byte,
-                {types[i],levels[i],token.paragraph}})) return nullptr;
+                {types[i],levels[i],token.paragraph,token.split_isolate}})) return nullptr;
     }
     LayoutBidiParagraphCache* result = (LayoutBidiParagraphCache*)arena_calloc(
         context->pass_arena,sizeof(LayoutBidiParagraphCache));
@@ -400,6 +525,7 @@ LayoutBidiParagraphCache* bidi_source_paragraphs(LayoutContext* context,
     memcpy(result->paragraphs,collector.paragraphs.data(),collector.paragraphs.size()*sizeof(BidiSourceParagraph));
     result->index_count = index.size();
     result->paragraph_count = collector.paragraphs.size();
+    result->split_isolates = collector.split_isolates;
     result->scope = source;
     result->direction = direction;
     result->root_mode = root_mode;
@@ -409,12 +535,25 @@ LayoutBidiParagraphCache* bidi_source_paragraphs(LayoutContext* context,
     return result;
 }
 
-const BidiParagraphSourceLevel* bidi_source_level(const LayoutBidiParagraphCache* cache,
-        DomNode* source,size_t byte) {
+const BidiParagraphSourceLevel* bidi_source_level(LayoutContext* context,
+        LayoutBidiParagraphCache* cache,DomNode* source,size_t byte,bool line_anchor) {
     if (!cache || !source) return nullptr;
+    // inner scopes resolve first. Their paragraph ordinal, unlike the
+    // visual line number, stays constant through soft wraps.
+    if (cache->split_isolates && source->view_type == RDT_VIEW_INLINE) {
+        for (auto* child = context->block.bidi_paragraphs.get(); child; child = child->next) {
+            if (child->scope != source || child->selected_line != context->block.line_number) continue;
+            byte = (size_t)child->selected_paragraph;
+            break;
+        }
+    }
     BidiSourceIndex key = {source,byte,{}};
     const BidiSourceIndex* entry = (const BidiSourceIndex*)bsearch(&key,cache->index,
         cache->index_count,sizeof(BidiSourceIndex),bidi_compare_source_index);
+    if (line_anchor && entry) {
+        cache->selected_line = context->block.line_number;
+        cache->selected_paragraph = entry->value.paragraph;
+    }
     return entry ? &entry->value : nullptr;
 }
 
@@ -428,8 +567,9 @@ CssEnum bidi_source_paragraph_direction(const LayoutBidiParagraphCache* cache,in
         ? cache->paragraphs[paragraph].direction : CSS_VALUE_LTR;
 }
 #else
+void bidi_place_ruby_static_positions(LayoutContext*,DomElement*,DomNode**,int,float,float,float,float) {}
 LayoutBidiParagraphCache* bidi_source_paragraphs(LayoutContext*,DomElement*,CssEnum,CssEnum) { return nullptr; }
-const BidiParagraphSourceLevel* bidi_source_level(const LayoutBidiParagraphCache*,DomNode*,size_t) { return nullptr; }
+const BidiParagraphSourceLevel* bidi_source_level(LayoutContext*,LayoutBidiParagraphCache*,DomNode*,size_t,bool) { return nullptr; }
 bool bidi_source_paragraph_has_reorder(const LayoutBidiParagraphCache*,int) { return false; }
 CssEnum bidi_source_paragraph_direction(const LayoutBidiParagraphCache*,int) { return CSS_VALUE_LTR; }
 #endif

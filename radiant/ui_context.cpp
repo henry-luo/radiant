@@ -88,7 +88,8 @@ void ui_context_init_default_fonts(UiContext* uicon) {
     if (!uicon) return;
     // isolated SVG HTML uses the same UA defaults without inheriting page font styles.
     uicon->default_font = ui_context_default_font(default_font_times_new_roman);
-    uicon->default_font.platform_fallback_family = lam::up(default_font_times);
+    // a web font can shadow the default family without covering its full repertoire.
+    uicon->default_font.platform_fallback_family = uicon->default_font.family;
     uicon->legacy_default_font = ui_context_default_font(default_font_times);
     uicon->minimum_logical_font_size = 6.0f;
     uicon->fallback_fonts = lam::up(::fallback_fonts);
@@ -333,7 +334,9 @@ int UiContext::init(bool next_headless, float requested_device_scale) {
         // hidden-window path can block in LaunchServices before the test runner
         // ever reaches document loading.  Webview/native integration tests that
         // truly need a parent window can opt into the old behavior.
-        bool create_hidden_window = getenv("LAMBDA_HEADLESS_GLFW_WINDOW") != NULL;
+        // worker-side measurements inherit the host environment but own no platform window.
+        bool create_hidden_window = getenv("LAMBDA_HEADLESS_GLFW_WINDOW") != NULL &&
+            radiant_platform_is_window_thread();
         if (create_hidden_window) {
             if (!ui_context_enable_native_graphics(this)) return EXIT_FAILURE;
         } else {

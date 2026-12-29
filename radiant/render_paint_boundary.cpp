@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "layout.hpp"
 #include "lambda/input/css/css_value.hpp"
 #include "lib/math_utils.h"
 #include <math.h>
@@ -120,12 +121,14 @@ static bool boundary_border_simple(const BorderProp* border) {
     return true;
 }
 
-static bool boundary_border_uniform_color(const BorderProp* border) {
+bool render_border_has_uniform_color(const BorderProp* border, bool opaque_only) {
+    if (!border) return false;
     bool have_color = false;
     Color color = {};
     for (int i = 0; i < 4; i++) {
-        if (!boundary_border_side_visible(border->width.values[i], border->styles[i],
-                                          border->colors[i])) continue;
+        // a transparent side still cuts the adjacent corner. Only zero width removes its geometry.
+        if (border->width.values[i] <= 0.0f) continue;
+        if (opaque_only && (border->colors[i].a != 255 || border->styles[i] != CSS_VALUE_SOLID)) return false;
         if (have_color && border->colors[i].c != color.c) return false;
         color = border->colors[i];
         have_color = true;
@@ -188,6 +191,29 @@ bool render_paint_boundary_emit_border_side(PaintList* paint, const BorderProp* 
     return render_border_emit_side(rect, border, side, false, render_paint_boundary_path, paint);
 }
 
+bool render_paint_boundary_emit_sides(PaintList* paint, const BorderProp* border, Rect rect) {
+    if (!border) return true;
+    // resolve percentages on a copy. A fragment can have a different size from the source box.
+    BorderProp normalized = *border;
+    resolve_border_radius_percentages(&normalized.radius, rect.width, rect.height);
+    constrain_corner_radii(&normalized.radius, rect.width, rect.height);
+    bool rounded = radiant_corner_has_radius(&normalized.radius);
+    if (rounded) {
+        if (render_paint_boundary_emit_solid_border(paint, &normalized, rect)) return true;
+        RdtPath* clip = render_path_create_rounded_rect(rect, &normalized.radius);
+        if (!clip) return false;
+        int start = paint_list_count(paint);
+        paint_push_clip(paint, clip, nullptr);
+        rdt_path_free(clip);
+        if (paint_list_count(paint) == start) return false;
+    }
+    bool ok = true;
+    for (size_t side = 0; ok && side < 4; side++)
+        ok = render_border_emit_side(rect, &normalized, side, rounded, render_paint_boundary_path, paint);
+    if (rounded) paint_pop_clip(paint);
+    return ok;
+}
+
 static const TableCellProp* boundary_collapsed_cell(ViewBlock* view) {
     if (!view || view->view_type != RDT_VIEW_TABLE_CELL) return nullptr;
     const TableCellProp* cell = view->cell_prop();
@@ -244,8 +270,8 @@ bool render_paint_boundary_emit_simple(PaintList* paint_list, ViewBlock* view, R
     if (render_background_uses_table_layers(view)) return false;
     if (render_document_propagated_body_background(view)) return false;
     if (render_paint_boundary_emit_fragmented_simple(paint_list, view, rect)) return true;
-    // continuous SVG/PDF retain their direct per-side painter beyond the uniform-color fast path.
-    if (view->bound->border && !boundary_border_uniform_color(view->bound->border)) return false;
+    // mixed colors require the shared per-side path painter.
+    if (view->bound->border && !render_border_has_uniform_color(view->bound->border)) return false;
     return render_paint_boundary_emit_box(paint_list, view->bound, rect);
 }
 
@@ -260,20 +286,26 @@ bool render_paint_boundary_emit_fragmented_simple(PaintList* paint_list, ViewBlo
     if (!first || !first->next) return false;
     const BoundaryProp* bound = view->boundary();
     if (!render_paint_background_is_simple(bound->background) ||
-        boundary_border_has_visible_side(bound->border) || boundary_has_radius(bound->border) ||
+        !boundary_border_simple(bound->border) || boundary_has_radius(bound->border) ||
         bound->box_shadow || bound->outline ||
         (bound->border && (bound->border->border_image_url ||
             bound->border->border_image_type != GRADIENT_NONE))) return false;
     float scale = rect.width / view->width;
-    Color color = bound->background ? bound->background->color : Color{};
-    // CSS Break §5.4 paints each fragment's decoration; the DOMRect union
-    // includes gutters that do not belong to the box's background.
+    // paint consumes the resolved block axes, including for retained boxes without a DOM owner.
+    WritingMode mode = view->blk ? view->block()->writing_mode : WM_HORIZONTAL_TB;
+    LayoutLogicalSides sides = layout_logical_sides(mode != WM_HORIZONTAL_TB, mode == WM_VERTICAL_RL);
+    // the union includes gutters. Slice each fragment in the block axis
+    // before scaling its surviving edges into the paint target's coordinates.
     for (LayoutFragmentBox* fragment = first; fragment; fragment = fragment->next) {
-        if (color.a && fragment->width > 0.0f && fragment->height > 0.0f) {
-            paint_fill_rect(paint_list, rect.x + fragment->x * scale,
-                rect.y + fragment->y * scale, fragment->width * scale,
-                fragment->height * scale, color);
-        }
+        if (fragment->width <= 0.0f || fragment->height <= 0.0f) continue;
+        BoundaryProp edges = *bound;
+        BorderProp border = {};
+        layout_fragment_edges(view, fragment == first, !fragment->next, &edges, &border,
+                              sides.block_start, sides.block_end);
+        if (edges.border) for (float& width : border.width.values) width *= scale;
+        Rect piece = {rect.x + fragment->x * scale, rect.y + fragment->y * scale,
+                      fragment->width * scale, fragment->height * scale};
+        if (!render_paint_boundary_emit_box(paint_list, &edges, piece)) return false;
     }
     return true;
 }
@@ -345,7 +377,7 @@ bool render_paint_boundary_emit_box(PaintList* paint_list, BoundaryProp* bound, 
     const float side_y[4] = {y, y, y + height - widths[2], y};
     const float side_w[4] = {width, widths[1], width, widths[3]};
     const float side_h[4] = {widths[0], height, widths[2], height};
-    bool uniform_color = boundary_border_uniform_color(border);
+    bool uniform_color = render_border_has_uniform_color(border);
     for (int i = 0; i < 4; i++) {
         if (boundary_border_side_visible(widths[i], border->styles[i], border->colors[i])) {
             if (uniform_color && border->styles[i] == CSS_VALUE_SOLID) {

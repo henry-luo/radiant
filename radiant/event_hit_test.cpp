@@ -48,9 +48,7 @@ static bool event_view_pointer_events_none(View* view) {
 static void target_stacking_view(EventContext* evcon, View* view) {
     if (!evcon || !view || evcon->target) return;
     RadiantPaintPhaseScope phase(&evcon->paint_phase,
-        radiant_stack_is_paint_atomic(view) || radiant_stack_is_float(view) ||
-        radiant_stack_is_out_of_flow_positioned(view) || radiant_stack_is_in_flow_positioned_step8(view)
-            ? RADIANT_PAINT_ALL : evcon->paint_phase);
+        radiant_stack_child_phase(view, evcon->paint_phase));
 
     if (view->is_block()) {
         target_block_view(evcon, lam::view_require_block(view));
@@ -63,10 +61,11 @@ static void target_stacking_view(EventContext* evcon, View* view) {
 
 static bool target_stacking_layer(void* context, View* owner, View* layer) {
     EventContext* evcon = (EventContext*)context;
-    View* saved = evcon->stacking_path;
-    evcon->stacking_path = lam::up(layer);
-    target_stacking_view(evcon, radiant_stack_path_child(owner, layer));
-    evcon->stacking_path = lam::up(saved);
+    RadiantStackPath path(owner, layer);
+    RadiantStackPath* saved = evcon->stacking_path;
+    evcon->stacking_path = &path;
+    target_stacking_view(evcon, path.next(owner));
+    evcon->stacking_path = saved;
     return !evcon->target;
 }
 
@@ -98,7 +97,7 @@ static void target_custom_layout_children(EventContext* evcon, ViewBlock* block)
     radiant_stack_free_custom_layout_paint(&paint);
 }
 
-void target_children(EventContext* evcon, View* view, bool defer_positioned = false) {
+static void target_children(EventContext* evcon, ViewElement* owner, View* view, bool defer_positioned = false) {
     if (!evcon || !view) return;
     unsigned phases = evcon->paint_phase == RADIANT_PAINT_ALL ? radiant_stack_flow_phases(view) : 0;
     if (phases) {
@@ -107,26 +106,22 @@ void target_children(EventContext* evcon, View* view, bool defer_positioned = fa
             RadiantPaintPhase next = radiant_stack_paint_phase(2 - index);
             if (!(phases & (1u << next))) continue;
             RadiantPaintPhaseScope phase(&evcon->paint_phase, next);
-            target_children(evcon, view, defer_positioned);
+            target_children(evcon, owner, view, defer_positioned);
             if (evcon->target) return;
         }
         return;
     }
-    View* last = view;
-    for (View* child = view; child; child = layout_paint_next(child)) last = child;
+    View* last = layout_paint_last_child(owner);
     if (render_paint_phase_has_content(evcon->paint_phase) && !defer_positioned) {
         for (View* child = last; child && !evcon->target;
              child = child == view ? nullptr : layout_paint_previous(child)) {
-            if (!radiant_stack_is_deferred_from_normal_flow(child) &&
-                radiant_stack_is_in_flow_positioned_step8(child) &&
+            if (radiant_stack_flow_visit(child, evcon->paint_phase) == FLOW_POSITIONED &&
                 !radiant_stack_zero_layer_is_lifted(child)) target_stacking_view(evcon, child);
         }
     }
     for (View* child = last; child && !evcon->target;
          child = child == view ? nullptr : layout_paint_previous(child)) {
-        if (radiant_stack_is_deferred_from_normal_flow(child) ||
-            radiant_stack_is_in_flow_positioned_step8(child) ||
-            !radiant_stack_in_paint_phase(child, evcon->paint_phase)) continue;
+        if (radiant_stack_flow_visit(child, evcon->paint_phase) != FLOW_NORMAL) continue;
         target_stacking_view(evcon, child);
     }
 }
@@ -266,14 +261,14 @@ void target_inline_view(EventContext* evcon, ViewSpan* view_span) {
     if (dom_node_is_inert(view_span)) return;
     log_enter();
     FontBox pa_font = evcon->font;
-    if (evcon->stacking_path == static_cast<View*>(view_span)) evcon->stacking_path = nullptr;
+    if (evcon->stacking_path && evcon->stacking_path->target == static_cast<View*>(view_span)) evcon->stacking_path = nullptr;
     View* view = layout_paint_first_child(view_span);
     if (view) {
         if (view_span->font) {
             setup_font(evcon->ui_context, &evcon->font, view_span->font);
         }
         if (evcon->stacking_path) {
-            target_stacking_view(evcon, radiant_stack_path_child(view_span, evcon->stacking_path));
+            target_stacking_view(evcon, evcon->stacking_path->next(view_span));
         } else if (radiant_stack_is_context(view_span)) {
             // reverse the inline context's own paint order, including positioned layers.
             ViewBlock* box = lam::unsafe_view_block_api_span(view_span);
@@ -281,10 +276,10 @@ void target_inline_view(EventContext* evcon, ViewSpan* view_span) {
                 target_positive_z_descendants(evcon, view_span);
                 if (!evcon->target) target_positioned_children(evcon, box);
             }
-            if (!evcon->target) target_children(evcon, view, true);
+            if (!evcon->target) target_children(evcon, view_span, view, true);
             if (render_paint_phase_has_content(evcon->paint_phase)) target_negative_z_descendants(evcon, box);
         } else {
-            target_children(evcon, view);
+            target_children(evcon, view_span, view);
         }
     }
     evcon->font = pa_font;
@@ -299,6 +294,10 @@ void target_block_view(EventContext* evcon, ViewBlock* block) {
         log_leave();
         return;
     }
+    // consume the lifted layer before SVG maps the pointer into a foreignObject.
+    // its HTML subtree starts a new local hit test, independent of the outer stacking path.
+    bool layer_target = evcon->stacking_path && evcon->stacking_path->target == static_cast<View*>(block);
+    if (layer_target) evcon->stacking_path = nullptr;
     if (block && block->tag() == MARKUP_NAME_SVG) {
         // SVG subtrees have user-space geometry; HTML boxes inside foreignObject
         // must be walked only after the SVG frame has mapped the pointer locally.
@@ -328,11 +327,8 @@ void target_block_view(EventContext* evcon, ViewBlock* block) {
     }
     BlockBlot pa_block = evcon->block;  FontBox pa_font = evcon->font;
     RdtLogicalPoint layer_parent_offset = {};
-    bool path_only = evcon->stacking_path && evcon->stacking_path != static_cast<View*>(block);
-    if (evcon->stacking_path == static_cast<View*>(block)) {
-        layer_parent_offset = layout_positioned_parent_offset(block);
-        evcon->stacking_path = nullptr;
-    }
+    bool path_only = evcon->stacking_path != nullptr;
+    if (layer_target) layer_parent_offset = layout_positioned_parent_offset(block);
     float pointer_x = evcon->event.mouse_position.x, pointer_y = evcon->event.mouse_position.y;
     RdtMatrix matrix, inverse;
     if (view_get_transform_matrix(static_cast<View*>(block), &matrix)) {
@@ -374,7 +370,7 @@ void target_block_view(EventContext* evcon, ViewBlock* block) {
     // a later sibling painted over it, e.g. a tab bar under a long <pre>. The
     // clip is in unscrolled block space, so test it before the scroll offset.
     Bound overflow_clip; Corner overflow_radius;
-    bool overflow_applies = (!path_only || radiant_stack_overflow_applies(evcon->stacking_path.get(), block)) &&
+    bool overflow_applies = (!path_only || radiant_stack_overflow_applies(evcon->stacking_path->target, block)) &&
         !view_body_overflow_is_propagated(block);
     bool clipped_out = overflow_applies && render_clip_overflow_geometry(block, &overflow_clip, &overflow_radius) &&
         !view_is_top_level_viewport(block) &&
@@ -443,7 +439,7 @@ void target_block_view(EventContext* evcon, ViewBlock* block) {
     if (clipped_out || view_contents_are_skipped(block)) goto RETURN;
 
     if (path_only) {
-        target_stacking_view(evcon, radiant_stack_path_child(block, evcon->stacking_path));
+        target_stacking_view(evcon, evcon->stacking_path->next(block));
         goto RETURN;
     }
 
@@ -522,7 +518,7 @@ void target_block_view(EventContext* evcon, ViewBlock* block) {
     // target static positioned children
     view = block->custom_layout_paint_prop() ? nullptr : layout_paint_first_child(block);
     if (view) {
-        target_children(evcon, view, true);
+        target_children(evcon, block, view, true);
         bool rich_host_margin_hit_allowed = event_inside_block(evcon, block);
         bool rich_host = radiant_hit_rich_editable_host(static_cast<View*>(block));
         if (!rich_host_margin_hit_allowed && rich_host) {

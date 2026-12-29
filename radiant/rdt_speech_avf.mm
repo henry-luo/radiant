@@ -172,8 +172,12 @@ extern "C" RdtSpeechJob* rdt_speech_render_begin(const RdtSpeechRequest* request
             : [AVSpeechUtterance speechUtteranceWithString:text];
         if (!utterance) { speech_fail(job, request->ssml ? "the speech markup was rejected" : "the text is not valid UTF-8"); return job; }
         AVSpeechSynthesisVoice* voice = nil;
-        if (request->voice_id) voice = [AVSpeechSynthesisVoice voiceWithIdentifier:speech_string(request->voice_id, strlen(request->voice_id))];
-        else if (request->lang) voice = speech_best_voice(request->lang);
+        if (request->voice_id) {
+            NSString* requested = speech_string(request->voice_id, strlen(request->voice_id));
+            if (requested) voice = [AVSpeechSynthesisVoice voiceWithIdentifier:requested];
+            // AVFoundation can substitute a default voice for an unknown explicit ID.
+            if (![voice.identifier isEqualToString:requested]) voice = nil;
+        } else if (request->lang) voice = speech_best_voice(request->lang);
         if ((request->voice_id || request->lang) && !voice) { speech_fail(job, "no voice for the requested voice or language"); return job; }
         if (voice) utterance.voice = voice;
         utterance.rate = speech_av_rate(request->rate);

@@ -52,7 +52,9 @@ void layout_table_each_column(ViewTable* table, Fn fn, bool properties = false) 
         }, properties);
 }
 bool layout_table_column_range(ViewElement* source, size_t* first, size_t* span);
-ViewBlock* layout_table_find_column_source(ViewTable* table, int column, bool group);
+struct LayoutTableColumn;
+void layout_table_index_columns(DomElement* table, LayoutTableColumn* columns,
+    int count, bool* collapsed = nullptr);
 
 // both producers skip occupied slots before covering a cell's rectangular span.
 template<typename Index, typename Occupied, typename Cover>
@@ -83,15 +85,14 @@ struct LayoutTableBorderGrid {
     DomElement** rows = nullptr;
     DomElement** row_groups = nullptr;
     DomElement** cells = nullptr;
-    DomElement** columns = nullptr;
-    DomElement** column_groups = nullptr;
+    const LayoutTableColumn* columns = nullptr;
     int row_count = 0;
     int column_count = 0;
     DomElement* cell(int row, int column) const;
     bool edge_is_spanned(const LayoutTableAxis& axis, int row, int column) const;
 };
 LayoutTableBorderGrid layout_table_border_grid_create(ScratchScope* scope,
-    DomElement* table, int rows, int columns);
+    DomElement* table, int rows, int columns, const LayoutTableColumn* indexed = nullptr);
 CollapsedBorder layout_table_collapsed_edge(const LayoutTableBorderGrid& grid,
     const LayoutTableAxis& axis, int row, int column);
 CollapsedBorder* layout_table_cell_resolved_border(ViewTableCell* cell, int side);

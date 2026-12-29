@@ -1,4 +1,6 @@
 #include "render.hpp"
+#include "layout.hpp"
+#include "tagged.hpp"
 
 #include "lib/log.h"
 
@@ -75,22 +77,29 @@ static bool render_prepare_svg_mask_image(DomDocument* document, const CssMaskPa
     return true;
 }
 
-CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect, const RdtMatrix& frame) {
-    CssMaskPaint mask = {};
-    MaskProp* style = block && block->bound ? block->boundary()->mask.get() : nullptr;
-    if (!style || !style->active()) return mask;
-    mask.style = lam::up(style);
-    mask.border_box = rect;
-    mask.invertible = rdt_matrix_inverse(&frame, &mask.inverse);
-
+static void mask_set_boxes(CssMaskPaint& mask, ViewBlock* block, Rect rect) {
     const BorderProp* border = block->boundary()->border;
     const Spacing* padding = &block->boundary()->padding;
+    mask.border_box = rect;
     mask.padding_box = render_geometry_adjust_box_rect(rect, CSS_VALUE_PADDING_BOX, 1.0f, border, padding);
     mask.content_box = render_geometry_adjust_box_rect(rect, CSS_VALUE_CONTENT_BOX, 1.0f, border, padding);
+}
+
+static void mask_prepare_images(UiContext* ui, ViewBlock* block, const CssMaskPaint& mask) {
+    MaskProp* style = block->boundary()->mask;
     // prepare URL images on the producer, before borrowing the view mask for replay.
     for (int index = 0; index < style->image_count; ++index) {
         MaskLayerOptions& options = style->options(index);
         const char* source = style->image(index).image;
+        // SVG mask elements supply their own region and units instead of a CSS image tile.
+        options.svg_mask = source && strchr(source, '#') && strncmp(source, "data:", 5) != 0;
+        if (options.svg_mask) {
+            ImageSurface* coverage = render_css_svg_mask(ui, block->doc, source, mask.border_box, options);
+            image_surface_destroy(options.svg_viewport);
+            options.svg_viewport = lam::own(coverage);
+            options.prepared_image = {};
+            continue;
+        }
         ImageSurface* image = source && *source && *source != '#' ? load_document_image(block->doc, ui, source) : nullptr;
         bool ready = false;
         if (image && image->width > 0 && image->height > 0) {
@@ -103,6 +112,69 @@ CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect,
         }
         options.prepared_image = ready ? image->self : lam::Handle<ImageSurface>{};
     }
+}
+
+CssMaskPaint render_prepare_css_mask(UiContext* ui, ViewBlock* block, Rect rect,
+                                    const RdtMatrix& frame, bool single_fragment) {
+    CssMaskPaint mask = {};
+    MaskProp* style = block && block->bound ? block->boundary()->mask.get() : nullptr;
+    if (!style || !style->active()) return mask;
+    mask.style = lam::up(style);
+    mask.invertible = rdt_matrix_inverse(&frame, &mask.inverse);
+    mask_set_boxes(mask, block, rect);
+    if (style->fragments) view_release_mask_fragments(style);
+    if (!single_fragment && block->view_type == RDT_VIEW_INLINE) {
+        struct Slice { RdtLogicalRect rect; float offset, extent; };
+        lam::ArrayList<Slice> slices{MEM_CAT_RENDER, 0};
+        auto collect = [](void* data, RdtLogicalRect line, bool first, bool last, float offset, float extent) {
+            return (first && last) || static_cast<lam::ArrayList<Slice>*>(data)->append({line, offset, extent});
+        };
+        if (!layout_inline_visit_fragments(lam::view_require<RDT_VIEW_INLINE>(block), collect, &slices)) {
+            mask.invertible = false;
+            return mask;
+        }
+        if (!slices.empty()) {
+            // sliced lines sample one continuous decoration. Cloned lines each have their own viewport.
+            bool clone = block->blk && block->block()->rare().box_decoration_break == CSS_VALUE_CLONE;
+            auto* fragments = (MaskFragment*)mem_calloc(slices.size(), sizeof(MaskFragment), MEM_CAT_RENDER);
+            if (!fragments) { mask.invertible = false; return mask; }
+            style->fragments = lam::own_arr(fragments);
+            style->fragment_count = slices.size();
+            for (size_t i = 0; i < slices.size(); i++) {
+                const Slice& slice = slices[i];
+                MaskFragment& fragment = fragments[i];
+                fragment.clip = {rect.x - block->x + slice.rect.x, rect.y - block->y + slice.rect.y,
+                    slice.rect.width, slice.rect.height};
+                Rect area = fragment.clip;
+                if (!clone) { area.x -= slice.offset; area.width = slice.extent; }
+                fragment.paint.style = mask.style;
+                mask_set_boxes(fragment.paint, block, area);
+                // SVG coverage is local to the viewport. Reuse it across equal-sized slices.
+                const Rect& previous = fragments[i ? i - 1 : 0].paint.border_box;
+                if (i && previous.width == area.width && previous.height == area.height) {
+                    fragment.source = fragments[i - 1].source;
+                    continue;
+                }
+                fragment.source = i;
+                mask_prepare_images(ui, block, fragment.paint);
+                for (int layer = 0; layer < style->image_count; layer++) {
+                    MaskLayerOptions& options = style->options(layer);
+                    if (!options.svg_viewport) continue;
+                    if (!fragment.viewports) {
+                        auto* images = (lam::Own<ImageSurface>*)mem_calloc(style->image_count,
+                            sizeof(lam::Own<ImageSurface>), MEM_CAT_RENDER);
+                        if (!images) { mask.invertible = false; return mask; }
+                        fragment.viewports = lam::own_arr(images);
+                    }
+                    fragment.viewports[layer] = options.svg_viewport;
+                    options.svg_viewport = nullptr;
+                }
+            }
+            mask.fragmented = true;
+            return mask;
+        }
+    }
+    mask_prepare_images(ui, block, mask);
     return mask;
 }
 

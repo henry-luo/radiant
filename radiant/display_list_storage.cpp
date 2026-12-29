@@ -780,6 +780,7 @@ static bool dl_validate_stream(DisplayListCursor& cursor, int end,
             if (validation) {
                 observed.properties.has_glyphs |= chunk->properties.has_glyphs;
                 observed.properties.has_video |= chunk->properties.has_video;
+                observed.properties.samples_neighbors |= chunk->properties.samples_neighbors;
                 observed.max_element_depth = max(observed.max_element_depth,
                     stack.element_depth + chunk->max_element_depth);
                 observed.max_fragment_depth = max(observed.max_fragment_depth,
@@ -978,6 +979,8 @@ static bool dl_validate_stream(DisplayListCursor& cursor, int end,
         if (validation) {
             if (!observed.properties.has_glyphs) observed.properties.has_glyphs = dl_item_contains_glyphs(item);
             observed.properties.has_video |= item->op == DL_VIDEO_PLACEHOLDER;
+            observed.properties.samples_neighbors |= item->op == DL_APPLY_FILTER ||
+                item->op == DL_BOX_BLUR_REGION || item->op == DL_BOX_BLUR_INSET;
             observed.max_element_depth = max(observed.max_element_depth, stack.element_depth);
             observed.max_fragment_depth = max(observed.max_fragment_depth, cursor.depth);
         }
@@ -1079,6 +1082,7 @@ bool dl_validate_append(DisplayList* list, ValidatedDisplayList* prefix,
     recording->count = list->item_count();
     recording->properties.has_glyphs |= suffix.has_glyphs;
     recording->properties.has_video |= suffix.has_video;
+    recording->properties.samples_neighbors |= suffix.samples_neighbors;
     return true;
 }
 

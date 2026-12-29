@@ -4,9 +4,6 @@
 #include "tagged.hpp"
 #include <cmath>
 
-void layout_abs_block(LayoutContext* lycon, DomNode *elmt, ViewBlock* block,
-    BlockContext *pa_block, Linebox *pa_line);
-
 static float layout_abs_child_aspect_ratio(ViewBlock* block) {
     if (!block || !block->specified_style) return 0.0f;
 
@@ -38,23 +35,12 @@ static void layout_apply_abs_child_aspect_ratio(AbsChildLayoutState* state) {
 }
 
 void layout_absolute_children_in_context(LayoutContext* lycon, ViewBlock* container,
-    AbsStaticContext* ctx) {
+    AbsStaticContext* ctx, const LayoutFlattenedItems& items) {
     if (!lycon || !container || !ctx || lycon->run_mode == radiant::RunMode::MeasureFlow) return;
 
-    // the scope owns the flattened list through recursive child layout.
-    int capacity = layout_count_flattened_item_nodes(container, false);
-    if (capacity <= 0) return;
-    ScratchScope scope(&lycon->scratch);
-    DomNode** nodes = scope.array_zero<DomNode*>((size_t)capacity);
-    if (!nodes) {
-        log_error("[LAYOUT_ABS] unable to collect positioned child boxes");
-        return;
-    }
-    LayoutFlattenedItemPolicy policy = {};
-    int count = layout_collect_flattened_item_nodes(lycon, container,
-        nodes, capacity, &policy);
-    for (int index = 0; index < count; index++) {
-        DomNode* child = nodes[index];
+    for (int index = 0; index < items.count; index++) {
+        DomNode* child = items.nodes[index];
+        if (!child->is_element()) continue;
         ViewBlock* child_block = lam::view_as_block(child->as_element());
         if (!layout_view_is_abs_or_fixed(child_block)) continue;
 

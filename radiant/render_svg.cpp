@@ -265,248 +265,23 @@ static void render_text_view_svg(SvgRenderContext* ctx, ViewText* text) {
     }
 }
 
-/**
- * Convenience: test whether a border has any non-zero corner radius.
- */
-static bool svg_has_border_radius(BorderProp* border) {
-    return border && radiant_corner_has_radius(&border->radius);
-}
-
-
-
-// ── SVG border style helpers ─────────────────────────────────────────────────
-
-/**
- * Build SVG polygon point-string for one border side trapezoid.
- * Corners are miter-cut so adjacent sides share the diagonal corner region.
- *   side 0=top, 1=right, 2=bottom, 3=left
- */
-static void svg_border_poly(char* buf, int buf_size, int side,
-    float x, float y, float W, float H,
-    float bwt, float bwr, float bwb, float bwl) {
-    const float widths[] = {bwt, bwr, bwb, bwl};
-    float points[8];
-    if (side < 0 || side >= 4 || !render_path_border_side_points({x, y, W, H}, side, widths[side],
-        side == 0 || side == 2 ? bwl : bwt, side == 0 || side == 2 ? bwr : bwb, points)) {
-        buf[0] = '\0'; return;
-    }
-    str_fmt(buf, buf_size, "%.2f,%.2f %.2f,%.2f %.2f,%.2f %.2f,%.2f",
-        points[0], points[1], points[2], points[3], points[4], points[5], points[6], points[7]);
-}
-
-static Color svg_darken(Color c, float f) {
-    Color out; out.r = (uint8_t)(c.r*f); out.g = (uint8_t)(c.g*f); out.b = (uint8_t)(c.b*f); out.a = c.a;
-    return out;
-}
-static Color svg_lighten(Color c, float f) {
-    Color out;
-    out.r = (uint8_t)(c.r + (255-c.r)*f < 255 ? (int)(c.r + (255-c.r)*f) : 255);
-    out.g = (uint8_t)(c.g + (255-c.g)*f < 255 ? (int)(c.g + (255-c.g)*f) : 255);
-    out.b = (uint8_t)(c.b + (255-c.b)*f < 255 ? (int)(c.b + (255-c.b)*f) : 255);
-    out.a = c.a;
-    return out;
-}
-
-/**
- * Emit one or two SVG <polygon> elements for a single border side, handling
- * solid, double, groove, ridge, inset, and outset styles.
- */
-static void svg_emit_border_side(SvgRenderContext* ctx, CssEnum style, Color c,
-    float x, float y, float W, float H,
-    float bwt, float bwr, float bwb, float bwl,
-    int side) {  // 0=top, 1=right, 2=bottom, 3=left
-
-    if (style == CSS_VALUE_NONE || style == CSS_VALUE_HIDDEN || c.a == 0) return;
-    float bw = (side == 0) ? bwt : (side == 1) ? bwr : (side == 2) ? bwb : bwl;
-    if (bw <= 0) return;
-
-    char pts[256], col[32];
-    svg_border_poly(pts, sizeof(pts), side, x, y, W, H, bwt, bwr, bwb, bwl);
-
-    if (style == CSS_VALUE_DOUBLE && bw >= 3) {
-        // Two thin fills with a gap: outer (at edge, thickness = floor(bw/3))
-        // and inner (inset by bw - floor(bw/3) from outer edge)
-        float lw = floorf(bw / 3.0f);
-        if (lw < 1) lw = 1;
-
-        char opts[256];
-        svg_border_poly(opts, sizeof(opts), side, x, y, W, H,
-            (side == 0) ? lw : bwt, (side == 1) ? lw : bwr,
-            (side == 2) ? lw : bwb, (side == 3) ? lw : bwl);
-        svg_color_to_string(c, col);
-        svg_indent(ctx);
-        strbuf_append_format(ctx->svg_content, "<polygon points=\"%s\" fill=\"%s\" />\n", opts, col);
-
-        // Inner fill (inset the border box by bw-lw on this side)
-        float offset = bw - lw;
-        float ix = x + (side == 3 ? offset : 0);
-        float iy = y + (side == 0 ? offset : 0);
-        float iW = W - (side == 1 ? offset : 0) - (side == 3 ? offset : 0);
-        float iH = H - (side == 0 ? offset : 0) - (side == 2 ? offset : 0);
-        char ipts[256];
-        svg_border_poly(ipts, sizeof(ipts), side, ix, iy, iW, iH,
-            (side == 0) ? lw : bwt, (side == 1) ? lw : bwr,
-            (side == 2) ? lw : bwb, (side == 3) ? lw : bwl);
-        svg_indent(ctx);
-        strbuf_append_format(ctx->svg_content, "<polygon points=\"%s\" fill=\"%s\" />\n", ipts, col);
-
-    } else if (style == CSS_VALUE_GROOVE || style == CSS_VALUE_RIDGE) {
-        Color dark  = svg_darken(c, 0.5f);
-        Color light = svg_lighten(c, 0.35f);
-        Color outer_c = (style == CSS_VALUE_GROOVE) ? dark : light;
-        Color inner_c = (style == CSS_VALUE_GROOVE) ? light : dark;
-        float hw = bw / 2.0f;
-
-        // Outer half (at edge, thickness = hw)
-        char outer_pts[256];
-        svg_border_poly(outer_pts, sizeof(outer_pts), side, x, y, W, H,
-            (side == 0) ? hw : bwt, (side == 1) ? hw : bwr,
-            (side == 2) ? hw : bwb, (side == 3) ? hw : bwl);
-        svg_color_to_string(outer_c, col);
-        svg_indent(ctx);
-        strbuf_append_format(ctx->svg_content, "<polygon points=\"%s\" fill=\"%s\" />\n", outer_pts, col);
-
-        // Inner half (inset by hw on this side)
-        float ix = x + (side == 3 ? hw : 0);
-        float iy = y + (side == 0 ? hw : 0);
-        float iW = W - (side == 1 ? hw : 0) - (side == 3 ? hw : 0);
-        float iH = H - (side == 0 ? hw : 0) - (side == 2 ? hw : 0);
-        char inner_pts[256];
-        svg_border_poly(inner_pts, sizeof(inner_pts), side, ix, iy, iW, iH,
-            (side == 0) ? hw : bwt, (side == 1) ? hw : bwr,
-            (side == 2) ? hw : bwb, (side == 3) ? hw : bwl);
-        svg_color_to_string(inner_c, col);
-        svg_indent(ctx);
-        strbuf_append_format(ctx->svg_content, "<polygon points=\"%s\" fill=\"%s\" />\n", inner_pts, col);
-
-    } else if (style == CSS_VALUE_INSET || style == CSS_VALUE_OUTSET) {
-        // inset: top+left dark, bottom+right light; outset: opposite
-        Color dark  = svg_darken(c, 0.5f);
-        Color light = svg_lighten(c, 0.35f);
-        Color side_c;
-        if (style == CSS_VALUE_INSET)
-            side_c = (side == 0 || side == 3) ? dark : light;
-        else
-            side_c = (side == 0 || side == 3) ? light : dark;
-        svg_color_to_string(side_c, col);
-        svg_indent(ctx);
-        strbuf_append_format(ctx->svg_content, "<polygon points=\"%s\" fill=\"%s\" />\n", pts, col);
-
-    } else {
-        // solid / dotted / dashed — render as filled trapezoid
-        // (dash patterns are a raster-only feature; SVG uses fill for correctness)
-        svg_color_to_string(c, col);
-        svg_indent(ctx);
-        strbuf_append_format(ctx->svg_content, "<polygon points=\"%s\" fill=\"%s\" />\n", pts, col);
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-
 static void render_bound_svg(SvgRenderContext* ctx, ViewBlock* view) {
     Rect grid = render_geometry_boundary_rect(view, render_geometry_block_border_rect(&ctx->block, view, 1.0f));
+    PaintList* paint = svg_active_paint_list(ctx);
     if (!view->bound) {
-        render_paint_background(svg_active_paint_list(ctx), ctx->ui_context, view, grid, RENDER_EXPORT_TARGET_SVG);
-        render_paint_boundary_emit_collapsed_borders(svg_active_paint_list(ctx), view, grid);
-        svg_lower_paint_list(ctx);
-        return;
+        render_paint_background(paint, ctx->ui_context, view, grid, RENDER_EXPORT_TARGET_SVG);
+        render_paint_boundary_emit_collapsed_borders(paint, view, grid);
+    } else if (!render_paint_boundary_emit_simple(paint, view, grid)) {
+        bool image = render_paint_boundary_layers(paint, ctx->ui_context, view, grid,
+            RENDER_EXPORT_TARGET_SVG, ctx->effect_fallback.active);
+        const BoundaryProp* boundary = view->boundary();
+        if (!image && !render_paint_boundary_emit_collapsed_borders(paint, view, grid) &&
+                !render_paint_boundary_emit_sides(paint, boundary->border, grid))
+            log_error("[SVG_BOUNDARY] cannot emit border paths");
+        if (!render_outline_emit(grid, boundary->outline, boundary->border, render_paint_boundary_path, paint))
+            log_error("[SVG_BOUNDARY] cannot emit outline path");
     }
-    float x = grid.x, y = grid.y, width = grid.width, height = grid.height;
-
-    if (render_paint_boundary_emit_simple(svg_active_paint_list(ctx), view, grid)) {
-        svg_lower_paint_list(ctx);
-        return;
-    }
-
-    bool image_border = render_paint_boundary_layers(svg_active_paint_list(ctx), ctx->ui_context,
-        view, {x, y, width, height}, RENDER_EXPORT_TARGET_SVG, ctx->effect_fallback.active);
     svg_lower_paint_list(ctx);
-    if (image_border) return;
-
-    // Render borders with style-aware per-side SVG polygons
-    if (render_paint_boundary_emit_collapsed_borders(svg_active_paint_list(ctx), view, grid)) {
-        svg_lower_paint_list(ctx);
-    } else if (view->boundary()->border) {
-        BorderProp* border = view->boundary()->border;
-        float bwt = border->width.values[0], bwr = border->width.values[1];
-        float bwb = border->width.values[2], bwl = border->width.values[3];
-
-        // When border-radius is present, clip border polygons to the outer
-        // rounded rect — matching the raster path's radius_clip approach.
-        bool has_radius = svg_has_border_radius(border);
-        bool shared_border = has_radius && render_paint_boundary_emit_solid_border(
-            svg_active_paint_list(ctx), border, {x, y, width, height});
-        if (shared_border) svg_lower_paint_list(ctx);
-        if (has_radius && !shared_border) {
-            char clip_id[64];
-            // retained IDs keep exported references independent of allocator addresses (D5.5.1).
-            str_fmt(clip_id, sizeof(clip_id), "border-clip-%u", static_cast<View*>(view)->id);
-            svg_indent(ctx);
-            strbuf_append_format(ctx->svg_content, "<defs><clipPath id=\"%s\"><path d=\"", clip_id);
-            render_path_append_svg_rounded_rect(
-                ctx->svg_content, {x, y, width, height}, &border->radius);
-            strbuf_append_str(ctx->svg_content, "\"/></clipPath></defs>\n");
-            svg_indent(ctx);
-            strbuf_append_format(ctx->svg_content, "<g clip-path=\"url(#%s)\">\n", clip_id);
-        }
-
-        for (int i = 0; !shared_border && i < 4; i++) {
-            svg_emit_border_side(ctx, border->styles[i], border->colors[i],
-                x, y, width, height, bwt, bwr, bwb, bwl, i);
-        }
-
-        if (has_radius && !shared_border) {
-            svg_indent(ctx);
-            strbuf_append_str(ctx->svg_content, "</g>\n");
-        }
-    }
-
-    // Render outline (outside border-box)
-    if (view->boundary()->outline) {
-        OutlineProp* outline = view->boundary()->outline;
-        if (outline->width > 0 && outline->style != CSS_VALUE_NONE &&
-            outline->style != CSS_VALUE_HIDDEN && outline->color.a > 0) {
-
-            float expand = outline->width * 0.5f + outline->offset;
-            float ox = x - expand;
-            float oy = y - expand;
-            float ow = width + expand * 2;
-            float oh = height + expand * 2;
-
-            char outline_color[32];
-            svg_color_to_string(outline->color, outline_color);
-
-            const char* dash_attr = "";
-            char dash_buf[64] = {0};
-            if (outline->style == CSS_VALUE_DOTTED) {
-                str_fmt(dash_buf, sizeof(dash_buf),
-                    " stroke-dasharray=\"%.1f,%.1f\"", outline->width, outline->width * 2);
-                dash_attr = dash_buf;
-            } else if (outline->style == CSS_VALUE_DASHED) {
-                str_fmt(dash_buf, sizeof(dash_buf),
-                    " stroke-dasharray=\"%.1f,%.1f\"", outline->width * 3, outline->width * 3);
-                dash_attr = dash_buf;
-            }
-
-            svg_indent(ctx);
-            // Use rounded rect if border has radius
-            if (svg_has_border_radius(view->boundary()->border)) {
-                BorderProp* border = view->boundary()->border;
-                strbuf_append_format(ctx->svg_content, "<path d=\"");
-                Corner radius = radiant_corner_expand(&border->radius, expand, expand);
-                render_path_append_svg_rounded_rect(
-                    ctx->svg_content, {ox, oy, ow, oh}, &radius);
-                strbuf_append_format(ctx->svg_content,
-                    "\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.1f\"%s />\n",
-                    outline_color, outline->width, dash_attr);
-            } else {
-                strbuf_append_format(ctx->svg_content,
-                    "<rect x=\"%.2f\" y=\"%.2f\" width=\"%.2f\" height=\"%.2f\" "
-                    "fill=\"none\" stroke=\"%s\" stroke-width=\"%.1f\"%s />\n",
-                    ox, oy, ow, oh, outline_color, outline->width, dash_attr);
-            }
-        }
-    }
 }
 
 // Render multi-column rules (vertical lines between columns)
@@ -1055,7 +830,7 @@ static void calculate_visible_content_bounds(View* view, Bound clip,
         calculate_visible_content_bounds(child, clip, transform, apply_clips, extent);
 }
 
-static void calculate_export_content_bounds(View* view, int* max_x, int* max_y,
+void render_export_padded_bounds(View* view, int* max_x, int* max_y,
         unsigned open_viewport_axes) {
     Bound initial = {0.0f, 0.0f, (float)*max_x, (float)*max_y}, uncut = initial, visible = initial;
     // first bound open axes by actual descendant geometry, then apply the owner-space strips.
@@ -1063,12 +838,9 @@ static void calculate_export_content_bounds(View* view, int* max_x, int* max_y,
         {-INFINITY, -INFINITY, INFINITY, INFINITY}, rdt_matrix_identity(), false, &uncut);
     calculate_visible_content_bounds(view, uncut, rdt_matrix_identity(), true, &visible,
         open_viewport_axes);
-    *max_x = (int)ceilf(visible.right); // INT_CAST_OK: the legacy export API uses integral surface extents.
-    *max_y = (int)ceilf(visible.bottom); // INT_CAST_OK: the legacy export API uses integral surface extents.
-}
-
-void calculate_content_bounds(View* view, int* max_x, int* max_y) {
-    calculate_export_content_bounds(view, max_x, max_y, 0);
+    // padding belongs to the export extent, after the two clipping passes.
+    *max_x = (int)ceilf(visible.right) + 50; // INT_CAST_OK: integral export surface extent.
+    *max_y = (int)ceilf(visible.bottom) + 50; // INT_CAST_OK: integral export surface extent.
 }
 
 // Render caret to SVG
@@ -1535,12 +1307,13 @@ int render_export_session_to_svg(RenderExportSession* session, const char* svg_f
             if (session->auto_height && (overflow_y == CSS_VALUE_AUTO || overflow_y == CSS_VALUE_SCROLL))
                 open_axes |= RENDER_OPEN_CLIP_Y;
         }
+        render_export_refresh_bounds(session);
         int width = session->content_width, height = session->content_height;
         if (open_axes) {
             int right = 0, bottom = 0;
-            calculate_export_content_bounds(root, &right, &bottom, open_axes);
-            if (open_axes & RENDER_OPEN_CLIP_X) width = max(width, right + 50);
-            if (open_axes & RENDER_OPEN_CLIP_Y) height = max(height, bottom + 50);
+            render_export_padded_bounds(root, &right, &bottom, open_axes);
+            if (open_axes & RENDER_OPEN_CLIP_X) width = max(width, right);
+            if (open_axes & RENDER_OPEN_CLIP_Y) height = max(height, bottom);
         }
         // only the outer dimensions scale; the viewBox retains CSS coordinates for every subscene.
         lam::Temp<char> svg_content(render_view_tree_to_svg_with_clip(ui_context, root,

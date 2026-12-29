@@ -32,6 +32,7 @@ static CssStylesheet* stylesheet_parse_inline(DomElement* elem, CssStylesheet* p
         ((!previous->media && !media) || (previous->media && media &&
                                         strcmp(previous->media, media) == 0))) {
         strbuf_free(css_text);
+        previous->owner_element = elem;
         return previous;
     }
 
@@ -189,16 +190,26 @@ bool radiant_sync_inline_stylesheet(DomElement* elem) {
     DomDocument* doc = elem->doc;
     ShadowStyle* state = elem->shadow_style();
     CssStylesheet* previous = state ? state->inline_stylesheet.get() : nullptr;
-    bool connected = dom_element_is_connected(elem);
-    if (!connected) {
-        if (previous && previous->cssom_exposed) state->inline_stylesheet = nullptr;
-        return stylesheet_remove_inline(doc, elem) || previous;
+    if (!dom_element_is_connected(elem)) {
+        bool removed = stylesheet_remove_inline(doc, elem, true);
+        if (!previous) return removed;
+        // a shadow sheet has no document-list entry. Drop both association
+        // directions and keep only a private parse for possible reinsertion.
+        if (!removed) stylesheet_invalidate_dependents(doc, previous);
+        previous->owner_element = nullptr;
+        state->inline_stylesheet = nullptr;
+        state->detached_stylesheet = lam::up(previous->cssom_exposed ? nullptr : previous);
+        return true;
     }
 
+    if (!previous && state) previous = state->detached_stylesheet;
     CssStylesheet* sheet = stylesheet_parse_inline(elem, previous);
     if (!sheet) return false;
     if (!state) state = elem->ensure_shadow_style();
-    if (state) state->inline_stylesheet = lam::up(sheet);
+    if (state) {
+        state->detached_stylesheet = nullptr;
+        state->inline_stylesheet = lam::up(sheet);
+    }
     if (dom_shadow_root(elem)) {
         // A sheet inside a shadow root is associated with its owner, outside
         // the Document's ordered sheet list. Moving the owner changes its scope.

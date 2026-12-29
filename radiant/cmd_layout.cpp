@@ -4389,26 +4389,6 @@ DomDocument* load_xml_doc(Url* xml_url, int viewport_width, int viewport_height,
     return dom_doc;
 }
 
-// load an in-memory HTML string with a document-owned pool.
-static DomDocument* load_html_string_doc(const char* html_source, int viewport_width, int viewport_height) {
-    Pool* pool = mem_pool_create(NULL, MEM_ROLE_LAYOUT, "cmd_layout");
-    if (!pool) { log_error("load_html_string_doc: pool_create failed"); return nullptr; }
-    Url* base_url = get_current_dir();
-    if (!base_url) { log_error("load_html_string_doc: get_current_dir failed"); pool_destroy(pool); return nullptr; }
-    DomDocument* doc = load_lambda_html_doc(base_url, nullptr, viewport_width, viewport_height,
-                                            pool, html_source);
-    if (!doc) {
-        pool_destroy(pool);
-        return nullptr;
-    }
-    if (!dom_document_finalize_loader_pool(doc, pool)) {
-        log_error("load_html_string_doc: could not transfer loader pool to document");
-        free_document(doc);
-        return nullptr;
-    }
-    return doc;
-}
-
 // Evaluate a Lambda document or configured native transform, then run its
 // result through the shared CSS/layout pipeline.
 static DomDocument* load_lambda_document_doc(Url* script_url,
@@ -4449,6 +4429,12 @@ static DomDocument* load_lambda_document_doc(Url* script_url,
 
     TypeId result_type = get_type_id(script_output->root);
 
+    // the caller still borrows the script URL during layout. The document
+    // keeps it and the caller's pool alive through the last relative lookup.
+    auto load_serialized = [&](const char* html, bool execute_scripts) {
+        return load_lambda_html_doc(script_url, nullptr, viewport_width, viewport_height,
+            pool, html, false, execute_scripts, nullptr, print_media);
+    };
     auto write_svg_wrapped_html = [&](const char* svg_content) -> DomDocument* {
         StrBuf* html_buf = strbuf_new_cap(strlen(svg_content) + 256);
         strbuf_append_format(html_buf,
@@ -4458,10 +4444,8 @@ static DomDocument* load_lambda_document_doc(Url* script_url,
             "</style></head><body>%s</body></html>",
             svg_content);
         release_runtime();
-        // successful loaders consume their source URL; retain it for SVG assets and teardown.
         log_info("[Lambda Script] Loading SVG-in-HTML from string (%zu bytes)", html_buf->length);
-        DomDocument* doc = load_lambda_html_doc(script_url, nullptr, viewport_width, viewport_height,
-            pool, html_buf->str, false, false, nullptr, print_media);
+        DomDocument* doc = load_serialized(html_buf->str, false);
         strbuf_free(html_buf);
         return doc;
     };
@@ -4490,9 +4474,9 @@ static DomDocument* load_lambda_document_doc(Url* script_url,
                 (strncmp(result_str->chars, "<html", 5) == 0 ||
                  (result_str->len >= 9 && strncmp(result_str->chars, "<!DOCTYPE", 9) == 0))) {
             log_info("[Lambda Script] Script returned HTML string, loading in-memory (%zu bytes)", (size_t)result_str->len);
-            DomDocument* doc = load_html_string_doc(result_str->chars, viewport_width, viewport_height);
+            DomDocument* doc = load_serialized(result_str->chars, true);
             release_runtime();
-                return doc;
+            return doc;
         }
     }
 

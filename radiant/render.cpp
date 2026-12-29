@@ -27,16 +27,6 @@ Element* rdt_picture_find_element_id(Element* root, const char* id,
     return nullptr;
 }
 
-static bool render_inline_trace_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        // Inline color traces run per fragment on real pages; make them opt-in
-        // so browser-style tests are not dominated by debug logging.
-        enabled = getenv("RADIANT_TRACE_RENDER") ? 1 : 0;
-    }
-    return enabled != 0;
-}
-
 /**
  * Reset canvas target and draw shapes to buffer.
  * This resets ThorVG's dirty region tracking to prevent black backgrounds
@@ -191,26 +181,20 @@ void render_inline_view(RasterRenderContext* rdcon, ViewSpan* view_span) {
                                           : RenderEffectGroup{};
     bool self_hidden = view_visibility_is_hidden(view_span);
 
-    // Render border/outline for inline elements.
-    // Background is rendered per-line-fragment in render_text_view so that
-    // wrapping inline elements (e.g. <code> spanning two lines) don't fill
-    // the entire bounding-box rectangle with background color. Borders are
-    // handled by the same text-fragment path so rounded inline decorations
-    // break at line boundaries instead of enclosing the aggregate span box.
-    if (!self_hidden && view_span->bound) {
-        BackgroundProp* saved_bg = view_span->boundary()->background;
-        BorderProp* saved_border = view_span->boundary()->border;
-        bool border_is_fragment_painted = saved_border &&
-            inline_span_has_direct_text_fragment(view_span);
-        view_span->bound->background = nullptr;
-        if (border_is_fragment_painted) {
-            view_span->bound->border = nullptr;
-        }
-        render_bound(rdcon, box);
-        view_span->bound->background = lam::own(saved_bg);
-        if (border_is_fragment_painted) {
-            view_span->bound->border = lam::own(saved_border);
-        }
+    // a wrapper can have no direct text at all. Mixed children share its line decoration.
+    if (!self_hidden && view_span->bound && render_inline_has_nested_box(view_span)) {
+        auto paint = [](RenderContext* context, ViewBlock* fragment, float, float) {
+            render_bound(static_cast<RasterRenderContext*>(context), fragment);
+        };
+        if (!render_inline_nested_boundary(rdcon, view_span, 0.0f, 0.0f, paint)) rdcon->paint_failed = true;
+    } else if (!self_hidden && view_span->bound) {
+        // text-only inlines paint backgrounds and borders at their text fragments.
+        BoundaryProp boundary = *view_span->boundary();
+        boundary.background = nullptr;
+        if (!view_inline_edge_style(view_span) ||
+            (boundary.border && inline_span_has_direct_text_fragment(view_span))) boundary.border = nullptr;
+        ViewBlock projected = view_with_boundary(box, &boundary);
+        render_bound(rdcon, &projected);
     }
 
     View* view = layout_paint_first_child(view_span);
@@ -219,17 +203,10 @@ void render_inline_view(RasterRenderContext* rdcon, ViewSpan* view_span) {
             setup_font(rdcon->ui_context, &rdcon->font, view_span->font);
         }
         if (view_span->in_line && view_span->inl()->has_color) {
-            if (render_inline_trace_enabled()) {
-            }
             rdcon->color = view_span->inl()->color;
-        } else {
-            if (render_inline_trace_enabled()) {
-            }
         }
         if (owns_stack) render_block_paint_children(rdcon, box);
         else render_children(rdcon, view);
-    }
-    else {
     }
     // Inline links use the same deferred CSS outline path as block controls.
     if (render_paint_phase_has_content(rdcon->paint_phase))

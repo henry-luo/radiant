@@ -349,7 +349,8 @@ TEST_F(RdtVideoTest, PausedNamedRoutePinsItsBusUntilExplicitUnbind) {
 }
 
 TEST_F(RdtVideoTest, NamedRouteReferenceExhaustionPreservesDefaultAndRecovers) {
-    ASSERT_TRUE(prepare_graph(.5f)); ASSERT_TRUE(open_and_wait_ready()); auto route = video_route(); AudioRouteRef refs[128] = {};
+    ASSERT_TRUE(prepare_graph(.5f)); ASSERT_TRUE(open_and_wait_ready()); auto route = video_route();
+    AudioRouteRef refs[AUDIO_ROUTE_REFERENCES] = {};
     for (auto& ref : refs) ASSERT_TRUE(audio_submix_bind_route(submix, &ref, 0, route));
     const char* error = nullptr; EXPECT_FALSE(rdt_video_audio_route(video, 0, route, &error));
     AudioProviderInfo info; ASSERT_TRUE(rdt_video_audio_routing(video, &info)); EXPECT_EQ(info.route, 0u);

@@ -731,6 +731,31 @@ TEST_F(AnimationSchedulerTest, CssTickReceivesUneasedIterationProgress) {
     EXPECT_FLOAT_EQ(g_last_tick_value, .25f);
 }
 
+TEST_F(AnimationSchedulerTest, ViewProgressCanLeaveAndReenterWithoutWallClockTicks) {
+    AnimationInstance* anim = animation_instance_create(scheduler);
+    anim->type = ANIM_CSS_ANIMATION;
+    anim->view_driven = true;
+    anim->iteration_count = 2;
+    anim->fill_mode = ANIM_FILL_NONE;
+    anim->direction = ANIM_DIR_ALTERNATE;
+    anim->tick = test_tick_fn;
+    anim->on_clear_sample = [](AnimationInstance*) { g_last_tick_value = -1; };
+    animation_scheduler_add(scheduler, anim);
+    auto scroll = [&](float progress) {
+        anim->view_progress = progress;
+        animation_scheduler_tick(scheduler, 0, nullptr, true, nullptr, false, true);
+    };
+    scroll(0.25f);
+    EXPECT_FLOAT_EQ(g_last_tick_value, 0.5f);
+    animation_scheduler_tick(scheduler, 60, nullptr);
+    EXPECT_FLOAT_EQ(g_last_tick_value, 0.5f);
+    scroll(1.1f);
+    EXPECT_FLOAT_EQ(g_last_tick_value, -1);
+    EXPECT_EQ(scheduler->count, 1);
+    scroll(0.625f);
+    EXPECT_FLOAT_EQ(g_last_tick_value, 0.75f);
+}
+
 TEST_F(AnimationSchedulerTest, MultipleAnimations) {
     static float values[3] = {-1, -1, -1};
     static auto tick0 = [](AnimationInstance* a, float t) { values[0] = t; };

@@ -1485,13 +1485,12 @@ static void paged_reserve(PagedFlowState* state, View* view, size_t index, float
 static int paged_flow_line_limit(PagedFlowState* state, const ViewBlock* block, bool widows) {
     // widows and orphans constrain text lines, not resolved flex/grid rows.
     if (block && (block->display.inner == CSS_VALUE_FLEX || block->display.inner == CSS_VALUE_GRID)) return 1;
-    const BlockProp* blk = block && block->blk ? block->block() : nullptr;
+    // computed page styles include inheritance that table workspace props omit.
     const ViewCssStyle* style = block && !block->is_synthetic()
         ? paged_source_style(state, const_cast<ViewBlock*>(block)) : nullptr;
-    // selected computed limits include inheritance that table workspace props omit.
-    int value = style ? (widows ? style->widows : style->orphans)
-        : blk ? (widows ? blk->rare().widows : blk->rare().orphans) : 0;
-    return value > 0 ? value : 2; // CSS Fragmentation 3 §4.4 initial value
+    LayoutFragmentLineLimits limits = style ? LayoutFragmentLineLimits(style->orphans, style->widows)
+                                             : LayoutFragmentLineLimits(block);
+    return widows ? limits.widows : limits.orphans;
 }
 
 // ----- footnotes and page floats: reservations on the fragmentainers (plan P5) -----
@@ -5286,12 +5285,28 @@ struct PagedRowMeasureItem {
     PagedRowMeasureItem* next;
 };
 struct PagedRowMeasure {
-    float width, top, height;
-    size_t first, ordinal;
     PagedFlowRow layout;
     PagedRowMeasureItem* items;
-    PagedRowMeasure* next;
+    size_t item_count;
+    float height() const { return layout.bottom - layout.top; }
 };
+
+// committed rows before first are immutable while fitting this lane. Their
+// consumed items distinguish a tail measurement from a whole-container probe.
+struct PagedRowProbe {
+    PagedFlowParagraph* lane;
+    float width;
+    size_t first, count;
+    PagedRowMeasure* rows;
+    PagedRowProbe* next;
+};
+
+static bool paged_apply_measured_item(LayoutContext* lycon, PagedRowMeasureItem* item, float offset) {
+    if (!radiant::layout_flow_result_apply(lycon, item->content, false)) return false;
+    layout_set_view_geometry(item->view, item->rect.x, item->rect.y + offset,
+        item->rect.width, item->rect.height);
+    return true;
+}
 
 static void paged_rows_probe_release(Pool* pool, PagedFlowParagraph* probe) {
     for (auto* lane = probe; lane; ) {
@@ -5302,9 +5317,16 @@ static void paged_rows_probe_release(Pool* pool, PagedFlowParagraph* probe) {
     }
 }
 
-// one normal layout per distinct destination width; completed source effects and other rows remain intact.
 static TypesetStatus paged_rows_measure(PagedFlowState* state, LayoutContext* lycon,
-        ViewBlock* block, float target, PagedRowMeasure** cache, PagedFlowParagraph* consumed = nullptr, size_t first = SIZE_MAX) {
+        PagedFlowParagraph* lane, float target, size_t first, PagedRowProbe** cache,
+        PagedRowProbe** selected) {
+    for (auto* entry = *cache; entry; entry = entry->next) {
+        if (entry->lane == lane && entry->first == first && fabsf(entry->width - target) <= kPagedFlowEpsilon) {
+            *selected = entry;
+            return TYPESET_OK;
+        }
+    }
+    ViewBlock* block = lane->block;
     if (++state->row_reflows > state->composition->options.max_nodes)
         return TYPESET_BUDGET_EXHAUSTED;
     ScratchScope scratch(&lycon->scratch);
@@ -5313,7 +5335,7 @@ static TypesetStatus paged_rows_measure(PagedFlowState* state, LayoutContext* ly
     auto* original = radiant::layout_flow_result_capture(lycon, block);
     if (!original) return TYPESET_UNPLACEABLE;
     state->row_probe = block; state->probe_rows = nullptr;
-    state->consumed_rows = consumed; state->consumed_count = first;
+    state->consumed_rows = first ? lane : nullptr; state->consumed_count = first;
     // this completed subtree already owns generated content; replay must not repeat its effects.
     bool prepared = lycon->generated_effects_prepared; lycon->generated_effects_prepared = true;
     paged_detached_layout(state, lycon, block, target + layout_axis_margin_start(block->bound, LAYOUT_AXIS_X) +
@@ -5322,15 +5344,22 @@ static TypesetStatus paged_rows_measure(PagedFlowState* state, LayoutContext* ly
     state->row_probe = nullptr; state->consumed_rows = nullptr; state->consumed_count = 0;
     PagedFlowParagraph* probe = state->probe_rows; state->probe_rows = nullptr;
     TypesetStatus status = state->status;
-    if (!probe && status == TYPESET_OK) status = TYPESET_UNPLACEABLE;
+    if (status == TYPESET_OK && (!probe || !probe->count)) status = TYPESET_UNPLACEABLE;
     Pool* pool = state->composition->pool;
-    for (size_t row = 0; probe && status == TYPESET_OK && row < probe->count; row++) {
-        auto* measured = (PagedRowMeasure*)pool_calloc(pool, sizeof(PagedRowMeasure));
-        if (!measured) { status = TYPESET_OUT_OF_MEMORY; break; }
-        *measured = {target, probe->rows[row].top, probe->rows[row].bottom - probe->rows[row].top,
-            first, row, probe->rows[row], nullptr, *cache};
+    PagedRowProbe* entry = nullptr;
+    if (status == TYPESET_OK) {
+        entry = (PagedRowProbe*)pool_calloc(pool, sizeof(PagedRowProbe));
+        if (entry) {
+            auto* rows = (PagedRowMeasure*)pool_calloc(pool, probe->count * sizeof(PagedRowMeasure));
+            *entry = {lane, target, first, rows ? probe->count : 0, rows, *cache};
+            *cache = entry;
+        }
+        if (!entry || !entry->rows) status = TYPESET_OUT_OF_MEMORY;
+    }
+    for (size_t row = 0; status == TYPESET_OK && row < entry->count; row++) {
+        auto* measured = &entry->rows[row];
+        measured->layout = probe->rows[row];
         measured->layout.materials = nullptr;
-        *cache = measured;
         for (auto* item = probe->rows[row].materials; item && status == TYPESET_OK; item = item->next) {
             ViewBlock* view = lam::view_as_block(item->view);
             if (!view || paged_rows_find(state, view)) { status = TYPESET_UNPLACEABLE; break; }
@@ -5339,46 +5368,41 @@ static TypesetStatus paged_rows_measure(PagedFlowState* state, LayoutContext* ly
             *result = {view, {view->x, view->y, view->width, view->height},
                 radiant::layout_flow_result_capture(lycon, view), measured->items};
             measured->items = result;
+            measured->item_count++;
             if (!result->content) status = TYPESET_OUT_OF_MEMORY;
         }
     }
     if (!radiant::layout_flow_result_apply(lycon, original, false)) status = TYPESET_OUT_OF_MEMORY;
     radiant::layout_flow_result_release(lycon->pool, original);
     paged_rows_probe_release(pool, probe);
+    if (status == TYPESET_OK) *selected = entry;
     return status;
 }
 
 // committed rows retain their journal indexes; only the remaining item set is repacked.
 static TypesetStatus paged_rows_repack(PagedFlowState* state, LayoutContext* lycon,
         PagedFlowParagraph* rows, size_t first, float target, BlockContext* owner, ViewBlock* root,
-        PagedRowMeasure** cache) {
-    TypesetStatus status = paged_rows_measure(state, lycon, rows->block, target, cache, rows, first);
+        PagedRowProbe** cache) {
+    PagedRowProbe* probe;
+    TypesetStatus status = paged_rows_measure(state, lycon, rows, target, first, cache, &probe);
     if (status != TYPESET_OK) return status;
-    size_t count = 0;
-    for (auto* entry = *cache; entry; entry = entry->next)
-        if (entry->first == first && fabsf(entry->width - target) <= kPagedFlowEpsilon) count++;
-    if (!count || count + first > state->composition->options.max_nodes) return TYPESET_BUDGET_EXHAUSTED;
-    ScratchScope scratch(&lycon->scratch);
-    auto** order = scratch.array_zero<PagedRowMeasure*>(count);
-    if (!order) return TYPESET_OUT_OF_MEMORY;
-    for (auto* entry = *cache; entry; entry = entry->next)
-        if (entry->first == first && fabsf(entry->width - target) <= kPagedFlowEpsilon) order[entry->ordinal] = entry;
+    size_t count = probe->count;
+    if (count + first > state->composition->options.max_nodes) return TYPESET_BUDGET_EXHAUSTED;
     Pool* pool = state->composition->pool;
     auto* replacement = (PagedFlowRow*)pool_calloc(pool, (first + count) * sizeof(PagedFlowRow));
     if (!replacement || !lam::pool_grow_array(pool, &rows->lines, &rows->capacity, first + count, 8)) return TYPESET_OUT_OF_MEMORY;
     float old_end = rows->lines[rows->count - 1].top + rows->lines[rows->count - 1].height;
-    float offset = rows->lines[first].top - order[0]->top;
+    float offset = rows->lines[first].top - probe->rows[0].layout.top;
     memcpy(replacement, rows->rows, first * sizeof(PagedFlowRow));
     for (size_t i = 0; i < count; i++) {
-        auto* measured = order[i]; PagedFlowRow& row = replacement[first + i];
+        auto* measured = &probe->rows[i]; PagedFlowRow& row = replacement[first + i];
         row = measured->layout; row.top += offset; row.bottom += offset; row.measure_width = target;
-        rows->lines[first + i] = {row.top, measured->height};
+        rows->lines[first + i] = {row.top, measured->height()};
         rows->lines[first + i].number = (int)(first + i); // INT_CAST_OK: bounded formatting row index.
         for (auto* item = measured->items; item; item = item->next) {
             auto* material = (PagedRowMaterial*)pool_alloc(pool, sizeof(PagedRowMaterial));
-            if (!material || !radiant::layout_flow_result_apply(lycon, item->content, false)) return TYPESET_OUT_OF_MEMORY;
+            if (!material || !paged_apply_measured_item(lycon, item, offset)) return TYPESET_OUT_OF_MEMORY;
             *material = {item->view, row.materials}; row.materials = material;
-            layout_set_view_geometry(item->view, item->rect.x, item->rect.y + offset, item->rect.width, item->rect.height);
         }
     }
     for (size_t i = first; i < rows->count; i++) {
@@ -5394,7 +5418,7 @@ static TypesetStatus paged_rows_repack(PagedFlowState* state, LayoutContext* lyc
 // remeasure the active row, or repack its uncommitted tail when the normal formatter changes membership.
 static TypesetStatus paged_rows_remeasure(PagedFlowState* state, LayoutContext* lycon,
         PagedFlowParagraph* rows, size_t row, size_t index, BlockContext* owner, ViewBlock* root,
-        PagedRowMeasure** cache) {
+        PagedRowProbe** cache) {
     ViewBlock* block = rows->block;
     if ((block->blk && block->block()->given_width >= 0.0f) ||
         paged_flow_width_chain(state, block) == PAGED_WIDTH_FIXED) return TYPESET_OK;
@@ -5404,44 +5428,42 @@ static TypesetStatus paged_rows_remeasure(PagedFlowState* state, LayoutContext* 
         paged_flow_width_chain(state, block) != PAGED_WIDTH_AUTO)
         return paged_flow_fail(state, TYPESET_UNPLACEABLE, block,
             "destination track reflow requires a horizontal stable row group");
-    bool present = false;
-    for (auto* entry = *cache; entry; entry = entry->next) present |= fabsf(entry->width - target) <= kPagedFlowEpsilon;
-    if (!present) {
-        TypesetStatus status = paged_rows_measure(state, lycon, block, target, cache);
-        if (status != TYPESET_OK) return paged_flow_fail(state, status, block,
-            "destination track reflow requires retained DOM-backed items without nested formatters");
-    }
+    PagedRowProbe* probe;
+    TypesetStatus status = paged_rows_measure(state, lycon, rows, target, 0, cache, &probe);
+    if (status != TYPESET_OK) return paged_flow_fail(state, status, block,
+        "destination track reflow requires retained DOM-backed items without nested formatters");
     size_t count = 0;
     for (auto* material = rows->rows[row].materials; material; material = material->next) count++;
     PagedRowMeasure* measured = nullptr;
-    for (auto* entry = *cache; entry; entry = entry->next) {
-        if (fabsf(entry->width - target) > kPagedFlowEpsilon) continue;
-        size_t matches = 0, members = 0;
-        for (auto* item = entry->items; item; item = item->next) {
-            members++;
-            for (auto* old = rows->rows[row].materials; old; old = old->next)
-                if (old->view == item->view) matches++;
+    for (size_t i = 0; i < probe->count; ++i) {
+        auto* candidate = &probe->rows[i];
+        if (candidate->item_count != count) continue;
+        size_t matches = 0;
+        for (auto* item = candidate->items; item; item = item->next) {
+            bool found = false;
+            for (auto* old = rows->rows[row].materials; old; old = old->next) {
+                if (old->view == item->view) { found = true; break; }
+            }
+            if (!found) break;
+            ++matches;
         }
-        if (matches == count && members == count) { measured = entry; break; }
+        if (matches == count) { measured = candidate; break; }
     }
     if (!measured) return paged_rows_repack(state, lycon, rows, row, target, owner, root, cache);
-    for (auto* item = measured->items; item; item = item->next) {
-        if (!radiant::layout_flow_result_apply(lycon, item->content, false)) return TYPESET_OUT_OF_MEMORY;
-        layout_set_view_geometry(item->view, item->rect.x,
-            item->rect.y + rows->lines[row].top - measured->top, item->rect.width, item->rect.height);
-    }
-    float delta = measured->height - rows->lines[row].height;
-    rows->lines[row].height = measured->height; rows->rows[row].measure_width = target;
+    float offset = rows->lines[row].top - measured->layout.top;
+    for (auto* item = measured->items; item; item = item->next)
+        if (!paged_apply_measured_item(lycon, item, offset)) return TYPESET_OUT_OF_MEMORY;
+    float delta = measured->height() - rows->lines[row].height;
+    rows->lines[row].height = measured->height(); rows->rows[row].measure_width = target;
     if (row + 1 < rows->count)
         paged_shift_flow(state, owner, rows, (int)(row + 1), nullptr, root, delta); // INT_CAST_OK: bounded formatting row index.
     else paged_rows_grow(state, owner, rows, root, delta);
     return TYPESET_OK;
 }
 
-static PagedRowMeasureItem* paged_rows_measured_item(PagedRowMeasure* cache, float target, ViewBlock* item) {
-    for (auto* entry = cache; entry; entry = entry->next) {
-        if (fabsf(entry->width - target) > kPagedFlowEpsilon) continue;
-        for (auto* material = entry->items; material; material = material->next)
+static PagedRowMeasureItem* paged_rows_measured_item(PagedRowProbe* probe, ViewBlock* item) {
+    for (size_t i = 0; i < probe->count; ++i) {
+        for (auto* material = probe->rows[i].items; material; material = material->next)
             if (material->view == item) return material;
     }
     return nullptr;
@@ -5476,7 +5498,7 @@ static TypesetStatus paged_item_slice_capture(PagedFlowState* state, ViewBlock* 
 }
 
 static TypesetStatus paged_rows_item_widths(PagedFlowState* state, LayoutContext* lycon,
-        PagedFlowParagraph* rows, ViewBlock* item, PagedRowMeasure** cache) {
+        PagedFlowParagraph* rows, ViewBlock* item, PagedRowProbe** cache) {
     size_t first = paged_fragmentainer_index(state, paged_flow_top(state, item));
     size_t last = paged_fragmentainer_index(state, paged_flow_top(state, item) + item->height - kPagedFlowEpsilon);
     bool variable = false;
@@ -5486,14 +5508,12 @@ static TypesetStatus paged_rows_item_widths(PagedFlowState* state, LayoutContext
     PagedReferenceSession* session = state->composition->references;
     for (size_t index = first; index <= last; index++) {
         float target = rows->block->width + state->fragmentainers[index].rect.width - rows->reference_width;
-        PagedRowMeasureItem* measured = paged_rows_measured_item(*cache, target, item);
-        if (!measured) {
-            TypesetStatus status = paged_rows_measure(state, lycon, rows->block, target, cache);
-            if (status != TYPESET_OK) return status;
-            measured = paged_rows_measured_item(*cache, target, item);
-        }
+        PagedRowProbe* probe;
+        TypesetStatus status = paged_rows_measure(state, lycon, rows, target, 0, cache, &probe);
+        if (status != TYPESET_OK) return status;
+        PagedRowMeasureItem* measured = paged_rows_measured_item(probe, item);
         if (!measured) return TYPESET_UNPLACEABLE;
-        TypesetStatus status = paged_item_slice_capture(state, item, item, measured, index,
+        status = paged_item_slice_capture(state, item, item, measured, index,
             view_geometry_ancestor_offset(rows->block, nullptr, true).x);
         if (status != TYPESET_OK) return status;
         for (auto* paragraph = state->finished_runs; paragraph; paragraph = paragraph->next) {
@@ -5520,7 +5540,7 @@ static TypesetStatus paged_rows_item_widths(PagedFlowState* state, LayoutContext
 
 // each item's ordinary content fits independently, then the row takes the largest growth.
 static TypesetStatus paged_rows_split(PagedFlowState* state, LayoutContext* lycon, PagedFlowParagraph* rows,
-        size_t row, BlockContext* owner, ViewBlock* root, PagedRowMeasure** cache) {
+        size_t row, BlockContext* owner, ViewBlock* root, PagedRowProbe** cache) {
     size_t index = paged_fragmentainer_index(state, paged_flow_top(state, rows->block) + rows->lines[row].top);
     float before, after; paged_reserve(state, rows->block, index, &before, &after);
     if (rows->lines[row].height <= state->fragmentainers[index].rect.height - before - after + kPagedFlowEpsilon)
@@ -5546,7 +5566,7 @@ static TypesetStatus paged_rows_split(PagedFlowState* state, LayoutContext* lyco
 }
 
 static TypesetStatus paged_rows_fit_lane(PagedFlowState* state, LayoutContext* lycon,
-        PagedFlowParagraph* rows, BlockContext* owner, ViewBlock* root, PagedRowMeasure** cache) {
+        PagedFlowParagraph* rows, BlockContext* owner, ViewBlock* root, PagedRowProbe** cache) {
     for (size_t i = 0; i < rows->count; i++) {
         if (i) {
             const PagedFlowLine& previous = rows->lines[i - 1];
@@ -5582,17 +5602,21 @@ static TypesetStatus paged_rows_fit_lane(PagedFlowState* state, LayoutContext* l
 
 static TypesetStatus paged_rows_fit(PagedFlowState* state, LayoutContext* lycon,
         PagedFlowParagraph* rows, BlockContext* owner, ViewBlock* root) {
-    PagedRowMeasure* cache = nullptr;
+    PagedRowProbe* cache = nullptr;
     TypesetStatus status = TYPESET_OK;
     for (auto* lane = rows; lane && status == TYPESET_OK; lane = lane->parallel)
         status = paged_rows_fit_lane(state, lycon, lane, owner, root, &cache);
     while (cache) {
         auto* next = cache->next;
-        while (cache->items) {
-            auto* item = cache->items; cache->items = item->next;
-            radiant::layout_flow_result_release(lycon->pool, item->content);
-            pool_free(state->composition->pool, item);
+        for (size_t i = 0; i < cache->count; ++i) {
+            for (auto* item = cache->rows[i].items; item; ) {
+                auto* following = item->next;
+                radiant::layout_flow_result_release(lycon->pool, item->content);
+                pool_free(state->composition->pool, item);
+                item = following;
+            }
         }
+        if (cache->rows) pool_free(state->composition->pool, cache->rows);
         pool_free(state->composition->pool, cache); cache = next;
     }
     return status;
@@ -5808,9 +5832,17 @@ bool paged_flow_pass_settle(LayoutContext* lycon) {
 
 // ----- publication: slicing the flow into the edition -----
 
+struct PagedMaskSlice {
+    size_t index;
+    LayoutViewNode* node;
+    Rect area;
+    PagedMaskSlice* next;
+};
+
 struct PagedParentMap {       // the enclosing box's fragments per fragmentainer
     size_t first, count;
     LayoutViewNode** nodes;
+    PagedMaskSlice* lines;
 };
 
 static PaintList* paged_publish_paint(PagedFlowState* state) {
@@ -5860,7 +5892,22 @@ static TypesetStatus paged_publish_box_paint(PagedFlowState* state, LayoutViewNo
     return status;
 }
 
-static LayoutViewNode* paged_publish_parent(PagedFlowState* state, const PagedParentMap* parents, size_t index) {
+static LayoutViewNode* paged_publish_parent(PagedFlowState* state, const PagedParentMap* parents, size_t index,
+        const RdtLogicalRect* child = nullptr) {
+    // descendants of a masked inline must paint inside the line fragment that owns their ink.
+    if (parents && parents->lines) {
+        LayoutViewNode* best = nullptr;
+        float distance = FLT_MAX;
+        for (PagedMaskSlice* line = parents->lines; line; line = line->next) {
+            if (line->index != index) continue;
+            const RdtLogicalRect& rect = line->node->rect;
+            float delta = !child ? 0.0f : state->vertical_root
+                ? (rect.x - child->x) + (rect.width - child->width) * 0.5f
+                : (rect.y - child->y) + (rect.height - child->height) * 0.5f;
+            if (fabsf(delta) < distance) { best = line->node; distance = fabsf(delta); }
+        }
+        if (best) return best;
+    }
     if (parents && index >= parents->first && index < parents->first + parents->count && parents->nodes[index - parents->first])
         return parents->nodes[index - parents->first];
     const PagedFragmentainer& fragmentainer = state->fragmentainers[index];
@@ -6164,7 +6211,7 @@ static TypesetStatus paged_publish_text(PagedFlowState* state, ViewText* text, f
         int start, length;
         // line-end suppression changes paint, while the fragment still owns those source bytes.
         text_rect_source_range(rect, &start, &length);
-        LayoutViewNode* node = paged_publish_append(state, paged_publish_parent(state, parents, index), text,
+        LayoutViewNode* node = paged_publish_append(state, paged_publish_parent(state, parents, index, &local), text,
             local, (size_t)start, (size_t)(length > 0 ? length : 0));
         if (!node) return TYPESET_OUT_OF_MEMORY;
         TypesetStatus status = paged_publish_glyph_run(state, node, text, rect, font, color,
@@ -6268,6 +6315,46 @@ static TypesetStatus paged_publish_marker(PagedFlowState* state, ViewSpan* marke
 static TypesetStatus paged_publish_block(PagedFlowState* state, ViewBlock* block, float origin_x, float origin_y,
         const PagedParentMap* parents, bool root);
 
+static SecondaryViewVisitor paged_native_visitor(PaintList* paint, bool pdf = false);
+static bool paged_visit_node(LayoutViewNode* node, const SecondaryViewVisitor* visitor);
+
+static TypesetStatus paged_publish_mask(PagedFlowState* state, ViewBlock* source,
+        LayoutViewNode* node, Rect area, size_t index) {
+    if (!node || node->rect.width <= 0 || node->rect.height <= 0) return TYPESET_OK;
+    PagedPaintResources resources(state);
+    PaintEffectGroup group = {};
+    group.bounds = {node->rect.x, node->rect.y, node->rect.x + node->rect.width, node->rect.y + node->rect.height};
+    group.opacity = source->in_line && source->inl()->opacity >= 0 ? source->inl()->opacity : 1.0f;
+    group.mask = render_prepare_css_mask(resources.ui, source, area, rdt_matrix_identity(), true);
+    // D5.5.1: the live gradient, URL handles and style belong to the layout workspace.
+    // flatten after all descendants publish, while the edition can still borrow that workspace.
+    PaintList capture;
+    paint_begin_effect_group(&capture, &group);
+    SecondaryViewVisitor visitor = paged_native_visitor(&capture);
+    LayoutViewNode local = *node;
+    local.paint_transform = nullptr;
+    if (!paged_visit_node(&local, &visitor)) return TYPESET_OUT_OF_MEMORY;
+    paint_end_effect_group(&capture);
+    const ViewPageBox* page = state->fragmentainers[index].page;
+    const RdtLogicalRect& viewport = page ? page->node.rect : state->tree->model->root->rect;
+    PaintList* retained = paged_publish_paint(state);
+    if (!retained) return TYPESET_OUT_OF_MEMORY;
+    ImageSurface* image = nullptr;
+    Rect placement = {};
+    if (!render_paint_snapshot(&capture, group.bounds, viewport.width, viewport.height,
+            state->tree->model->environment.device_scale, &image, &placement))
+        return paged_flow_fail(state, TYPESET_UNPLACEABLE, source, "cannot capture a masked fragment");
+    if (image) {
+        paint_draw_image_resource(retained, image, placement.x, placement.y, placement.width,
+            placement.height, 255, nullptr, image_surface_destroy);
+        if (retained->empty()) return TYPESET_OUT_OF_MEMORY;
+    }
+    node->paint_before = lam::up((const PaintList*)retained);
+    node->paint_before_pdf = nullptr;
+    node->flattened_paint = true;
+    return TYPESET_OK;
+}
+
 struct PagedInlinePaint {
     PagedFlowState* state;
     ViewSpan* span;
@@ -6275,6 +6362,7 @@ struct PagedInlinePaint {
     const PagedParentMap* parents;
     TypesetStatus status;
     bool paint;
+    PagedMaskSlice* lines;
 };
 
 static bool paged_publish_inline_fragment(void* context, RdtLogicalRect rect, bool first, bool last, float offset, float extent) {
@@ -6288,18 +6376,21 @@ static bool paged_publish_inline_fragment(void* context, RdtLogicalRect rect, bo
     PagedFormatSlice* format = paged_format_slice(state, paged_flow_parent_block(input->span), index);
     rect.x += translation.x + input->x + (format ? format->x_delta : 0.0f);
     rect.y += translation.y + input->y;
-    LayoutViewNode* node = paged_publish_append(state, paged_publish_parent(state, input->parents, index), input->span, rect);
+    LayoutViewNode* node = paged_publish_append(state, paged_publish_parent(state, input->parents, index, &rect), input->span, rect);
     if (!node) { input->status = TYPESET_OUT_OF_MEMORY; return false; }
     node->first_fragment = first; node->last_fragment = last; node->paint_box = input->paint;
     if (!input->paint) return true;
     BoundaryProp boundary = *input->span->boundary();
-    BorderProp border = boundary.border ? *boundary.border : BorderProp{};
-    bool clone = input->span->blk && input->span->block()->rare().box_decoration_break == CSS_VALUE_CLONE;
-    if (!first && !clone) { boundary.padding.left = 0.0f; border.width.left = 0.0f; }
-    if (!last && !clone) { boundary.padding.right = 0.0f; border.width.right = 0.0f; }
-    if (boundary.border) boundary.border = lam::own(&border);
+    BorderProp border = {};
+    bool clone = layout_fragment_edges(input->span, first, last, &boundary, &border);
     Rect clip = {rect.x, rect.y, rect.width, rect.height};
     Rect complete = clone ? clip : Rect{rect.x - offset, rect.y, extent, rect.height};
+    if (boundary.mask && boundary.mask->active()) {
+        auto* line = (PagedMaskSlice*)pool_alloc(state->composition->pool, sizeof(PagedMaskSlice));
+        if (!line) { input->status = TYPESET_OUT_OF_MEMORY; return false; }
+        *line = {index, node, complete, input->lines};
+        input->lines = line;
+    }
     input->status = paged_publish_box_paint(state, node, lam::unsafe_view_block_api_span(input->span),
         &boundary, complete, clone ? nullptr : &clip);
     return input->status == TYPESET_OK;
@@ -6374,7 +6465,12 @@ static TypesetStatus paged_publish_children(PagedFlowState* state, ViewElement* 
             if (span->bound) publish(true);
             // empty inlines retain insertion positions independently of any zero-width decoration paint.
             if (status == TYPESET_OK && span->width == 0.0f && layout_span_children_have_no_line_content(span)) publish(false);
-            if (status == TYPESET_OK) status = paged_publish_children(state, lam::view_require_element(child), origin_x, origin_y, parents);
+            PagedParentMap scope = parents ? *parents : PagedParentMap{};
+            if (input.lines) scope.lines = input.lines;
+            if (status == TYPESET_OK) status = paged_publish_children(state, span, origin_x, origin_y, &scope);
+            for (PagedMaskSlice* line = input.lines; line && status == TYPESET_OK; line = line->next)
+                status = paged_publish_mask(state, lam::unsafe_view_block_api_span(span),
+                    line->node, line->area, line->index);
             if (target) state->open_target_count--;
         }
         if (status != TYPESET_OK) return status;
@@ -6756,8 +6852,6 @@ static TypesetStatus paged_publish_box(PagedFlowState* state, ViewBlock* block, 
     TypesetStatus status = TYPESET_OK;
     for (size_t index = first; status == TYPESET_OK && index <= last; index++) {
         const PagedFragmentainer& fragmentainer = state->fragmentainers[index];
-        LayoutViewNode* parent = root ? (fragmentainer.page ? &fragmentainer.page->node : state->tree->model->root.get())
-            : paged_publish_parent(state, parents, index);
         paged_publish_slice(state, block, index, last, top, bottom, record, ends, &slice_top, &slice_bottom);
         // the root and body hold the runs (plan §4.2): each fragment takes its run's width
         float width = state->vertical_root ? block->height : block->width;
@@ -6776,6 +6870,8 @@ static TypesetStatus paged_publish_box(PagedFlowState* state, ViewBlock* block, 
         float page_left = left + (format ? format->x_delta : 0.0f);
         if (format) width = format->width;
         RdtLogicalRect rect = paged_publish_rect(state, fragmentainer, page_left, slice_top, width, slice_bottom);
+        LayoutViewNode* parent = root ? (fragmentainer.page ? &fragmentainer.page->node : state->tree->model->root.get())
+            : paged_publish_parent(state, parents, index, &rect);
         if (!root) paged_publish_parent_window(state, block, parent, index, first, last, &rect);
         if (block->view_type == RDT_VIEW_TABLE_CELL) {
             status = paged_publish_cell_layers(state, parent, rect, block);
@@ -6859,6 +6955,20 @@ static TypesetStatus paged_publish_box(PagedFlowState* state, ViewBlock* block, 
     if (status == TYPESET_OK && block->view_type == RDT_VIEW_TABLE_ROW)
         status = paged_publish_missing_cells(state, block, mine);
     if (table && status == TYPESET_OK) status = paged_publish_children(state, block, physical_left, physical_top, &mine, PAGED_CHILD_AFTER);
+    if (block->bound && block->boundary()->mask && block->boundary()->mask->active()) {
+        bool clone = block->blk && block->block()->rare().box_decoration_break == CSS_VALUE_CLONE;
+        for (size_t index = first; index <= last && status == TYPESET_OK; index++) {
+            LayoutViewNode* node = mine.nodes[index - first];
+            const RdtLogicalRect& r = node->rect;
+            Rect area = {r.x, r.y, r.width, r.height};
+            if (!clone && first != last) {
+                RdtLogicalPoint delta = paged_publish_translation(state, state->fragmentainers[index]);
+                if (state->vertical_root) { area.x = delta.x + physical_left; area.width = block->width; }
+                else { area.y = delta.y + physical_top; area.height = block->height; }
+            }
+            status = paged_publish_mask(state, block, node, area, index);
+        }
+    }
     state->publish_grid = saved_grid;
     if (grid_nodes.nodes) pool_free(pool, grid_nodes.nodes);
     pool_free(pool, mine.nodes);
@@ -8208,7 +8318,7 @@ static bool paged_native_fragment(void* context, const LayoutViewNode* node, boo
     }
     return true;
 }
-static SecondaryViewVisitor paged_native_visitor(PaintList* paint, bool pdf = false) {
+static SecondaryViewVisitor paged_native_visitor(PaintList* paint, bool pdf) {
     return {paint, paged_native_fragment, paged_native_boundary, paged_native_fill, paged_native_clip,
         paged_native_glyph, paged_native_image, paged_native_paint, pdf};
 }
@@ -8221,6 +8331,10 @@ static bool paged_visit_node(LayoutViewNode* node, const SecondaryViewVisitor* v
     if (node->table_range && node->table_range->missing) return true;
     if (visitor->fragment && !visitor->fragment(visitor->context, node, true)) return false;
     const PaintList* before = visitor->pdf && node->paint_before_pdf ? node->paint_before_pdf.get() : node->paint_before.get();
+    if (node->flattened_paint) {
+        if (!visitor->paint || !visitor->paint(visitor->context, before)) return false;
+        return !visitor->fragment || visitor->fragment(visitor->context, node, false);
+    }
     if (!node->hidden && before) {
         if (!visitor->paint || !visitor->paint(visitor->context, before)) return false;
     } else if (!node->hidden && node->paint_box && node->computed_boundary) {

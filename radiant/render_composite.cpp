@@ -256,13 +256,31 @@ static void prepare_mask_gradient(MaskLayerSampling* sample, const BackgroundLay
     if (sample->solid_gradient) sample->solid_alpha = mask_color_alpha(first.c, sample->options->luminance, false);
 }
 
-static MaskLayerSampling prepare_mask_layer(const CssMaskPaint& mask, int index, RdtGradientStop* stops) {
+static MaskLayerSampling prepare_mask_layer(const CssMaskPaint& mask, int index, RdtGradientStop* stops,
+        const MaskFragment* source_fragment) {
     MaskLayerSampling sample = {};
     const BackgroundLayer& layer = mask.style->image(index);
     const MaskLayerOptions& options = mask.style->options(index);
     sample.options = lam::up(&options);
+    const ImageSurface* viewport = source_fragment && source_fragment->viewports
+        ? source_fragment->viewports[index].get() : options.svg_viewport.get();
+    if (options.svg_mask) {
+        const Rect& box = mask.border_box;
+        const ImageSurface* coverage = viewport;
+        if (!coverage || !coverage->pixels) return sample;
+        sample.image = coverage;
+        sample.width = coverage->width;
+        sample.height = coverage->height;
+        sample.clip = box;
+        sample.tiles.origin_x = box.x;
+        sample.tiles.origin_y = box.y;
+        sample.tiles.tile_w = box.width;
+        sample.tiles.tile_h = box.height;
+        sample.tiles.repeat_x = sample.tiles.repeat_y = CSS_VALUE_NO_REPEAT;
+        return sample;
+    }
     const ImageSurface* source = image_surface_lookup(options.prepared_image);
-    const ImageSurface* image = source && source->format == IMAGE_FORMAT_SVG ? options.svg_viewport.get() : source;
+    const ImageSurface* image = source && source->format == IMAGE_FORMAT_SVG ? viewport : source;
     if (image && image->pixels) {
         sample.width = image->decoded_width > 0 ? image->decoded_width : image->width;
         sample.height = image->decoded_height > 0 ? image->decoded_height : image->height;
@@ -314,7 +332,7 @@ static float mask_layer_alpha(const MaskLayerSampling& sample, float x, float y)
     float u = mask_tile_coordinate(x, tiles.origin_x, tiles.tile_w, tiles.space_gap_x, tiles.repeat_x, tiles.end_col);
     float v = mask_tile_coordinate(y, tiles.origin_y, tiles.tile_h, tiles.space_gap_y, tiles.repeat_y, tiles.end_row);
     if (u < 0.0f || v < 0.0f) return 0.0f;
-    bool luminance = sample.options->luminance;
+    bool luminance = sample.options->luminance && !sample.options->svg_mask;
     if (sample.image) {
         // convert a straight source before filtering so luminance includes alpha exactly once.
         uint32_t pixel = render_pixel_sample_bilinear((const uint8_t*)sample.image->pixels,
@@ -330,8 +348,24 @@ static float mask_layer_alpha(const MaskLayerSampling& sample, float x, float y)
     return mask_color_alpha(color.c, luminance, false);
 }
 
-static float composite_mask_alpha(const CssMaskPaint& mask, const MaskLayerSampling* layers, float x, float y) {
+static float composite_mask_alpha(const CssMaskPaint& mask, const MaskLayerSampling* layers, float x, float y,
+        size_t& current) {
     if (!layers || !rdt_matrix_project_point(&mask.inverse, x, y, &x, &y)) return 0.0f;
+    if (mask.fragmented) {
+        const MaskProp& style = *mask.style;
+        // scanlines usually stay in one line box. Test the last hit first, including after transforms.
+        size_t count = style.fragment_count;
+        size_t i = 0;
+        for (; i < count; i++) {
+            size_t index = (current + i) % count;
+            const Rect& clip = style.fragments[index].clip;
+            if (x < clip.x || x >= clip.x + clip.width || y < clip.y || y >= clip.y + clip.height) continue;
+            current = index;
+            layers += current * style.image_count;
+            break;
+        }
+        if (i == count) return 0.0f;
+    }
     int bottom = mask.style->image_count - 1;
     float alpha = mask_layer_alpha(layers[bottom], x, y);
     // the last layer has no destination. Each layer above it sees the isolated result so far.
@@ -367,17 +401,27 @@ void render_composite_apply_region(ImageSurface* surface, const uint32_t* backdr
             int count = mask_gradient_source(style.image(index)).count;
             valid = count >= 0 && math_checked_add(total, (size_t)count, &total);
         }
+        size_t fragments = mask->fragmented ? style.fragment_count : 1;
+        size_t layer_count = 0;
+        valid = valid && math_checked_mul(total, fragments, &total) &&
+            math_checked_mul((size_t)style.image_count, fragments, &layer_count);
         if (valid && total) stops = lam::temp_array<RdtGradientStop>(total, MEM_CAT_RENDER);
-        if (valid) layers = lam::temp_array<MaskLayerSampling>((size_t)style.image_count, MEM_CAT_RENDER);
+        if (valid) layers = lam::temp_array<MaskLayerSampling>(layer_count, MEM_CAT_RENDER);
         if (layers) {
             size_t start = 0;
-            for (int index = 0; index < style.image_count; ++index) {
-                int count = mask_gradient_source(style.image(index)).count;
-                layers.get()[index] = prepare_mask_layer(*mask, index, stops && count ? stops.get() + start : nullptr);
-                start += (size_t)count;
+            for (size_t f = 0; f < fragments; f++) {
+                const MaskFragment* fragment = mask->fragmented ? &style.fragments[f] : nullptr;
+                for (int index = 0; index < style.image_count; ++index) {
+                    int count = mask_gradient_source(style.image(index)).count;
+                    layers.get()[f * style.image_count + index] = prepare_mask_layer(
+                        fragment ? fragment->paint : *mask, index, stops && count ? stops.get() + start : nullptr,
+                        fragment ? &style.fragments[fragment->source] : nullptr);
+                    start += (size_t)count;
+                }
             }
         }
     }
+    size_t current_fragment = 0;
     uint32_t* pixels = (uint32_t*)surface->pixels;
     int pitch = surface->pitch / 4;
     for (int row = 0; row < height; row++) {
@@ -396,7 +440,7 @@ void render_composite_apply_region(ImageSurface* surface, const uint32_t* backdr
             if (masked) {
                 float x = x0 + col + offset_x + 0.5f;
                 float y = y0 + row + offset_y + 0.5f;
-                coverage = clamp_byte_round(opacity * composite_mask_alpha(*mask, layers.get(), x, y));
+                coverage = clamp_byte_round(opacity * composite_mask_alpha(*mask, layers.get(), x, y, current_fragment));
             }
             if (mode == RENDER_COMPOSITE_REGION_BLEND) {
                 // blend functions use straight channels; native opacity groups retain premultiplied pixels.

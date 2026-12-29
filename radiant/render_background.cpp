@@ -1,9 +1,9 @@
 #include "render.hpp"
+#include "layout.hpp"
 #include "render_metrics.hpp"
 #include "tagged.hpp"
 #include "glyph_sampling.hpp"
 #include "view.hpp"
-#include "layout_table.hpp"
 #include "render_effect_raster_fallback.hpp"
 #include "lib/log.h"
 #include "lib/memtrack.h"
@@ -103,11 +103,6 @@ static void background_source_rects(UiContext* ui, ViewBlock* view, BackgroundGe
 
 }
 
-void render_background_layer_rects(UiContext* ui, ViewBlock* view, BackgroundGeometry* bg,
-        Rect rect, float s, Rect* position_rect, Rect* paint_rect) {
-    background_source_rects(ui, view, bg, rect, rect, s, position_rect, paint_rect);
-}
-
 typedef bool (*BackgroundSourceVisitor)(void*, ViewBlock*, Rect, Rect);
 
 static bool background_sources(ViewBlock* view, Rect rect,
@@ -133,8 +128,7 @@ static bool background_sources(ViewBlock* view, Rect rect,
         ViewTableCell* cell = static_cast<ViewTableCell*>(view);
         if (table && cell->td) {
             ViewBlock* sources[] = {
-                layout_table_find_column_source(table, cell->td->col_index, true),
-                layout_table_find_column_source(table, cell->td->col_index, false), group, row
+                cell->td->column_group, cell->td->column, group, row
             };
             RdtLogicalPoint cell_origin = view_geometry_ancestor_offset(view, table);
             // CSS Tables 3 §5.3.2: each source keeps its image basis, while the cell owns coverage.
@@ -2038,16 +2032,7 @@ bool render_paint_boundary_box(PaintList* paint, UiContext* ui, ViewBlock* view,
         constrain_corner_radii(&border.radius, rect.width, rect.height);
     }
     bool image = render_paint_boundary_layers(paint, ui, &box, rect, target, true, background_area);
-    if (!image && boundary.border) {
-        bool rounded = radiant_corner_has_radius(&border.radius);
-        if (!rounded || !render_paint_boundary_emit_solid_border(paint, &border, rect)) {
-            RdtPath* clip = rounded ? render_path_create_rounded_rect(rect, &border.radius) : nullptr;
-            if (clip) { paint_push_clip(paint, clip, nullptr); rdt_path_free(clip); }
-            for (size_t side = 0; side < 4; side++)
-                if (!render_paint_boundary_emit_border_side(paint, &border, rect, side)) return false;
-            if (clip) paint_pop_clip(paint);
-        }
-    }
+    if (!image && !render_paint_boundary_emit_sides(paint, boundary.border, rect)) return false;
     const OutlineProp* outline = boundary.outline;
     if (outline && outline->width > 0.0f && outline->color.a) {
         BorderProp ring = {};
@@ -2264,6 +2249,47 @@ static bool background_has_text_clip(const DomElement* parent) {
     return false;
 }
 
+bool render_inline_has_nested_box(DomElement* span) {
+    for (View* child = layout_paint_first_child(span); child; child = layout_paint_next(child)) {
+        if (!child->is_element() || child->view_type == RDT_VIEW_NONE || layout_view_is_out_of_flow(child)) continue;
+        if (child->view_type == RDT_VIEW_INLINE || layout_intrinsic_element_is_atomic_inline(child->as_element()))
+            return true;
+    }
+    return false;
+}
+
+bool render_inline_nested_boundary(RenderContext* context, ViewSpan* span, float origin_x, float origin_y,
+                                   RenderBoundFn paint) {
+    if (!paint || !render_paint_phase_has_boundary(context->paint_phase, span)) return true;
+    const BoundaryProp* source = view_inline_edge_style(span);
+    if (!source) return true;
+    // CSS 2.2 E.2 paints the containing inline before its children, once per line.
+    BoundaryProp boundary = *source;
+    if (background_has_text_clip(span)) boundary.background = nullptr;
+    boundary.outline = nullptr;
+    if (!boundary.background && !boundary.border && !boundary.box_shadow) return true;
+    struct InlineBoundary {
+        RenderContext* context;
+        ViewSpan* span;
+        const BoundaryProp* boundary;
+        float origin_x, origin_y;
+        RenderBoundFn emit;
+    };
+    InlineBoundary owner = {context, span, &boundary, origin_x, origin_y, paint};
+    auto emit_line = [](void* data, RdtLogicalRect rect, bool first, bool last, float, float) {
+        auto* owner = static_cast<InlineBoundary*>(data);
+        BoundaryProp edges = *owner->boundary;
+        BorderProp border = {};
+        layout_fragment_edges(owner->span, first, last, &edges, &border);
+        ViewBlock view = view_with_boundary(lam::unsafe_view_block_api_span(owner->span), &edges);
+        view.x = rect.x; view.y = rect.y;
+        view.width = rect.width; view.height = rect.height;
+        owner->emit(owner->context, &view, owner->origin_x + rect.x, owner->origin_y + rect.y);
+        return true;
+    };
+    return layout_inline_visit_fragments(span, emit_line, &owner, true);
+}
+
 Rect render_text_background_border_box(const DomElement* parent, float block_x,
         float block_y, float scale) {
     // inline positions already use their containing block, rather than the enclosing inline.
@@ -2315,7 +2341,9 @@ bool render_paint_text_background(PaintList* paint, UiContext* ui, DomElement* p
 }
 
 Rect render_text_inline_padding_box(const DomElement* parent, const TextRect* text_rect, float x, float y, float scale) {
-    const float* padding = parent->boundary()->padding.values;
+    const BoundaryProp* edges = view_inline_edge_style(parent);
+    if (!edges) return {x, y, text_rect->width * scale, text_rect->height * scale};
+    const float* padding = edges->padding.values;
     float top = padding[CSS_BOX_SIDE_TOP] * scale, right = padding[CSS_BOX_SIDE_RIGHT] * scale;
     float bottom = padding[CSS_BOX_SIDE_BOTTOM] * scale, left = padding[CSS_BOX_SIDE_LEFT] * scale;
     return {x - left, y - top, text_rect->width * scale + left + right, text_rect->height * scale + top + bottom};
@@ -2327,23 +2355,28 @@ Rect render_text_inline_border_box(Rect padding_box, const BorderProp* border, f
         padding_box.height + (border->width.top + border->width.bottom) * scale};
 }
 
-// SVG/PDF counterpart of the raster painter's per-fragment inline background and border. The
-// generic walker never records a span's own boundary, so an inline pill (a highlighted word)
-// vanished from vector exports. A text-clipped background is masked with the glyphs instead.
+// text-only inline decorations follow the same fragments as the raster painter.
+// nested boxes already painted their common boundary before visiting children.
 bool render_paint_text_inline_box(PaintList* paint, UiContext* ui, DomElement* parent,
         const TextRect* text_rect, float x, float y) {
     if (!paint || !text_rect || !parent || parent->view_type != RDT_VIEW_INLINE || !parent->bound) return true;
     const BoundaryProp* source = parent->boundary();
     bool background = source->background && !background_has_text_clip(parent);
-    if (!background && !source->border) return true;
+    const BorderProp* used_border = view_inline_border(parent);
+    if (!background && !used_border) return true;
+    if (render_inline_has_nested_box(parent)) return true;
     BoundaryProp local = *source;
     // shadows and outlines belong to the element's own pass, not to its text fragments
     local.box_shadow = nullptr; local.outline = nullptr;
     if (!background) local.background = nullptr;
     BorderProp border = {};
     Rect box = render_text_inline_padding_box(parent, text_rect, x, y, 1.0f);
-    if (source->border) {
-        border = *source->border; local.border = lam::own(&border);
+    if (!view_inline_edge_style(parent)) {
+        local.padding = {};
+        local.border = nullptr;
+    }
+    if (used_border) {
+        border = *used_border; local.border = lam::own(&border);
         box = render_text_inline_border_box(box, &border, 1.0f);
     }
     if (box.width <= 0.0f || box.height <= 0.0f) return true;

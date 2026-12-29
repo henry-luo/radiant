@@ -13,6 +13,7 @@
 #include "gl_core.hpp"
 #ifdef __APPLE__
 #include "platform_present_mac.hpp"
+#include <pthread.h>
 #endif
 #include "lib/log.h"
 #include <math.h>
@@ -74,7 +75,17 @@ struct GlfwApplicationRuntime {
     }
 };
 
+bool radiant_platform_is_window_thread() {
+#ifdef __APPLE__
+    // Cocoa requires the main thread even for invisible GLFW windows.
+    return pthread_main_np() != 0;
+#else
+    return true;
+#endif
+}
+
 bool radiant_platform_init(bool hidden_host) {
+    if (!radiant_platform_is_window_thread()) return false;
     // Cocoa's application launch is process-wide; a host must not retire its
     // delegate and make a later host wait for that one-time notification again.
     static GlfwApplicationRuntime application;
