@@ -558,6 +558,10 @@ struct Scene3dAssetBatch {
     Scene3dAssetBatch *next, **previous;
 };
 enum Scene3dPoseBinding { SCENE_POSE_NONE, SCENE_POSE_SKIN, SCENE_POSE_ENVIRONMENT, SCENE_POSE_SERVICES };
+static bool scene3d_can_reuse_world(Scene3dPoseBinding binding) {
+    // the environment capture keys its own lights and draw matrices after pose sampling.
+    return binding == SCENE_POSE_NONE || binding == SCENE_POSE_ENVIRONMENT;
+}
 struct Scene3dProjection {
     Pool* pool;
     uint64_t pose_version;
@@ -1832,11 +1836,10 @@ static bool scene3d_collect_definitions(Scene3dBuild* build, DomElement* node, u
             (scene3d_audio_tag(node) && node->parent != build->root) || scene3d_present(node, "physics") ||
             scene3d_present(node, "physics-body"))
             pose_binding = SCENE_POSE_SERVICES;
-        else if (scene3d_tag(node, "environment"))
-            pose_binding = SCENE_POSE_ENVIRONMENT;
-        else if (pose_binding == SCENE_POSE_NONE &&
-                 (scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone")))
+        else if (scene3d_tag(node, "skeleton") || scene3d_tag(node, "bone"))
             pose_binding = SCENE_POSE_SKIN;
+        else if (pose_binding == SCENE_POSE_NONE && scene3d_tag(node, "environment"))
+            pose_binding = SCENE_POSE_ENVIRONMENT;
     }
     if (!scene3d_read_definition_id(build->entry, node, d->id))
         return false;
@@ -6214,7 +6217,7 @@ static bool scene3d_refresh_pose(Scene3dEntry* entry, DomElement* root, bool pro
     // share the ownership index across the source and bone checks for this pose.
     DomNodeValidationScope owners(root->doc);
     Scene3dProjection* p = &entry->projection;
-    const bool reuse = trusted && p->pose_binding != SCENE_POSE_SERVICES && p->pose_binding != SCENE_POSE_SKIN;
+    const bool reuse = trusted && scene3d_can_reuse_world(p->pose_binding);
     // Atmosphere tracks update render uniforms without recompiling the scene.
     if (!scene3d_animated_color(entry, root, p->background, "background", "transparent") ||
         !scene3d_animated_number(entry, root, "environment-intensity", 1, &p->environment_intensity) ||
@@ -8410,7 +8413,7 @@ struct Scene3dSourceScan {
         epoch = node->doc->mutation_epoch;
         const auto previous_epoch = p.source_epoch;
         if (!entry->snapshot || entry->mutation_epoch == DOM_MUTATION_EPOCH_UNSTAMPED ||
-            p.pose_binding != SCENE_POSE_NONE || !p.source_branches.initialized() ||
+            !scene3d_can_reuse_world(p.pose_binding) || !p.source_branches.initialized() ||
             !registry || registry->source_epoch_end != epoch || previous_epoch >= epoch ||
             previous_epoch < registry->attribute_epoch_start || epoch - previous_epoch > SCENE3D_SOURCE_WRITES)
             return false;
@@ -8527,7 +8530,7 @@ struct Scene3dSourceScan {
 static bool scene3d_index_branches(Scene3dBuild* build, const Scene3dSourceScan* scan) {
     auto& projection = build->entry->projection;
     if (!scan || scan->epoch != build->root->doc->mutation_epoch || projection.fit_model ||
-        projection.pose_binding == SCENE_POSE_SERVICES || projection.pose_binding == SCENE_POSE_SKIN)
+        !scene3d_can_reuse_world(projection.pose_binding))
         return true;
     auto* branches = (Scene3dBranch*)pool_calloc(projection.pool, (scan->count + 1) * sizeof(Scene3dBranch));
     if (!branches)
@@ -13032,7 +13035,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
             keys = scan.aggregate.keys;
             reproject = !source_valid || !entry->projection.pool ||
                         entry->mutation_epoch == DOM_MUTATION_EPOCH_UNSTAMPED || source_key != entry->source_key ||
-                        (entry->projection.pose_binding >= SCENE_POSE_ENVIRONMENT && keys.transforms != entry->transform_key);
+                        (entry->projection.pose_binding == SCENE_POSE_SERVICES && keys.transforms != entry->transform_key);
         }
     }
     auto patch = SCENE_PATCH_FALLBACK;
@@ -13063,8 +13066,11 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         scene3d_prune_driven_poses(entry, root);
     if ((reproject || patched) && entry->instance_streams) scene3d_prune_instance_streams(entry, root);
     // a rejected frame may have updated only some draw records before the validation failed.
+    // a scoped scan has excluded service-dependent poses and structural edits. Only
+    // group and mesh transforms enter this key, so their pose pass can run alone.
+    const bool transforms_changed = keys.transforms != entry->transform_key;
     bool appearance_changed = !reproject && (patch == SCENE_PATCH_APPLIED || !entry->snapshot ||
-        (patch != SCENE_PATCH_ASSET && (keys.appearance != entry->appearance_key || keys.transforms != entry->transform_key)));
+        (patch != SCENE_PATCH_ASSET && (keys.appearance != entry->appearance_key || (!attribute_scope && transforms_changed))));
     entry->diagnostic[0] = 0;
     if (appearance_changed &&
         ((!patched && !scene3d_prepare_services(entry, root, !ui->export_native_graphics)) ||
@@ -13073,14 +13079,14 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         return nullptr;
     }
     const bool animation_changed = entry->animated_generation != scene3d_animation_generation(entry->animation);
-    bool pose_changed = driven_changed || uv_changed || reproject || appearance_changed || animation_changed ||
+    bool pose_changed = driven_changed || uv_changed || reproject || appearance_changed || transforms_changed || animation_changed ||
                         entry->physical_generation != scene3d_physics_generation(entry->physics) ||
                         entry->particle_generation != scene3d_particles_generation(entry->particles);
     const bool trusted_pose = !reproject && entry->snapshot &&
         (entry->mutation_epoch == root->doc->mutation_epoch || camera_only || attribute_scope ||
          (source_valid && scan.trust_layers));
     // a rejected frame can leave derived binds partially updated, even if transforms are restored.
-    bool refresh_bind = !reproject && (keys.transforms != entry->transform_key || !entry->snapshot);
+    bool refresh_bind = !reproject && (transforms_changed || !entry->snapshot);
     bool valid_pose = pose_changed ? scene3d_refresh_pose(entry, root, reproject, trusted_pose,
                                                           animation_changed, refresh_bind)
                                    : scene3d_refresh_dynamic(entry, root, true);

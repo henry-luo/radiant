@@ -642,7 +642,12 @@ TEST_F(StateStoreDomMutationTest, DetachedRegisteredViewStopsResolvingBeforeReti
     ASSERT_TRUE(root->remove_child(orphan));
     // a detached node remains registry-valid until retirement, but is no longer a live view.
     EXPECT_EQ(view_state_entry_resolve_view(doc_state, entry), nullptr);
+    ArenaStats before = {}, after = {};
+    arena_get_stats(doc_state->arena, &before);
     EXPECT_GT(state_store_prune_after_reflow(doc_state), 0u);
+    arena_get_stats(doc_state->arena, &after);
+    EXPECT_GT(after.retire_count, before.retire_count);
+    EXPECT_EQ(orphan->view_state_ref, nullptr);
     EXPECT_EQ(view_state_get(doc_state, static_cast<View*>(orphan)), nullptr);
     EXPECT_EQ(doc_state->hover_target, nullptr);
     EXPECT_FALSE(state_get_bool(doc_state, root, STATE_HOVER));

@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><style>html,body{margin:0}scene3d{display:block;width:128px;height:128px}</style></head>
+<body><scene id="scene" camera="camera" environment="room" background="#000000">
+  <camera id="camera" type="perspective" position="0 0 4" target="0 0 0" fov="90"></camera>
+  <environment id="room" background="#ffffff">
+    <group id="lamp"><light type="point" position="0 1 0" intensity="1"></light></group>
+  </environment>
+  <group id="actor" position="-1 0 0">
+    <mesh id="tile"><geometry type="box"></geometry><material type="basic" color="#ff0000"></material></mesh>
+  </group>
+</scene></body></html>

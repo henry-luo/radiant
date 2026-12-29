@@ -1,0 +1,30 @@
+{
+  "name": "Camera and object movement with captured lighting",
+  "viewport": {"width": 128, "height": 128},
+  "input_turn_ms": 0, "event_interval_ms": 0,
+  "events": [
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128,
+     "pixels": [[48, 64, 255, 0, 0], [80, 64, 0, 0, 0]]},
+    {"type": "snapshot_render_stats", "source": "scene", "target": "#scene", "name": "start"},
+    {"type": "script", "js": "document.getElementById('camera').setAttribute('position','0 0 5'); document.getElementById('actor').setAttribute('position','1 0 0')"},
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128,
+     "pixels": [[48, 64, 0, 0, 0], [77, 64, 255, 0, 0]]},
+    {"type": "assert_render_stats", "source": "scene", "target": "#scene", "fields": {
+      "projection_generation": {"baseline": "start", "eq": 0},
+      "physics_compiles": {"baseline": "start", "eq": 0},
+      "environment_builds": {"baseline": "start", "eq": 0},
+      "graphics.resources": {"baseline": "start", "eq": 0}}},
+    {"type": "script", "js": "document.getElementById('lamp').setAttribute('position','1 0 0'); document.getElementById('tile').setAttribute('position','-2 0 0')"},
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128,
+     "pixels": [[51, 64, 255, 0, 0], [77, 64, 0, 0, 0]]},
+    {"type": "assert_render_stats", "source": "scene", "target": "#scene", "fields": {
+      "projection_generation": {"baseline": "start", "eq": 0},
+      "physics_compiles": {"baseline": "start", "eq": 0},
+      "environment_builds": {"baseline": "start", "eq": 1}}},
+    {"type": "script", "js": "document.getElementById('actor').setAttribute('position','invalid')"},
+    {"type": "scene", "op": "snapshot", "target": "#scene", "success": false, "diagnostic": "invalid object transform or visibility"},
+    {"type": "script", "js": "document.getElementById('actor').setAttribute('position','1 0 0')"},
+    {"type": "assert_surface", "source": "scene", "target": "#scene", "width": 128, "height": 128,
+     "pixels": [[51, 64, 255, 0, 0], [77, 64, 0, 0, 0]]}
+  ]
+}

@@ -2766,6 +2766,23 @@ static void form_view_state_seed_constraints(ViewState* view_state, View* view) 
     view_state->data.form.required = view_element_has_attr(view, "required") ? 1 : 0;
 }
 
+static void view_state_retire(DocState* state, View* owner, ViewState* record) {
+    if (!record) return;
+    // a disconnected node may survive through a script pin. Clear weak caches
+    // before another occurrence can reuse this arena slot (D5.5.1).
+    if (owner) {
+        if (owner->view_state_ref == record) owner->view_state_ref = nullptr;
+        if (record->kind == VIEW_STATE_FORM_CONTROL)
+            form_control_clear_text_value_cache(owner, record);
+        if (record->kind == VIEW_STATE_SCROLL && owner->is_element()) {
+            auto* form = owner->as_element()->form_storage();
+            if (form && form->scroll_state_ref == record) form->scroll_state_ref = nullptr;
+        }
+    }
+    view_state_release_payload(record);
+    arena_retire(state->arena, record, sizeof(ViewState));
+}
+
 static void view_state_rekey_node(DocState* state, View* old_view, View* new_view) {
     if (!state || !state->view_state_map || !old_view || !new_view) return;
 
@@ -2803,7 +2820,7 @@ static void view_state_rekey_node(DocState* state, View* old_view, View* new_vie
         if (new_entry && new_entry->state) {
             // The old record is canonical runtime state; discard a provisional
             // state created while materializing the replacement subtree.
-            view_state_release_payload(new_entry->state);
+            view_state_retire(state, new_view, new_entry->state);
             hashmap_delete(state->view_state_map, &new_query);
         }
         if (!hashmap_delete(state->view_state_map, &old_query)) continue;
@@ -2919,12 +2936,7 @@ static uint32_t view_state_detach_node(DocState* state, DomNode* node) {
             ViewStateKind kind = (ViewStateKind)kind_int;
             ViewStateEntry query = { .view_id = view_id, .kind = kind, .state = NULL };
             const ViewStateEntry* found = (const ViewStateEntry*)hashmap_get(state->view_state_map, &query);
-            if (found) {
-                if (kind == VIEW_STATE_FORM_CONTROL) {
-                    form_control_clear_text_value_cache(view, found->state);
-                }
-                view_state_release_payload(found->state);
-            }
+            if (found) view_state_retire(state, view, found->state);
             if (hashmap_delete(state->view_state_map, &query)) {
                 removed++;
             }
@@ -3343,10 +3355,10 @@ uint32_t view_state_prune_orphans(DocState* state) {
             }
             return false;
         }, [&](ViewStateEntry* entry) {
-            if (entry->kind == VIEW_STATE_FORM_CONTROL) {
-                form_control_clear_text_value_cache(view_state_entry_resolve_view(state, entry), entry->state);
-            }
-            view_state_release_payload(entry->state);
+            // connected-view lookup deliberately rejects detached but still registered owners.
+            View* owner = dom_node_ref_validate(doc, entry->owner);
+            if (!owner) owner = view_state_entry_resolve_view(state, entry);
+            view_state_retire(state, owner, entry->state);
         });
 
     if (removed > 0 || owner_changes > 0) {

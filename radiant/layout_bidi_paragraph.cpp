@@ -312,8 +312,8 @@ struct BidiParagraphCollector {
         if (paragraph_boundary) { paragraph_break(text,byte); return; }
         if (isolate) return;
         cp = bidi_source_codepoint(text,cp);
-        if (layout_white_space_collapses(get_white_space_value(text)) &&
-            (cp == '\n' || cp == '\t')) cp = ' ';
+        if ((cp == '\n' || cp == '\t') &&
+            layout_white_space_collapses(get_white_space_value(text))) cp = ' ';
         emit(text,byte,cp,upright);
     }
     DomNode* children(DomElement* element) { return layout_render_child_list(element); }

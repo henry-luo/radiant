@@ -191,9 +191,9 @@ test-navigation-cli: $(LAYOUT_EXE_DEP)
 test-editing-target-ranges:
 	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" "$(LAMBDA_HOST)" view test/fixtures/backspace_target_ranges.html --headless --event-file test/fixtures/backspace_target_ranges.json
 
-.PHONY: test-scene3d-index-sharing
-test-scene3d-index-sharing:
-	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 "$(LAMBDA_HOST)" view test/fixtures/scene3d/index-sharing.html --headless --event-file test/fixtures/scene3d/index-sharing.json
+.PHONY: test-scene3d-index-sharing test-scene3d-environment-motion
+test-scene3d-index-sharing test-scene3d-environment-motion: test-scene3d-%:
+	LAMBDA_HOME="$(abspath $(LAMBDA_ROOT))/lmd" LAMBDA_HEADLESS_GLFW_WINDOW=1 LAMBDA_AUDIO_OUTPUT=offline "$(LAMBDA_HOST)" view test/fixtures/scene3d/$*.html --headless --event-file test/fixtures/scene3d/$*.json
 
 .PHONY: test-scene3d-shader-cache
 test-scene3d-shader-cache:

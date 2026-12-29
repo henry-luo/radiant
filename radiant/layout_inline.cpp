@@ -537,8 +537,6 @@ bool layout_inline_has_prior_in_flow_content(DomNode* inline_box) {
 bool layout_text_is_collapsible_whitespace(DomNode* node, size_t start_index,
                                            size_t length) {
     if (!node || !node->is_text()) return false;
-    // whitespace can disappear inside a composition without removing its effective em square.
-    if (layout_text_combine_upright_applies(node)) return false;
     DomText* text_node = node->as_text();
     const char* text = (const char*)node->text_data();
     if (!text || start_index >= text_node->length) return false;
@@ -546,16 +544,16 @@ bool layout_text_is_collapsible_whitespace(DomNode* node, size_t start_index,
     if (length == SIZE_MAX) length = available;
     if (length == 0 || length > available) return false;
 
-    CssEnum white_space = get_white_space_value(node);
-    if (!layout_white_space_collapses(white_space)) return false;
+    // reject ordinary text before resolving inherited styles for the entire ancestry.
+    bool has_break = false;
     for (size_t i = start_index; i < start_index + length; i++) {
-        // CSS Text 3 §4.1: pre-line preserves segment breaks even at zero advance.
-        if (!is_space(text[i]) ||
-            (white_space == CSS_VALUE_PRE_LINE && text[i] == '\n')) {
-            return false;
-        }
+        if (!is_space(text[i])) return false;
+        has_break |= text[i] == '\n';
     }
-    return true;
+    // text-combine keeps its em square, and pre-line preserves segment breaks.
+    if (layout_text_combine_upright_applies(node)) return false;
+    CssEnum white_space = get_white_space_value(node);
+    return layout_white_space_collapses(white_space) && !(has_break && white_space == CSS_VALUE_PRE_LINE);
 }
 
 bool layout_inline_child_is_block_split(DomNode* node) {

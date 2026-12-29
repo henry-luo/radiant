@@ -905,6 +905,23 @@ TEST_F(DynamicLayoutTest, RubyInlinifiedTableInputKeepsItsTextBaseline) {
     }
 }
 
+TEST_F(DynamicLayoutTest, NestedTextResolvesWhitespaceForTheRequestedRange) {
+    load("<!doctype html><div style='white-space:pre-line'><b><span id='line'>A \t\nB</span></b></div>"
+         "<div><span id='normal'>A \t\nB</span></div>"
+         "<pre><span id='preserve'>A \t\nB</span></pre><input id='button' type='button'>");
+    for (bool retained : {false, true}) {
+        layout_html_doc(&ui, document, retained);
+        DomNode* line = element("line")->first_child;
+        EXPECT_FALSE(layout_text_is_collapsible_whitespace(line));
+        EXPECT_TRUE(layout_text_is_collapsible_whitespace(line, 1, 2));
+        EXPECT_FALSE(layout_text_is_collapsible_whitespace(line, 1, 3));
+        EXPECT_TRUE(layout_text_is_collapsible_whitespace(element("normal")->first_child, 1, 3));
+        EXPECT_FALSE(layout_text_is_collapsible_whitespace(element("preserve")->first_child, 1, 2));
+        EXPECT_EQ(layout_html_ua_white_space(element("button")), CSS_VALUE_PRE);
+        EXPECT_EQ(layout_html_ua_white_space(element("normal")), CSS_VALUE__UNDEF);
+    }
+}
+
 TEST_F(DynamicLayoutTest, RubyBaseSpaceCollapseCompetesWithTheShorthand) {
     load("<!doctype html><style>@font-face{font-family:Ahem;src:url('../test/layout/data/font/Ahem.ttf')}"
          "body{margin:0;font:16px/2 Ahem} span{white-space-collapse:break-spaces}</style>"

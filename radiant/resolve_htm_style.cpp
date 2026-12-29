@@ -539,14 +539,15 @@ bool layout_html_ua_normal_line_height(DomElement* element) {
 }
 
 CssEnum layout_html_ua_white_space(DomElement* element) {
-    if (!element || !dom_element_is_html_tag(element,element->tag())) return CSS_VALUE__UNDEF;
-    if (element->tag() == MARKUP_NAME_INPUT &&
-        form_input_has_capability(element->get_attribute("type"),FORM_INPUT_CAP_BUTTON)) {
-        return CSS_VALUE_PRE;
-    }
+    if (!element) return CSS_VALUE__UNDEF;
+    // inherited white-space walks every ancestor. Only a matching UA rule needs
+    // the local name and namespace check, which can itself walk ancestors.
+    NameId tag = element->tag();
     HtmlUaElementDefault ua;
-    return layout_html_ua_element_default(element->tag(),&ua)
-        ? ua.white_space : CSS_VALUE__UNDEF;
+    CssEnum value = layout_html_ua_element_default(tag, &ua) ? ua.white_space : CSS_VALUE__UNDEF;
+    if (tag == MARKUP_NAME_INPUT && form_input_has_capability(element->get_attribute("type"), FORM_INPUT_CAP_BUTTON))
+        value = CSS_VALUE_PRE;
+    return value != CSS_VALUE__UNDEF && dom_element_is_html_tag(element, tag) ? value : CSS_VALUE__UNDEF;
 }
 
 static bool html_ua_matches_element(DomElement* element) {
