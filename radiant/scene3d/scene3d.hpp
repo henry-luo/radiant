@@ -109,6 +109,7 @@ struct Scene3dStats {
     uint64_t source_hashes, source_nodes_hashed; // uncached scans, and nodes hashed across both scan paths
     uint64_t projection_bytes, projection_reserved_bytes, snapshot_bytes;
     uint64_t pose_world_compositions, pose_draw_transforms, pose_material_samples, pose_instance_uploads;
+    uint64_t pose_morph_uploads, pose_morph_upload_bytes; // successful CPU-blended vertex buffer updates
     uint32_t meshes, geometries, textures;
     uint32_t environment_builds;    // environment captures and prefilters since the viewport was created
     uint32_t shadow_passes;         // shadow maps rendered since the viewport was created

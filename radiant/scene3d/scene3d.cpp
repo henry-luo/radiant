@@ -53,6 +53,8 @@ static constexpr unsigned SCENE_DRAWABLE_SHIFT = SCENE_MAP_COUNT - SCENE_MAP_CLE
 static constexpr unsigned SCENE_GPU_PARTICLE_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 3);
 static constexpr unsigned SCENE_CPU_PARTICLE_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 4);
 static constexpr unsigned SCENE_PARTICLE_TRAIL_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 5);
+static constexpr unsigned SCENE_RELIEF_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 6);
+static constexpr unsigned SCENE_FIBER_FEATURE = 1u << (SCENE_DRAWABLE_SHIFT + 7);
 // bones per skeleton: the palette is a data texture, so the cap is a resource
 // bound rather than the vertex-uniform space GL 4.1 guarantees (64 mat4)
 static constexpr unsigned SCENE_BONE_LIMIT = SCENE3D_GEOMETRY_BONE_LIMIT;
@@ -179,6 +181,10 @@ struct Scene3dMaterial {
     float mtoon_colors[SCENE_TOON_COLOR_COUNT][3], mtoon_values[SCENE_TOON_VALUE_COUNT];
     float mtoon_uv_motion[3];
     float pbr[2];                // standard materials: metalness, roughness
+    float relief_depth, relief_targets[6], relief_axis[3], relief_tint[3];
+    float fiber[2];              // anisotropy and packed flow flag
+    float skin_diffusion[4];     // RGB scatter widths in world units, strength
+    float iris_centers[4], cornea[4]; // two UV centres and radius, depth, refractive index, mix
     // standard materials' maps (metalness in B and roughness in G; occlusion in R) and their strengths
     NativeGlResource maps[SCENE_MAP_COUNT];
     Scene3dInlineTexture inline_texture;
@@ -1938,7 +1944,7 @@ static Scene3dVertex scene3d_source_vertex(const Scene3dGeometrySource* source, 
         memcpy(vertex.skin_indices, source->deformation[0] + index * 4, sizeof(vertex.skin_indices));
         memcpy(vertex.skin_weights, source->deformation[1] + index * 4, sizeof(vertex.skin_weights));
     }
-    for (unsigned t = 0; t < source->morph_count && t < 2; t++)
+    for (unsigned t = 0; source->morph_count <= 2 && t < source->morph_count; t++)
         for (unsigned c = 0; c < 3; c++) {
             unsigned offset = t * source->vertex_count * 3 + index * 3 + c;
             vertex.morph_positions[t][c] = source->deformation[2][offset];
@@ -2056,6 +2062,12 @@ static bool scene3d_expand_drawable(Scene3dBuild* build, const Scene3dGeometrySo
     }
     return true;
 }
+// wide targets blend to one position/normal pair per vertex, contiguous after the static records.
+static constexpr unsigned SCENE_MORPH_STRIDE = 6 * sizeof(float);
+static size_t scene3d_vertex_bytes(const Scene3dGeometry& geometry) {
+    unsigned extra = geometry.morph_count > 2 ? SCENE_MORPH_STRIDE : 0;
+    return (size_t)geometry.vertex_count * (geometry.vertex_stride + extra);
+}
 static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySource* source,
                                   Scene3dTopology topology, Scene3dGeometry* geometry,
                                   Scene3dVertex*& vertices, uint32_t*& indices) {
@@ -2119,8 +2131,9 @@ static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySour
                       (geometry->has_uv1 ? 1u << 5 : 0);
     if (geometry->bone_index_count || topology == SCENE_LINE || topology == SCENE_SEGMENTS)
         geometry->lanes |= (1u << 6) | (1u << 7);
-    for (unsigned t = 0; t < geometry->morph_count && t < 2; t++)
-        geometry->lanes |= (1u << (8 + t)) | (1u << (10 + t));
+    if (geometry->morph_count <= 2)
+        for (unsigned t = 0; t < geometry->morph_count; t++)
+            geometry->lanes |= (1u << (8 + t)) | (1u << (10 + t));
     for (unsigned lane = 0; lane < SCENE_LANE_COUNT; lane++)
         if (geometry->lanes & (1u << lane)) {
             geometry->offsets[lane] = geometry->vertex_stride;
@@ -2143,7 +2156,7 @@ static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySour
     // built-in lanes compact in place; attribute lanes can widen a vertex past the scratch layout
     char* packed = (char*)vertices;
     if (geometry->attribute_count) {
-        packed = (char*)pool_alloc(pool, (size_t)geometry->vertex_stride * geometry->vertex_count);
+        packed = (char*)pool_alloc(pool, scene3d_vertex_bytes(*geometry));
         if (!packed)
             return false;
     }
@@ -2165,7 +2178,14 @@ static bool scene3d_pack_geometry(Scene3dBuild* build, const Scene3dGeometrySour
         pool_free(pool, vertices);
         vertices = (Scene3dVertex*)packed;
     }
-    geometry->vertex_hash = hashmap_xxhash3(vertices, geometry->vertex_stride * geometry->vertex_count,
+    if (geometry->morph_count > 2) {
+        // offsets are absolute within the single vertex buffer. only the tail changes at pose time.
+        geometry->lanes |= (1u << 8) | (1u << 10);
+        geometry->offsets[8] = geometry->vertex_stride * geometry->vertex_count;
+        geometry->offsets[10] = geometry->offsets[8] + 3 * sizeof(float);
+        memset(packed + geometry->offsets[8], 0, (size_t)geometry->vertex_count * SCENE_MORPH_STRIDE);
+    }
+    geometry->vertex_hash = hashmap_xxhash3(vertices, scene3d_vertex_bytes(*geometry),
                                             geometry->vertex_stride, geometry->vertex_count);
     if (source->morph_count > 2) {
         size_t bytes = (size_t)source->morph_count * source->vertex_count * 3 * sizeof(float);
@@ -2302,8 +2322,8 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
     uint32_t* indices;
     if (!scene3d_pack_geometry(build, source, topology, geometry, vertices, indices))
         return nullptr;
-    geometry->vertices =
-        native_gl_buffer(build->entry->graphics, vertices, geometry->vertex_stride * geometry->vertex_count, false);
+    geometry->vertices = native_gl_buffer(build->entry->graphics, vertices, scene3d_vertex_bytes(*geometry), false);
+    pool_free(pool, vertices);
     if (geometry->morph_count > 2) {
         // Geometry may outlive the definition pool when it is shared across branches.
         auto* retained = (Scene3dGeometrySource*)pool_calloc(pool, sizeof(Scene3dGeometrySource));
@@ -2322,14 +2342,14 @@ static Scene3dGeometry* scene3d_geometry(Scene3dBuild* build, Scene3dDefinition*
         memcpy(retained->deformation[2], source->deformation[2], delta_bytes);
         if (source->deformation[3]) memcpy(retained->deformation[3], source->deformation[3], delta_bytes);
         geometry->wide_morph_source = retained;
-        geometry->wide_morph_vertices = vertices;
+        geometry->wide_morph_vertices = pool_alloc(pool, (size_t)geometry->vertex_count * SCENE_MORPH_STRIDE);
         geometry->wide_morph_last_weights = (float*)pool_alloc(pool, geometry->morph_count * sizeof(float));
-        if (!geometry->wide_morph_last_weights) {
+        if (!geometry->wide_morph_vertices || !geometry->wide_morph_last_weights) {
             if (geometry->vertices.id) native_gl_release(build->entry->graphics, geometry->vertices);
             scene3d_fail(build->entry, "morph staging allocation failed");
             return nullptr;
         }
-    } else pool_free(pool, vertices);
+    }
     const bool named_shared = p->branches && !geometry->branch_local &&
                               (definition->resident || definition->id[0]);
     if (!scene3d_resource(build, geometry->vertices, false, named_shared ? &geometry->vertex_owner : nullptr))
@@ -2941,6 +2961,73 @@ static bool scene3d_material_values(Scene3dEntry* entry, DomElement* node, Scene
                 !isfinite(*value) || !scene3d_range_valid(spec.range, *value, true))
                 return scene3d_fail(entry, "invalid MToon shading factors");
         }
+    }
+    // Optional signed height channels in the linear occlusion texture. Each
+    // channel blends two morph weights across an authored axis in UV0.
+    material->relief_depth = 0;
+    if (scene3d_present(node, "morph-relief") || scene3d_present(node, "relief-targets") ||
+        scene3d_present(node, "relief-axis") || scene3d_present(node, "relief-tint")) {
+        bool present = false;
+        if (!material->standard || material->mtoon ||
+            !scene3d_number(node, "morph-relief", 0, &material->relief_depth) ||
+            !isfinite(material->relief_depth) || material->relief_depth < 0 ||
+            !scene3d_components(node, "relief-targets", material->relief_targets, 6, &present) || !present ||
+            !scene3d_components(node, "relief-axis", material->relief_axis, 3, &present) || !present ||
+            !scene3d_components(node, "relief-tint", material->relief_tint, 3, &present) || !present ||
+            !scene3d_present(node, "occlusion-texture"))
+            return scene3d_fail(entry, "invalid morph relief profile");
+        for (float id : material->relief_targets)
+            if (!isfinite(id) || id < 0 || floorf(id) != id)
+                return scene3d_fail(entry, "relief targets must be nonnegative integer indices");
+        for (unsigned i = 0; i < 3; ++i)
+            if (!isfinite(material->relief_axis[i]) || !(material->relief_tint[i] >= 0 && material->relief_tint[i] <= 1))
+                return scene3d_fail(entry, "invalid relief axis or tint");
+    }
+    // fibers run along increasing V on ribbons. A packed flow field uses
+    // the two spare channels of a linear occlusion texture on a dense surface.
+    memset(material->fiber, 0, sizeof(material->fiber));
+    if (scene3d_present(node, "fiber-anisotropy") || scene3d_present(node, "fiber-flow")) {
+        bool flow = false;
+        if (!material->standard || material->mtoon ||
+            !scene3d_number(node, "fiber-anisotropy", 0, &material->fiber[0]) ||
+            !(material->fiber[0] >= 0 && material->fiber[0] <= 1) ||
+            !scene3d_flag(node, "fiber-flow", false, &flow) ||
+            (flow && (material->relief_depth > 0 || !scene3d_present(node, "occlusion-texture"))))
+            return scene3d_fail(entry, "invalid fiber anisotropy or packed flow texture");
+        material->fiber[1] = flow ? 1.f : 0.f;
+    }
+    // optional direct-diffuse skin profile. A missing or zero strength leaves standard PBR intact.
+    memset(material->skin_diffusion, 0, sizeof(material->skin_diffusion));
+    if (scene3d_present(node, "skin-diffusion") || scene3d_present(node, "skin-radius")) {
+        bool present = false;
+        float* skin = material->skin_diffusion;
+        if (!material->standard || material->mtoon ||
+            !scene3d_number(node, "skin-diffusion", 0, &skin[3]) || !(skin[3] >= 0 && skin[3] <= 1) ||
+            !scene3d_components(node, "skin-radius", skin, 3, &present) || (!present && skin[3] > 0))
+            return scene3d_fail(entry, "invalid skin diffusion profile");
+        for (unsigned i = 0; present && i < 3; i++)
+            if (!isfinite(skin[i]) || skin[i] <= 0)
+                return scene3d_fail(entry, "skin radii must be positive world distances");
+    }
+    // an opaque eye can carry a pair of circular, front-registered iris images in one atlas.
+    memset(material->cornea, 0, sizeof(material->cornea));
+    memset(material->iris_centers, 0, sizeof(material->iris_centers));
+    if (scene3d_present(node, "cornea") || scene3d_present(node, "iris-centers")) {
+        float* lens = material->cornea;
+        float* centers = material->iris_centers;
+        bool present = false;
+        if (!material->physical || !scene3d_components(node, "cornea", lens, 4, &present) || !present ||
+            !scene3d_components(node, "iris-centers", centers, 4, &present) || !present ||
+            !(lens[0] > 0 && lens[0] <= 1 && lens[1] > 0 && lens[1] < lens[0] &&
+              lens[2] >= 1 && isfinite(lens[2]) && lens[3] >= 0 && lens[3] <= 1))
+            return scene3d_fail(entry, "invalid corneal refraction profile");
+        for (unsigned i = 0; i < 4; i++)
+            if (!(centers[i] >= 0 && centers[i] <= 1))
+                return scene3d_fail(entry, "invalid iris centre");
+        float x = centers[0] - centers[2], y = centers[1] - centers[3];
+        float width2 = lens[1] * (2 * lens[0] - lens[1]);
+        if ((x || y) && x*x + y*y < 4 * width2)
+            return scene3d_fail(entry, "overlapping corneal apertures");
     }
     if (scene3d_present(node, "fresnel-rim") && !material->physical)
         return scene3d_fail(entry, "fresnel rim requires a physical material");
@@ -4597,9 +4684,10 @@ static NativeGlResource scene3d_mesh_vertices(NativeGlContext* graphics, const S
     for (unsigned lane = 0; lane < SCENE_LANE_COUNT; lane++)
         if (geometry.lanes & (1u << lane)) {
             const auto& field = scene3d_lanes[lane];
+            unsigned stride = geometry.morph_count > 2 && lane >= 8 ? SCENE_MORPH_STRIDE : geometry.vertex_stride;
             attributes[count++] = {geometry.vertices, field.location,
                                    lane == 3 && !geometry.rgba ? 3 : field.components,
-                                   geometry.vertex_stride, geometry.offsets[lane], 0};
+                                   stride, geometry.offsets[lane], 0};
         }
     // SH3: a mesh without instance matrices reads the identity as constant columns. A one-matrix buffer
     // stepped once over all instances (a divisor above 1) sends the draw down macOS GL's CPU vertex path (RI-325).
@@ -7402,6 +7490,8 @@ static void scene3d_append_uv_source(StrBuf* source, unsigned mapped = 0) {
         if (present)
             strbuf_append_format(source, "uniform sampler2D %s;\n", sampler);
     }
+    if (mapped & SCENE_RELIEF_FEATURE) strbuf_append_str(source, "#define MORPH_RELIEF\n");
+    if (mapped & SCENE_FIBER_FEATURE) strbuf_append_str(source, "#define FIBER_BRDF\n");
     strbuf_append_str(source, scene3d_uv_animation);
     strbuf_append_str(source, scene3d_uv_fragment);
 }
@@ -7416,6 +7506,7 @@ uniform float alpha_cutoff; // fragments of a masked material below it are cut o
 uniform vec3 ambient, emissive;
 #ifdef PHYSICAL
 uniform vec3 fresnel_rim;
+uniform vec4 iris_centers, cornea;
 #endif
 uniform sampler2D light_data;
 vec4 light_texel(int i, int field) { return texelFetch(light_data, ivec2((i % 4)*4+field, 16+i/4), 0); }
@@ -7570,6 +7661,7 @@ float light_falloff(int i, out vec3 l) {
 uniform vec4 eye;   // the camera position (w 1), or for orthographic cameras the direction toward it (w 0)
 uniform mat4 view;  // world to camera: Three.js measures geometry roughness on view-space normals
 uniform vec2 pbr;   // metalness, roughness
+uniform vec4 skin_diffusion;
 uniform float mtoon;
 uniform vec3 mtoon_shade;
 uniform vec3 mtoon_shading; // shift, toony boundary and shift-map scale
@@ -7592,6 +7684,38 @@ mat3 tangent_frame(vec3 position, vec3 normal, vec2 uv) {
     float scale = det == 0.0 ? 0.0 : inversesqrt(det);
     return mat3(T*scale, B*scale, normal);
 }
+#ifdef PHYSICAL
+// trace into the spherical cap in its own UV frame. Only pigment moves beneath the wet surface.
+vec2 iris_uv(vec2 uv) {
+    vec2 a=uv-iris_centers.xy, b=uv-iris_centers.zw;
+    vec2 p=(dot(a,a)<dot(b,b)?a:b)/cornea.x;
+    // the imported atlas can have the opposite V origin to the authored normal map frame.
+    vec3 normal=normalize(world_normal);
+    mat3 chart=tangent_frame(world_position,normal,uv);
+    float handedness=sign(dot(cross(chart[0],chart[1]),normal));
+    float depth=cornea.y/cornea.x, r2=dot(p,p);
+    if(r2>=depth*(2.0-depth) || !gl_FrontFacing) return uv;
+    vec3 n=vec3(p,sqrt(max(0.0,1.0-r2)));
+    vec3 u=normalize(vec3(n.z,0.0,-n.x));
+    mat3 cap=mat3(u,cross(n,u),n);
+    vec3 t=world_tangent-normal*dot(normal,world_tangent);
+    if(handedness==0.0 || dot(t,t)<0.000001) return uv;
+    t=normalize(t);
+    vec3 bit=cross(normal,t)*handedness;
+    vec3 v=eye.w>0.5?normalize(eye.xyz-world_position):normalize(eye.xyz);
+    vec3 toward=cap*(v*mat3(t,bit,normal));
+    float eta=1.0/cornea.z;
+    vec3 ray=refract(-toward,n,eta);
+    if(ray.z>=0.0) return uv;
+    // the texture already includes the frontal magnification. Undo its radial scale at this height.
+    float height=n.z+depth-1.0;
+    float bend=sqrt(max(0.0,1.0-eta*eta*r2))-eta*n.z;
+    float frontal=1.0-height*bend/(eta+n.z*bend);
+    vec2 iris=(p-height*ray.xy/ray.z)/frontal;
+    float weight=cornea.w*smoothstep(0.0,0.2,-ray.z);
+    return uv+(iris-p)*(weight*cornea.x);
+}
+#endif
 // both normal layers use the coordinates of their own map, including mirrored frames.
 vec3 mapped_normal(sampler2D map,int slot,float scale,vec3 n,float face,bool authored) {
     mat3 tbn=authored?mat3(normalize(world_tangent),normalize(world_bitangent),n):tangent_frame(world_position,n,map_uv(slot));
@@ -7664,10 +7788,92 @@ float V_GGX_SmithCorrelated(float alpha, float dotNL, float dotNV) {
     float gv = dotNL*sqrt(a2+(1.0-a2)*dotNV*dotNV); float gl = dotNV*sqrt(a2+(1.0-a2)*dotNL*dotNL);
     return 0.5/max(gv+gl,1e-6);
 }
+#ifdef FIBER_BRDF
+uniform vec2 fiber;
+// narrower slopes along each fiber than across it. The axial map stores
+// cos(2 theta),sin(2 theta) so that mip filtering respects 180-degree symmetry.
+vec3 fiber_axis(vec3 n, out float strength) {
+    strength=fiber.x;
+    vec3 axis;
+    if(fiber.y>0.5) {
+        vec2 flow=texture(occlusion,map_uv(UV_occlusion)).gb*2.0-1.0;
+        float coherence=length(flow);
+        strength*=clamp(coherence,0.0,1.0);
+        float angle=coherence>1e-5?0.5*atan(flow.y,flow.x):0.0;
+        axis=cos(angle)*world_tangent+sin(angle)*world_bitangent;
+    } else {
+        // follow the actual ribbon, even if the vertex normals are smoothed across a clump.
+        vec2 st=map_uv(UV_image);
+        axis=dFdx(world_position)*dFdy(st.x)-dFdy(world_position)*dFdx(st.x);
+    }
+    axis-=n*dot(axis,n);
+    if(dot(axis,axis)<1e-24) {
+        strength=0.0;
+        axis=cross(n,abs(n.z)<0.9?vec3(0,0,1):vec3(1,0,0));
+    }
+    return normalize(axis);
+}
+// anisotropic GGX with height-correlated Smith visibility in the fiber frame.
+float fiber_specular(mat3 frame, vec2 width, vec3 h, vec3 l, vec3 v, float nl, float nv) {
+    vec3 half_axis=h*frame;
+    vec3 slopes=vec3(half_axis.xy/width,half_axis.z);
+    float d=max(dot(slopes,slopes),1.0);
+    float distribution=1.0/(PI*width.x*width.y*d*d);
+    float gv=nl*length(vec3(width*(v*frame).xy,nv));
+    float gl=nv*length(vec3(width*(l*frame).xy,nl));
+    return distribution*0.5/max(gv+gl,1e-6);
+}
+#endif
 vec3 F_Schlick(vec3 f0, float dotVH) { float fresnel = exp2((-5.55473*dotVH-6.98316)*dotVH); return f0*(1.0-fresnel)+fresnel; }
+// signed mean curvature from the deformed smooth surface, before the detail normal.
+// the screen derivatives may not be orthogonal and scale differently near a silhouette.
+float convex_curvature(vec3 n) {
+    vec3 x=dFdx(world_position), y=dFdy(world_position), nx=dFdx(n), ny=dFdy(n);
+    float e=dot(x,x), f=dot(x,y), g=dot(y,y);
+    float det=e*g-f*f;
+    if(det<=1e-6*e*g) return 0.0;
+    return max(0.0,0.5*(g*dot(x,nx)+e*dot(y,ny)-f*(dot(x,ny)+dot(y,nx)))/det);
+}
+float skin_channel(float mu, float spread) {
+    // BA hold the residual above and below the light terminator. Square spacing
+    // in mu improves accuracy where the narrowest profile turns through zero.
+    vec2 cell=vec2(sqrt(min(abs(mu),1.0)),min(spread/0.7,1.0))*15.0+0.5;
+    vec2 uv=cell/vec2(textureSize(light_data,0));
+    vec2 delta=textureLod(light_data,uv,0.0).ba;
+    return max(0.0,max(0.0,mu)+(mu>=0.0?delta.x:delta.y));
+}
+#ifdef MORPH_RELIEF
+uniform vec3 relief_axis, relief_tint;
+uniform vec4 relief_weights_a, relief_weights_b;
+vec3 relief_sample(vec2 uv, vec2 dx, vec2 dy) {
+    // 128 is exactly flat. Ignore half a code after filtering.
+    vec3 h = textureGrad(occlusion,uv,dx,dy).gba * 255.0 - 128.0;
+    return sign(h)*max(abs(h)-0.5,vec3(0.0))/126.5;
+}
+void morph_relief(inout vec3 base, inout vec3 n, vec3 smooth_n) {
+    float t = smoothstep(0.0,1.0,dot(relief_axis,vec3(texture_uv,1.0)));
+    vec3 w = mix(relief_weights_b.xyz,relief_weights_a.xyz,t);
+    vec2 uv = map_uv(UV_occlusion), dx = dFdx(uv), dy = dFdy(uv);
+    vec3 x = dFdx(world_position), y = dFdy(world_position);
+    // The two half-pixel samples use the same mip footprint on each side.
+    // Never differentiate a filtered height across a UV cut or material edge.
+    vec3 a = cross(y,smooth_n), b = cross(smooth_n,x);
+    float det = dot(x,a);
+    if (dot(w,w)==0.0 || abs(det)<1e-12) return;
+    float h = dot(w,relief_sample(uv,dx,dy));
+    float hx = dot(w,relief_sample(uv+0.5*dx,dx,dy)-relief_sample(uv-0.5*dx,dx,dy));
+    float hy = dot(w,relief_sample(uv+0.5*dy,dx,dy)-relief_sample(uv-0.5*dy,dx,dy));
+    vec3 slope = (hx*a+hy*b)*(relief_weights_a.w/det);
+    if (dot(slope,slope)>0.0) n = normalize(n-slope/max(1.0,length(slope)/0.62));
+    base *= 1.0 + relief_tint*clamp(h,-1.0,0.0);
+}
+#endif
 vec3 standard_light(vec3 base,vec3 emission) {
     float face = gl_FrontFacing ? 1.0 : -1.0;
     vec3 n = normalize(world_normal) * face;
+    vec3 smooth_n=n;
+    vec3 spread=vec3(0.0);
+    if(skin_diffusion.w>0.0) spread=skin_diffusion.rgb*convex_curvature(smooth_n);
 #ifdef PHYSICAL
     vec3 coat_n=n;
 #if HAS_coat_normal_map
@@ -7679,12 +7885,21 @@ vec3 standard_light(vec3 base,vec3 emission) {
     vec3 view_normal = normalize(mat3(view) * world_normal) * face;
     vec3 dxy = max(abs(dFdx(view_normal)), abs(dFdy(view_normal)));
     if(maps.x>0.5) n=mapped_normal(normal_map,UV_normal_map,maps.y,n,face,maps.w>0.5);
+#ifdef MORPH_RELIEF
+    morph_relief(base,n,smooth_n);
+#endif
     n=outdoor_normal(n,world_position);
     float geometry_roughness=max(max(dxy.x,dxy.y),dxy.z);
     vec4 texel = texture(metal_rough, map_uv(UV_metal_rough));
     float metalness = pbr.x*texel.b;
     float roughness = min(max(pbr.y*texel.g,0.0525) + geometry_roughness, 1.0);
     float alpha = roughness*roughness;
+#ifdef FIBER_BRDF
+    float stretch;
+    vec3 strand=fiber_axis(n,stretch);
+    mat3 frame=mat3(strand,cross(n,strand),n);
+    vec2 width=vec2(alpha,mix(alpha,1.0,stretch*stretch));
+#endif
     // the dielectric reflectance (0.04) and the metal-blended one the specular lobe uses
     vec3 diffuse = base*(1.0-metalness);
 #ifdef PHYSICAL
@@ -7731,6 +7946,16 @@ vec3 standard_light(vec3 base,vec3 emission) {
     // the reflection, weighted by the dielectric and metallic split-sum terms
     vec3 irradiance = textureCubeUV(environment, n, 1.0).rgb*environment_intensity;
     vec3 reflected = normalize(mix(reflect(-v,n), n, pow(roughness,4.0)));
+#ifdef FIBER_BRDF
+    // approximate the broad transverse lobe in the prefiltered environment
+    // by bending the normal toward the view projected across the strand.
+    vec3 across=v-strand*dot(v,strand);
+    if(dot(across,across)>1e-8 && dotNV>0.0) {
+        float bend=1.0-pow(1.0-stretch*(1.0-roughness),4.0);
+        vec3 bent=normalize(mix(n,normalize(across),bend));
+        reflected=normalize(mix(reflect(-v,bent),n,pow(roughness,4.0)));
+    }
+#endif
     vec3 radiance = textureCubeUV(environment, reflected, roughness).rgb*environment_intensity;
     vec3 single_metal = base*fab.x + fab.y, average_metal = base + (1.0-base)*0.047619;
     vec3 multiple_metal = single_metal*average_metal/(1.0-lost*average_metal)*lost;
@@ -7761,16 +7986,32 @@ vec3 standard_light(vec3 base,vec3 emission) {
         float dotNL = clamp(dot(n,l),0.0,1.0), dotNH = clamp(dot(n,h),0.0,1.0), dotVH = clamp(dot(v,h),0.0,1.0);
         float visibility=light_shadow(i);
         vec3 irradiance=light_texel(i,1).xyz*falloff*dotNL*visibility;
+        float diffuse_weight=1.0;
 #ifdef PHYSICAL
         float coat_dotNL=clamp(dot(coat_n,l),0.0,1.0),coat_dotNH=clamp(dot(coat_n,h),0.0,1.0);
         coat_direct+=light_texel(i,1).xyz*falloff*coat_dotNL*visibility*PI*F_Schlick(vec3(0.04),dotVH)*
             V_GGX_SmithCorrelated(coat_alpha,coat_dotNL,coat_dotNV)*D_GGX(coat_alpha,coat_dotNH);
         sheen_direct+=irradiance*PI*sheen*sheen_brdf(sheen_roughness,dotNH,dotNV,dotNL);
-        irradiance*=1.0-sheen_max*max(sheen_nv,sheen_albedo(dotNL,sheen_roughness));
+        diffuse_weight=1.0-sheen_max*max(sheen_nv,sheen_albedo(dotNL,sheen_roughness));
+        irradiance*=diffuse_weight;
 #endif
+#ifdef FIBER_BRDF
+        vec3 specular=PI*F_Schlick(f0,dotVH)*fiber_specular(frame,width,h,l,v,dotNL,dotNV)*compensation;
+#else
         vec3 specular = PI*F_Schlick(f0,dotVH)*(V_GGX_SmithCorrelated(alpha,dotNL,dotNV)*D_GGX(alpha,dotNH))*compensation;
+#endif
         vec3 direct_diffuse=diffuse*(1.0-F_Schlick(dielectric,dotVH));
         color += irradiance*(direct_diffuse + specular);
+        if(skin_diffusion.w>0.0) {
+            float mu=dot(smooth_n,l);
+            vec3 scattered=vec3(skin_channel(mu,spread.r),skin_channel(mu,spread.g),skin_channel(mu,spread.b));
+            vec3 change=skin_diffusion.w*light_texel(i,1).xyz*falloff*visibility*diffuse_weight*
+                        (scattered-vec3(dotNL))*direct_diffuse;
+            color+=change;
+#ifdef TRANSMISSION
+            outgoing_diffuse+=change;
+#endif
+        }
         if(foliage_params.x>0.0) color+=base*foliage_color*foliage_params.x*exp(-foliage_params.y)*
             light_texel(i,1).xyz*falloff*max(-dot(n,l),0.0)*visibility;
 #ifdef TRANSMISSION
@@ -7818,7 +8059,14 @@ void main() {
     vec2 point=point_coord-0.5;if(dot(point,point)>0.25) discard;
 #endif
     vec4 base = material * vertex_color;
-    if (textured > 0.5) base *= texture(image,map_uv(UV_image));
+    if (textured > 0.5) {
+        vec2 uv=map_uv(UV_image);
+        vec4 texel=texture(image,uv);
+#ifdef PHYSICAL
+        if(cornea.w>0.0) texel.rgb=texture(image,iris_uv(uv)).rgb;
+#endif
+        base*=texel;
+    }
 #ifdef MASK
     if (base.a < alpha_cutoff) discard;
 #endif
@@ -8011,6 +8259,30 @@ void main() {
 // centre over 4096 Hammersley samples; scale in R, bias in G. Standard materials
 // read it for their multiple-scattering energy terms (and environment light, later).
 static const unsigned SCENE_DFG_SIZE = 16;
+// average clamped incidence over Gaussian-weighted rings on a convex sphere.
+// spread is sigma / radius. Integrate azimuth exactly and normalize by surface area.
+// the back-facing response follows from max(x,0) - max(-x,0) = x.
+static void scene3d_diffuse_ring(double mu, double spread, float* residual) {
+    if (spread == 0) {
+        residual[0] = residual[1] = 0;
+        return;
+    }
+    double total = 0, positive = 0, negative = 0;
+    constexpr unsigned rings = 96;
+    for (unsigned i = 0; i < rings; i++) {
+        double r = (i + .5) * (5.0 / rings), theta = spread * r;
+        if (theta >= M_PI) break;
+        double sine = sin(theta), a = mu * cos(theta), b = sqrt(1.0 - mu * mu) * sine;
+        double weight = exp(-.5 * r * r) * sine;
+        double average = a >= b ? a : a <= -b ? 0 : (a * acos(-a / b) + sqrt(b * b - a * a)) / M_PI;
+        positive += weight * average;
+        negative += weight * (average - a);
+        total += weight;
+    }
+    residual[0] = (float)(positive / total - mu);
+    residual[1] = (float)(negative / total);
+}
+
 static void scene3d_fill_dfg_table(float* table) {
     constexpr unsigned samples = 4096;
     struct Direction { double azimuth, radical; } directions[samples];
@@ -8049,8 +8321,9 @@ static void scene3d_fill_dfg_table(float* table) {
             float* texel = table + (row * SCENE_DFG_SIZE + col) * 4;
             texel[0] = (float)(scale / samples);
             texel[1] = (float)(bias / samples);
-            texel[2] = 0;
-            texel[3] = 1;
+            // keep the GGX channels and the sampler layout unchanged.
+            double u = (double)col / (SCENE_DFG_SIZE - 1);
+            scene3d_diffuse_ring(u * u, .7 * row / (SCENE_DFG_SIZE - 1), texel + 2);
         }
     }
 }
@@ -11077,6 +11350,8 @@ static NativeGlResource scene3d_mesh_program(Scene3dEntry* entry, const Scene3dP
         for (unsigned slot = SCENE_MAP_CLEARCOAT; slot < SCENE_MAP_COUNT; slot++)
             if (material->maps[slot].id)
                 mapped |= 1u << (slot - SCENE_MAP_CLEARCOAT);
+    if (material->fiber[0] > 0) mapped |= SCENE_FIBER_FEATURE;
+    if (material->relief_depth > 0) mapped |= SCENE_RELIEF_FEATURE;
     if (material->transmission)
         mapped |= SCENE_TRANSMISSION_FEATURE;
     mapped |= (unsigned)mesh->geometry->topology << SCENE_DRAWABLE_SHIFT;
@@ -11104,6 +11379,7 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
         !scene3d_uniform(entry, program, "opaque", &opaque, 1) ||
         !scene3d_uniform(entry, program, "emissive", material->emissive, 3) ||
         !scene3d_uniform(entry, program, "pbr", material->pbr, 2) ||
+        !scene3d_uniform(entry, program, "skin_diffusion", material->skin_diffusion, 4) ||
         !scene3d_uniform(entry, program, "mtoon", &toon, 1) ||
         !scene3d_uniform(entry, program, "mtoon_shade", material->mtoon_colors[SCENE_TOON_SHADE], 3) ||
         !scene3d_uniform(entry, program, "mtoon_shading", material->mtoon_values, 3) ||
@@ -11119,7 +11395,9 @@ static bool scene3d_bind_material(Scene3dEntry* entry, NativeGlResource program,
         return false;
     if (!material->physical)
         return true;
-    if (!scene3d_uniform(entry, program, "fresnel_rim", material->fresnel_rim, 3))
+    if (!scene3d_uniform(entry, program, "iris_centers", material->iris_centers, 4) ||
+        !scene3d_uniform(entry, program, "cornea", material->cornea, 4) ||
+        !scene3d_uniform(entry, program, "fresnel_rim", material->fresnel_rim, 3))
         return false;
     const float* values = material->physical_values;
     float layers[] = {values[SCENE_COAT_FACTOR], values[SCENE_COAT_ROUGHNESS], values[SCENE_SHEEN_FACTOR],
@@ -11145,12 +11423,14 @@ static bool scene3d_prepare_wide_morph(Scene3dEntry* entry, Scene3dMesh* mesh) {
         !memcmp(geometry->wide_morph_last_weights, mesh->wide_morph_weights, bytes)) return true;
     // The shared buffer is refreshed per consumer, so meshes may pose one geometry independently.
     if (!scene3d_blend_morph(geometry->wide_morph_source, mesh->wide_morph_weights, geometry->morph_count,
-                             geometry->wide_morph_vertices, geometry->vertex_stride,
-                             geometry->offsets[8], geometry->offsets[10]))
+                             geometry->wide_morph_vertices, SCENE_MORPH_STRIDE, 0, 3 * sizeof(float)))
         return scene3d_fail(entry, "invalid wide morph blend");
-    if (!native_gl_buffer_update(entry->graphics, geometry->vertices, geometry->wide_morph_vertices,
-                                 (size_t)geometry->vertex_stride * geometry->vertex_count))
+    const size_t upload_bytes = (size_t)SCENE_MORPH_STRIDE * geometry->vertex_count;
+    if (!native_gl_buffer_update(entry->graphics, geometry->vertices, geometry->wide_morph_vertices, upload_bytes,
+                                 geometry->offsets[8]))
         return scene3d_fail(entry, native_gl_diagnostic(entry->graphics));
+    entry->stats.pose_morph_uploads++;
+    entry->stats.pose_morph_upload_bytes += upload_bytes;
     memcpy(geometry->wide_morph_last_weights, mesh->wide_morph_weights, bytes);
     geometry->wide_morph_uploaded = true;
     return true;
@@ -11237,6 +11517,36 @@ static bool scene3d_draw_mesh(Scene3dEntry* entry, const Scene3dPass& pass, Scen
     }
     // the pose pass freezes materials for this pass. Only tangent availability
     // can change these uniforms when another mesh uses the same material.
+    if (material->fiber[0] > 0) {
+        if (mesh->geometry->topology != SCENE_TRIANGLES ||
+            (material->fiber[1] > 0 && (!material->maps[SCENE_MAP_OCCLUSION].id ||
+                                        !scene3d_tangent_compatible(mesh, SCENE_MAP_OCCLUSION))))
+            return scene3d_fail(entry, "fibers need triangles and packed flow needs tangents and unscaled UV0");
+        if (!scene3d_uniform(entry, program, "fiber", material->fiber, 2))
+            return false;
+    }
+    if (material->cornea[3] > 0 && !scene3d_tangent_compatible(mesh, SCENE_MAP_BASE))
+        return scene3d_fail(entry, "corneal refraction needs tangents and unscaled UV0");
+    if (material->relief_depth > 0) {
+        // These belong to the current mesh even when several draws share a
+        // material. Wide morphs expose their original weights before blending.
+        if (!material->maps[SCENE_MAP_OCCLUSION].id || mesh->geometry->topology != SCENE_TRIANGLES)
+            return scene3d_fail(entry, "morph relief requires a triangle mesh and an occlusion texture");
+        const float* weights = mesh->wide_morph_weights ? mesh->wide_morph_weights : mesh->morph_weights;
+        float pairs[2][4] = {};
+        for (unsigned i = 0; i < 6; ++i) {
+            float target = material->relief_targets[i];
+            if (!(target < mesh->geometry->morph_count))
+                return scene3d_fail(entry, "relief target outside morph weight vector");
+            pairs[i%2][i/2] = fminf(fmaxf(weights[(unsigned)target], 0), 1);
+        }
+        pairs[0][3] = material->relief_depth;
+        if (!scene3d_uniform(entry, program, "relief_weights_a", pairs[0], 4) ||
+            !scene3d_uniform(entry, program, "relief_weights_b", pairs[1], 4) ||
+            !scene3d_uniform(entry, program, "relief_axis", material->relief_axis, 3) ||
+            !scene3d_uniform(entry, program, "relief_tint", material->relief_tint, 3))
+            return false;
+    }
     bool normal_tangent = scene3d_tangent_compatible(mesh, SCENE_MAP_NORMAL);
     bool coat_tangent = material->physical && scene3d_tangent_compatible(mesh, SCENE_MAP_CLEARCOAT_NORMAL);
     if (state->material != material || state->normal_tangent != normal_tangent || state->coat_tangent != coat_tangent) {
@@ -11363,6 +11673,16 @@ static uint64_t scene3d_mesh_key(uint64_t key, const Scene3dMesh* mesh) {
     add(m->emissive, sizeof(m->emissive));
     add(m->fresnel_rim, sizeof(m->fresnel_rim));
     add(m->pbr, sizeof(m->pbr));
+    if (m->relief_depth > 0) {
+        add(&m->relief_depth, sizeof(m->relief_depth));
+        add(m->relief_targets, sizeof(m->relief_targets));
+        add(m->relief_axis, sizeof(m->relief_axis));
+        add(m->relief_tint, sizeof(m->relief_tint));
+    }
+    if (m->fiber[0] > 0) add(m->fiber, sizeof(m->fiber));
+    add(m->skin_diffusion, sizeof(m->skin_diffusion));
+    add(m->iris_centers, sizeof(m->iris_centers));
+    add(m->cornea, sizeof(m->cornea));
     add(m->mtoon_colors, sizeof(m->mtoon_colors));
     add(m->mtoon_values, sizeof(m->mtoon_values));
     add(m->mtoon_uv_motion, sizeof(m->mtoon_uv_motion));

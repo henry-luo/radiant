@@ -162,8 +162,9 @@ static void image_surface_apply_svg_metadata(ImageSurface* surface,
 
 ImageFormat image_surface_format_from_codec(ImageCodecFormat format) {
     static const ImageFormat formats[] = {IMAGE_FORMAT_UNKNOWN, IMAGE_FORMAT_PNG, IMAGE_FORMAT_JPEG,
-        IMAGE_FORMAT_GIF, IMAGE_FORMAT_WEBP, IMAGE_FORMAT_AVIF, IMAGE_FORMAT_BMP, IMAGE_FORMAT_TIFF, IMAGE_FORMAT_ICO};
-    return format >= IMAGE_CODEC_UNKNOWN && format <= IMAGE_CODEC_ICO ? formats[format] : IMAGE_FORMAT_UNKNOWN;
+        IMAGE_FORMAT_GIF, IMAGE_FORMAT_WEBP, IMAGE_FORMAT_AVIF, IMAGE_FORMAT_BMP, IMAGE_FORMAT_TIFF, IMAGE_FORMAT_ICO,
+        IMAGE_FORMAT_KTX2};
+    return format >= IMAGE_CODEC_UNKNOWN && format <= IMAGE_CODEC_KTX2 ? formats[format] : IMAGE_FORMAT_UNKNOWN;
 }
 
 void image_surface_apply_orientation_metadata(ImageSurface* surface, int orientation) {
