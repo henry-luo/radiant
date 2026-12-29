@@ -750,6 +750,7 @@ typedef enum {
     IMAGE_FORMAT_BMP,
     IMAGE_FORMAT_TIFF,
     IMAGE_FORMAT_ICO,
+    IMAGE_FORMAT_KTX2,
 } ImageFormat;
 
 typedef enum {
