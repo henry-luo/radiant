@@ -1457,7 +1457,11 @@ static void layout_flex_item_content_pass(LayoutContext* lycon, ViewBlock* flex_
         float content_end = lycon->block.line_clamped &&
                 lycon->block.line_clamp_advance_y >= 0.0f
             ? lycon->block.line_clamp_advance_y : lycon->block.advance_y;
-        flex_item->content_height = content_end - content_y_offset;
+        // table layout advances to the outer border. Flex adds both box edges
+        // when refining the cross size, so pass the content box only.
+        flex_item->content_height = flex_item->display.inner == CSS_VALUE_TABLE
+            ? layout_content_size_from_border_box(flex_item, content_end, false)
+            : content_end - content_y_offset;
         layout_finalize_line_clamp(lycon, flex_item);
     }
     DomNode* rendered_child = layout_render_child_list(flex_item->as_element());

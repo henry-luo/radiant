@@ -1425,13 +1425,11 @@ static float intrinsic_table_structure_height(LayoutContext* lycon, DomElement* 
         total_height += child_height;
     }
 
-    if (intrinsic_is_table_box(elem) && elem->tag() == MARKUP_NAME_TABLE) {
-        ViewTable* table = lam::unsafe_view_table_storage(elem);
-        if (table && table->table_storage() && !table->table_storage()->border_collapse) {
-            // Intrinsic table height must include the outer border-spacing gaps;
-            // otherwise a flex/grid query sees a shorter table than table layout.
-            int row_count = intrinsic_table_row_count(elem);
-            total_height += table->table_storage()->border_spacing_v * (row_count + 1);
+    if (intrinsic_is_table_box(elem) && !layout_table_has_collapsed_borders(lycon, elem)) {
+        // separated borders have a gap at both outside edges as well as between rows.
+        int row_count = intrinsic_table_row_count(elem);
+        if (row_count > 0) {
+            total_height += layout_table_border_spacing(lycon, elem).vertical * (row_count + 1);
         }
     }
     return total_height;
@@ -2235,6 +2233,7 @@ IntrinsicSizes layout_measure_text_intrinsic_lines(LayoutContext* lycon,
         result.min_content = min_run.minimum;
         result.max_content = max(result.max_content, widths.max_content);
         if (first_line) result.first_line_max = widths.max_content;
+        else if (newline) result.interior_line_max = max(result.interior_line_max, widths.max_content);
         result.last_line_max = widths.max_content;
         if (vertical_text_extent && (line_length > 0 || newline)) {
             constrained_block_extent += (float)packing.line_count * options.vertical_line_advance;
@@ -3477,17 +3476,22 @@ void layout_intrinsic_apply_first_line_indent(
     }
 }
 
-static void intrinsic_record_first_inline_break(
-        float text_indent, float first_child_min, float nonfirst_min_max,
-        float* inline_max, float* inline_min, float* first_break_sum,
-        bool* has_forced_break) {
-    if (*has_forced_break) return;
-    if (text_indent != 0.0f) {
-        layout_intrinsic_apply_first_line_indent(text_indent, first_child_min,
-            nonfirst_min_max, inline_max, inline_min);
+static void intrinsic_record_inline_break(IntrinsicSizes* sizes,
+        float text_indent, LayoutIntrinsicMinRun* run, float* inline_max, float* inline_min) {
+    if (sizes->has_forced_break) {
+        sizes->interior_line_max = max(sizes->interior_line_max, *inline_max);
+        return;
     }
-    *first_break_sum = *inline_max;
-    *has_forced_break = true;
+    if (text_indent != 0.0f) {
+        // both <br> and a preserved newline seal the first segment. Later
+        // siblings must see its indented minimum and the full remaining lines.
+        layout_intrinsic_apply_first_line_indent(text_indent, run->first,
+            max(run->interior, run->tail), inline_max, inline_min);
+        run->first = max(run->first + text_indent, 0.0f);
+        run->minimum = *inline_min;
+    }
+    sizes->first_line_max = *inline_max;
+    sizes->has_forced_break = true;
 }
 
 static bool intrinsic_ratio_width_uses_border_box(ViewBlock* view, DomElement* element) {
@@ -4761,50 +4765,9 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
             // authored table font before their contributions are measured.
             layout_refresh_anonymous_table_fixup_inheritance(
                 lycon, element, lycon->font.style);
-            float border_spacing = 0;
             bool border_collapse = layout_table_has_collapsed_borders(lycon, element);
-            if (border_collapse) {
-                // CSS 2.1 §17.6.2 suppresses border-spacing for collapsed borders.
-                border_spacing = 0.0f;
-            } else if (element->table_prop()) {
-                border_spacing = element->table_prop()->border_spacing_h;
-            } else {
-                // Table metadata not yet created during intrinsic measurement.
-                // Read border-spacing from CSS, inherited computed values, or UA defaults.
-                bool found_css = false;
-                if (element->specified_style) {
-                    CssDeclaration* bs_decl = style_tree_get_declaration(
-                        element->specified_style, CSS_PROPERTY_BORDER_SPACING);
-                    if (bs_decl && bs_decl->value) {
-                        LayoutBorderSpacingValue resolved =
-                            layout_resolve_border_spacing_value(lycon, bs_decl->value);
-                        if (resolved.resolved) {
-                            border_spacing = resolved.horizontal;
-                            found_css = true;
-                        } else if (resolved.keep_inheriting) {
-                            float inherited_spacing_v = 0.0f;
-                            found_css = layout_inherit_table_border_spacing(
-                                lycon, element, &border_spacing, &inherited_spacing_v);
-                        }
-                    }
-                }
-                if (!found_css && element->tag() == MARKUP_NAME_TABLE) {
-                    // HTML UA default: 2px border-spacing for <table>
-                    border_spacing = 2.0f;
-                    // Check cellspacing attribute override
-                    const char* cs = element->get_attribute("cellspacing");
-                    if (cs) {
-                        border_spacing = (float)str_to_double_default(cs, strlen(cs), 0.0);
-                    }
-                } else if (!found_css) {
-                    // CSS 2.1 §17.6.1: border-spacing is inherited. Anonymous
-                    // table boxes have no TableProp during intrinsic sizing, but
-                    // their shrink-to-fit width must still include inherited spacing.
-                    float inherited_spacing_v = 0.0f;
-                    layout_inherit_table_border_spacing(
-                        lycon, element, &border_spacing, &inherited_spacing_v);
-                }
-            }
+            float border_spacing = border_collapse ? 0.0f
+                : layout_table_border_spacing(lycon, element).horizontal;
 
             // CSS Tables §4.1: Table intrinsic width = sum of per-column
             // intrinsic widths, NOT max of per-row sums. Each column's
@@ -5468,12 +5431,6 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
     bool inline_run_ends_with_collapsible_space = false;
     float first_inline_child_min = -1.0f;  // First inline child's min-content (for text-indent)
     float nonfirst_inline_min_max = 0.0f;  // Max min-content of non-first inline children (for neg text-indent)
-    // CSS Text 3 §5.2: Track forced line breaks in inline content for propagation
-    // to parent's inline run accumulation. first_inline_break_sum captures the
-    // inline_max_sum at the point of the first forced break.
-    bool inline_has_forced_break = false;
-    float first_inline_break_sum = 0.0f;  // inline_max_sum before first forced break
-
     // CSS 2.1 §16.1: text-indent applies to the first formatted line of a block container.
     // Pre-compute text-indent so it's available for <br> forced break handling.
     float text_indent = 0.0f;
@@ -5970,18 +5927,8 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
                 strcmp(child->as_element()->node_name(), "br") == 0;
             if (is_br_element) {
                 layout_intrinsic_break_min_run(&inline_min_run);
-                bool first_forced_break = !inline_has_forced_break;
-                // Finalize first-line indent and propagation state before flushing.
-                intrinsic_record_first_inline_break(
-                    text_indent, first_inline_child_min, nonfirst_inline_min_max,
-                    &inline_max_sum, &inline_min_sum, &first_inline_break_sum,
-                    &inline_has_forced_break);
-                if (first_forced_break && text_indent < 0.0f) {
-                    // Later lines must not resurrect the unindented first
-                    // segment through the shared minimum accumulator.
-                    inline_min_run.minimum = inline_min_sum;
-                    inline_min_run.first = max(inline_min_run.first + text_indent, 0.0f);
-                }
+                intrinsic_record_inline_break(&sizes, text_indent, &inline_min_run,
+                    &inline_max_sum, &inline_min_sum);
                 // Flush the current inline run
                 sizes.max_content = max(sizes.max_content, inline_max_sum);
                 sizes.min_content = max(sizes.min_content, inline_min_sum);
@@ -5999,12 +5946,13 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
             // break flushes the run; the last line starts a new run.
             bool child_is_atomic_inline = child->is_element() &&
                 layout_intrinsic_element_is_atomic_inline(child->as_element());
-            if (child_sizes.has_forced_break && !child_is_atomic_inline) {
+            bool splits_line = child_sizes.has_forced_break && !child_is_atomic_inline;
+            float last_line_max = child_sizes.last_line_max;
+            if (splits_line) {
                 // An atomic inline-level box contains its own formatting context;
                 // descendant forced breaks cannot split the containing inline run.
                 // Add first line to current inline run
                 float first_line_max = child_sizes.first_line_max;
-                float last_line_max = child_sizes.last_line_max;
                 if (child->is_element() &&
                     intrinsic_element_box_decoration_break(child->as_element()) !=
                         CSS_VALUE_CLONE) {
@@ -6029,21 +5977,6 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
                     inline_max_sum += intrinsic_inline_start_margin(
                         lycon, child->as_element());
                 }
-                // Finalize first-line indent and propagation state before flushing.
-                intrinsic_record_first_inline_break(
-                    text_indent, first_inline_child_min, nonfirst_inline_min_max,
-                    &inline_max_sum, &inline_min_sum, &first_inline_break_sum,
-                    &inline_has_forced_break);
-                // Flush the current inline run (this is a forced line break)
-                // vertical physical width already comes from the measured block stack, not inline overflow.
-                if (!element_inline_axis_is_vertical) {
-                    sizes.max_content = max(sizes.max_content, inline_max_sum);
-                    // The internal max-content covers the widest internal line
-                    sizes.max_content = max(sizes.max_content, child_sizes.max_content);
-                }
-                // Start new inline run with the last line width
-                inline_max_sum = last_line_max;
-                inline_run_ends_with_collapsible_space = false;
             } else {
                 bool break_before_child = explicit_box_decoration_run_sizing &&
                     (inline_run_ends_with_collapsible_space ||
@@ -6087,8 +6020,25 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
                 inline_run_ends_with_collapsible_space =
                     child_sizes.max_content > 0.0f && intrinsic_node_has_collapsible_space_at_edge(child, true);
             }
+            // the text before a preserved newline can join the preceding inline.
             layout_intrinsic_append_min_run(lycon, &inline_min_run, child, child_sizes);
             inline_min_sum = max(inline_min_sum, inline_min_run.minimum);
+            if (splits_line) {
+                intrinsic_record_inline_break(&sizes, text_indent, &inline_min_run,
+                    &inline_max_sum, &inline_min_sum);
+                // Flush the current inline run (this is a forced line break)
+                // vertical physical width already comes from the measured block stack, not inline overflow.
+                if (!element_inline_axis_is_vertical) {
+                    sizes.max_content = max(sizes.max_content, inline_max_sum);
+                    // first and last lines join their neighbors. Reusing the child's
+                    // whole maximum here would restore an unindented first line.
+                    sizes.interior_line_max = max(sizes.interior_line_max, child_sizes.interior_line_max);
+                    sizes.max_content = max(sizes.max_content, sizes.interior_line_max);
+                }
+                // Start new inline run with the last line width
+                inline_max_sum = last_line_max;
+                inline_run_ends_with_collapsible_space = false;
+            }
             // Track first inline child's min-content for text-indent calculation
             if (first_inline_child_min < 0) {
                 first_inline_child_min = child_sizes.first_segment_min >= 0.0f
@@ -6378,7 +6328,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
         // CSS 2.1 §16.1: text-indent applies to the first formatted line.
         // If a forced break (<br>) already flushed the first line with text-indent
         // applied, skip indent here — it only applies to the first line.
-        if (!inline_has_forced_break && text_indent != 0) {
+        if (!sizes.has_forced_break && text_indent != 0) {
             layout_intrinsic_apply_first_line_indent(
                 text_indent, first_inline_child_min, nonfirst_inline_min_max,
                 &inline_max_sum, &inline_min_sum);
@@ -6424,11 +6374,7 @@ IntrinsicSizes measure_element_intrinsic_widths(LayoutContext* lycon, DomElement
         // CSS Text 3 §5.2: Propagate forced break info for inline spans.
         // This allows the parent to split its inline run when this element
         // contains preserved newlines that create forced line breaks.
-        if (inline_has_forced_break) {
-            sizes.has_forced_break = true;
-            sizes.first_line_max = first_inline_break_sum;
-            sizes.last_line_max = inline_max_sum;
-        }
+        if (sizes.has_forced_break) sizes.last_line_max = inline_max_sum;
         // CSS Text §5.5: nowrap governs this owner's seams. An explicit
         // break or an opportunity inside a wrapping child survives here.
         if (!sizes.has_min_content_break && get_text_wrap_mode_value(element, lycon) == CSS_VALUE_NOWRAP) {
@@ -7496,28 +7442,17 @@ static float calculate_max_content_height_uncached(LayoutContext* lycon, DomNode
     bool has_intrinsic_height_constraint =
         layout_intrinsic_min_size_keyword(view, false) != CSS_VALUE__UNDEF ||
         layout_intrinsic_max_size_keyword(view, false) != CSS_VALUE__UNDEF;
+    bool cell_height_floor = false;
     if (!ignore_definite_block_size && !has_intrinsic_height_constraint &&
         !contain_intrinsic_height_auto &&
         explicit_height > 0.0f) {
-        // Intrinsic min/max block-size keywords resolve from content; a specified
-        // height must not short-circuit that contribution before the keyword is used.
-
-        // Check box-sizing: if border-box, the height already includes padding/border
-        // Only add padding/border for content-box (default)
-        bool is_border_box = intrinsic_view_uses_border_box(view, element);
-
-        if (!is_border_box && view->bound) {
-            // content-box: height is content only, add padding and border
-            if (view->boundary_mut()->padding.top >= 0) explicit_height += view->boundary_mut()->padding.top;
-            if (view->boundary_mut()->padding.bottom >= 0) explicit_height += view->boundary_mut()->padding.bottom;
-            if (view->boundary()->border) {
-                explicit_height += view->boundary()->border->width.top;
-                explicit_height += view->boundary()->border->width.bottom;
-            }
+        // CSS 2 §17.5.3: an explicit cell height floors the row. Measure
+        // taller content before the parent assigns the table's cross size.
+        cell_height_floor = node_is_table_cell_like(element);
+        if (!cell_height_floor) {
+            return intrinsic_view_uses_border_box(view, element) ? explicit_height
+                : layout_border_size_from_content_box(view, explicit_height, false);
         }
-        // For border-box, given_height already includes padding/border, return as-is
-
-        return explicit_height;
     }
 
     // ratio and replaced-height contributions use the resolved child width, not parent free space.
@@ -8264,6 +8199,9 @@ static float calculate_max_content_height_uncached(LayoutContext* lycon, DomNode
     if (view->bound && view->boundary_mut()->border) {
         border_top = view->boundary()->border->width.top;
         border_bottom = view->boundary()->border->width.bottom;
+    } else if (cell_height_floor) {
+        get_intrinsic_box_side_widths_from_css(
+            lycon, element, false, true, padding_base, &border_top, &border_bottom);
     }
 
     // CSS 2.1 §8.3.1: The last child's margin-bottom does not collapse through the
@@ -8273,7 +8211,13 @@ static float calculate_max_content_height_uncached(LayoutContext* lycon, DomNode
         height += prev_margin_bottom;
     }
 
-    height += pad_top + pad_bottom + border_top + border_bottom;
+    float decoration = pad_top + pad_bottom + border_top + border_bottom;
+    height += decoration;
+    if (cell_height_floor) {
+        float minimum = intrinsic_view_uses_border_box(view, element)
+            ? explicit_height : explicit_height + decoration;
+        height = max(height, minimum);
+    }
 
     if (aspect_ratio_min_height > 0.0f) {
         bool ratio_uses_border_box = !layout_aspect_ratio_uses_content_box(view) &&

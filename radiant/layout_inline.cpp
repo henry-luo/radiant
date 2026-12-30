@@ -1322,10 +1322,22 @@ static bool inline_span_has_content_before(ViewSpan* ancestor, View* descendant)
     return false;
 }
 
+static LayoutInlineDecorationEdges split_inline_edges(ViewSpan* span) {
+    LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(span);
+    if (edges.left || edges.right || (!edges.top && !edges.bottom)) return edges;
+    for (View* child = span->first_child; child; child = child->next()) {
+        if (layout_view_has_line_content(child) && !layout_inline_child_is_block_split(child))
+            return edges;
+    }
+    // CSSOM View excludes zero-width continuations. A block by itself
+    // contributes its own box without its inline parent's vertical edges.
+    return {};
+}
+
 static void record_block_in_inline_split_chain(ViewSpan* span) {
     if (!span || span->width < 0.0f || span->height < 0.0f) return;
 
-    LayoutInlineDecorationEdges edges = layout_inline_decoration_edges(span);
+    LayoutInlineDecorationEdges edges = split_inline_edges(span);
     float top_edge = roundf(edges.top);
     float bottom_edge = roundf(edges.bottom);
     float fragment_min_x = span->x;
@@ -1802,16 +1814,17 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
         ? min(visual_min_y, parent_border_top_y) : parent_border_top_y;
     float final_max_y = span->has_split_inline_fragment_union()
         ? max(visual_max_y, parent_border_bottom_y) : parent_border_bottom_y;
-    auto include_empty_decoration = [&]() {
-        // an empty decoration supplies a fragment of its own. A filled child's
-        // padding and border can protrude beyond the parent's font box (CSS 2 §10.6.1).
+    auto include_decoration_fragments = [&]() {
+        // a block splits every enclosing inline. The decorated continuations
+        // belong to the ancestor's fragment union, unlike ordinary child ink.
         for (View* descendant = span->first_child; descendant; descendant = descendant->next()) {
             ViewSpan* child_span = lam::view_as<RDT_VIEW_INLINE>(descendant);
             if (!child_span || layout_view_is_out_of_flow(descendant) ||
                 ruby_annotation_is_outside_base_bounds(span, descendant)) continue;
             LayoutInlineDecorationEdges child_edges = layout_inline_decoration_edges(child_span);
-            if ((child_edges.top != 0.0f || child_edges.bottom != 0.0f) &&
-                    layout_span_children_have_no_line_content(child_span)) {
+            if (child_span->has_split_inline_fragment_union() ||
+                    ((child_edges.top != 0.0f || child_edges.bottom != 0.0f) &&
+                     layout_span_children_have_no_line_content(child_span))) {
                 final_min_y = min(final_min_y, get_child_static_y(child_span));
                 final_max_y = max(final_max_y, get_child_static_bottom(child_span));
             }
@@ -1834,8 +1847,9 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
         min_x = min(min_x, split->min_x);
         max_x = max(max_x, split->max_x);
         // the ledger stores the inline's own font boxes, not atomic descendant overflow.
-        final_min_y = split->min_y - roundf(edges.top);
-        final_max_y = split->max_y + roundf(edges.bottom);
+        LayoutInlineDecorationEdges split_edges = split_inline_edges(span);
+        final_min_y = split->min_y - roundf(split_edges.top);
+        final_max_y = split->max_y + roundf(split_edges.bottom);
         // later atomic siblings can raise a trailing baseline after the split
         // ledger was recorded; include the finalized direct text font boxes.
         for (View* fragment = span->first_child; fragment; fragment = fragment->next()) {
@@ -1848,12 +1862,12 @@ static void compute_span_content_bounds(ViewSpan* span, bool is_multi_line, Font
             }
         }
         content_width = max_x - min_x;
-        include_empty_decoration();
+        include_decoration_fragments();
         layout_set_view_geometry(span, min_x, final_min_y,
                                  content_width, final_max_y - final_min_y);
         return;
     }
-    include_empty_decoration();
+    include_decoration_fragments();
     if (span->has_inline_fragment_union()) {
         // CSS Display 3: text participating through a display:contents inline
         // ancestor still contributes to the enclosing inline box's fragments.

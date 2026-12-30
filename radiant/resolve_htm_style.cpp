@@ -54,24 +54,30 @@ static RdtVideoCallbacks media_callbacks = {
     media_video_size_known
 };
 
-static FormControlProp* ensure_form_control_prop(LayoutContext* lycon, ViewBlock* block,
-                                                 FormControlType control_type,
-                                                 bool* out_created) {
-    if (out_created) *out_created = false;
-    if (!lycon || !block) return nullptr;
-    if (block->form_control()) {
-        return block->form_storage();
+static bool begin_html_form_control(LayoutContext* lycon, ViewBlock* block,
+                                    FormControlType control_type) {
+    FormControlProp* form = block->form_control();
+    if (!form) {
+        form = block->ensure_form(lycon->doc->view_tree);
+        form_control_prop_init(form);
+        form->control_type = control_type;
     }
 
-    FormControlProp* form = block->ensure_form(lycon->doc->view_tree);
-    form_control_prop_init(form);
-    form->control_type = control_type;
+    // :placeholder-shown or a script can read the live value before layout.
+    // seed HTML defaults and queue validation once, preserving that value.
+    if (form->html_initialized) return false;
+    form->html_initialized = true;
+    radiant_queue_behavior_init_control(lycon->doc, block);
+    return true;
+}
 
-    // F8/ES19: a control just became live, so retain this candidate for the
-    // post-layout init phase rather than rescanning the document.
-    if (lycon->doc) radiant_queue_behavior_init_control(lycon->doc, block);
-    if (out_created) *out_created = true;
-    return form;
+static void resolve_html_placeholder(ViewBlock* block) {
+    FormControlProp* form = block->form_storage();
+    const char* previous = form->placeholder;
+    form->placeholder = block->get_attribute("placeholder", &form->placeholder_length);
+    if (form->tc_initialized && previous != form->placeholder) {
+        tc_refresh_placeholder_shown(block, form);
+    }
 }
 
 static void apply_html_form_state_attributes(LayoutContext* lycon, ViewBlock* block,
@@ -1935,9 +1941,9 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         break;
     case MARKUP_NAME_BUTTON: {
         // button: centered text, some padding, inline-block display with flow inner
-        bool form_created = false;
-        ensure_form_control_prop(lycon, block, FORM_CONTROL_BUTTON, &form_created);
-        if (form_created) apply_html_form_state_attributes(lycon, block, false, false);
+        if (begin_html_form_control(lycon, block, FORM_CONTROL_BUTTON)) {
+            apply_html_form_state_attributes(lycon, block, false, false);
+        }
 
         block->display.outer = CSS_VALUE_INLINE_BLOCK;
         block->display.inner = CSS_VALUE_FLOW;  // button has flow children
@@ -1955,9 +1961,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         break;
     }
     case MARKUP_NAME_INPUT: {
-        bool form_created = false;
-        ensure_form_control_prop(lycon, block, FORM_CONTROL_TEXT, &form_created);
-        if (form_created) {
+        if (begin_html_form_control(lycon, block, FORM_CONTROL_TEXT)) {
             // Parse state attributes and seed canonical StateStore state.
             DocState* state = (DocState*)lycon->doc->state;
             block->form_storage()->state_ref = state;
@@ -1972,8 +1976,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         block->form_storage()->control_type = get_input_control_type(type);
         block->form_storage()->value = block->get_attribute(
             "value", &block->form_storage()->attribute_value_length);
-        block->form_storage()->placeholder = block->get_attribute(
-            "placeholder", &block->form_storage()->placeholder_length);
+        resolve_html_placeholder(block);
         block->form_storage()->name = block->get_attribute("name");
 
         const char* size_attr = block->get_attribute("size");
@@ -2135,9 +2138,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         break;
     }
     case MARKUP_NAME_SELECT: {
-        bool form_created = false;
-        ensure_form_control_prop(lycon, block, FORM_CONTROL_SELECT, &form_created);
-        if (form_created) {
+        if (begin_html_form_control(lycon, block, FORM_CONTROL_SELECT)) {
             block->form_storage()->name = block->get_attribute("name");
             apply_html_form_state_attributes(lycon, block, false, false);
             // count options before normalizing the retained selection.
@@ -2220,12 +2221,8 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
         break;
     }
     case MARKUP_NAME_TEXTAREA: {
-        bool form_created = false;
-        ensure_form_control_prop(lycon, block, FORM_CONTROL_TEXTAREA, &form_created);
-        if (form_created) {
+        if (begin_html_form_control(lycon, block, FORM_CONTROL_TEXTAREA)) {
             block->form_storage()->name = block->get_attribute("name");
-            block->form_storage()->placeholder = block->get_attribute(
-                "placeholder", &block->form_storage()->placeholder_length);
             apply_html_form_state_attributes(lycon, block, true, false);
             // Parse cols/rows
             const char* cols_attr = block->get_attribute("cols");
@@ -2233,6 +2230,7 @@ static void apply_element_default_style_impl(LayoutContext* lycon, DomNode* elmt
             if (cols_attr) block->form_storage()->cols = (int)str_to_int64_default(cols_attr, strlen(cols_attr), 0);
             if (rows_attr) block->form_storage()->rows = (int)str_to_int64_default(rows_attr, strlen(rows_attr), 0);
         }
+        resolve_html_placeholder(block);
         block->display.outer = CSS_VALUE_INLINE_BLOCK;
         block->ensure_block(lycon);
         // HTML form controls use their UA normal line-height unless authored CSS overrides it.

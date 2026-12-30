@@ -300,7 +300,7 @@ protected:
         InputManager::destroy_global();
     }
 
-    void load(const char* source) {
+    void load_before_layout(const char* source) {
         ASSERT_EQ(write_text_file_atomic("temp/radiant_dynamic_layout.html", source), 0);
         char* path = file_realpath("temp/radiant_dynamic_layout.html");
         ASSERT_NE(path, nullptr);
@@ -311,6 +311,10 @@ protected:
         mem_free(url);
         ASSERT_NE(document, nullptr);
         ui.document = lam::up(document);
+    }
+
+    void load(const char* source) {
+        ASSERT_NO_FATAL_FAILURE(load_before_layout(source));
         layout_html_doc(&ui, document, false);
     }
 
@@ -2603,6 +2607,32 @@ TEST_F(DynamicLayoutTest, LegacyClipResolvesLengthsInheritanceAndAutoEdgesAfterS
     EXPECT_FALSE(render_clip_legacy_geometry(lam::view_require_block(child), &clip));
 }
 
+TEST_F(DynamicLayoutTest, EarlyValueReadsPreserveFormDefaultsAndQueueValidation) {
+    ASSERT_NO_FATAL_FAILURE(load_before_layout(
+        "<!doctype html><input id='field' required placeholder='Example'>"
+        "<textarea id='notes' readonly cols='12' placeholder='Notes'>draft</textarea>"));
+    DomElement* field = element("field");
+    DomElement* notes = element("notes");
+    ASSERT_TRUE(field && notes);
+    // a selector can request the current value before HTML style resolution.
+    tc_ensure_init(field);
+    tc_ensure_init(notes);
+    DocState* state = (DocState*)document->state;
+    ASSERT_NE(state, nullptr);
+    layout_html_doc(&ui, document, false);
+    ASSERT_TRUE(document->behavior_init_pending);
+    ASSERT_NE(document->behavior_init_controls, nullptr);
+    EXPECT_EQ(document->behavior_init_controls->length, 2);
+    EXPECT_TRUE(form_control_is_required(state, field));
+    EXPECT_TRUE(form_control_is_readonly(state, notes));
+    EXPECT_TRUE(state_get_bool(state, field, STATE_PLACEHOLDER));
+    EXPECT_FALSE(state_get_bool(state, notes, STATE_PLACEHOLDER));
+    ASSERT_NE(notes->form_storage(), nullptr);
+    EXPECT_EQ(notes->form_storage()->cols, 12);
+    EXPECT_STREQ(notes->form_storage()->current_value, "draft");
+    EXPECT_EQ(notes->form_storage()->selection_start, 5u);
+}
+
 TEST_F(DynamicLayoutTest, OptionalViewGroupsFollowRetainedStyleAndInputTypeChanges) {
     load("<!doctype html><style>"
          "input[type=text]::placeholder{color:red;opacity:.5;font-size:20px}"
@@ -4382,6 +4412,71 @@ TEST_F(DynamicLayoutTest, NegativeIndentDoesNotReappearAfterForcedBreak) {
          "<span style='display:inline-block;width:12px;height:12px'></span></div></body>");
     ASSERT_NE(document, nullptr);
     EXPECT_FLOAT_EQ(element("box")->width, 30.0f);
+}
+
+TEST_F(DynamicLayoutTest, PreservedNewlinesIndentOnlyTheFirstIntrinsicLine) {
+    load("<!doctype html><style>@font-face{font-family:Ahem;src:url('../test/layout/data/font/Ahem.ttf')}"
+         "pre{float:left;clear:left;font:12px Ahem;border:3px solid;text-indent:-3em}"
+         "i{display:inline-block;width:5em;height:1em}b{display:inline-block;width:1em;height:1em}"
+         "</style><div style='width:1px'><pre id=min><i></i>\n<b></b></pre></div>"
+         "<pre id=pref><i></i>\n<b></b></pre><pre id=last><b></b>\n<i></i></pre>"
+         "<pre id=text>XXXXX\nX</pre><pre id=middle>XXXXX\nXXXX\nX</pre>");
+    ASSERT_NE(document, nullptr);
+    // the 60px first line contributes 24px, subsequent lines contribute their full width.
+    EXPECT_FLOAT_EQ(element("min")->width, 30.0f);
+    EXPECT_FLOAT_EQ(element("pref")->width, 30.0f);
+    EXPECT_FLOAT_EQ(element("last")->width, 66.0f);
+    EXPECT_FLOAT_EQ(element("text")->width, 30.0f);
+    EXPECT_FLOAT_EQ(element("middle")->width, 54.0f);
+}
+
+TEST_F(DynamicLayoutTest, SplitInlineAncestorsIncludeDecoratedContinuations) {
+    load("<!doctype html><style>body{margin:0;font:16px Times}b{display:block}</style>"
+         "<div><span id=outer>First<span id=inner style='border:5px solid'>"
+         "<b>Second</b></span>Third</span></div>"
+         "<div><span id=plain>First<b>Second</b>Third</span></div>"
+         "<div><span>First<span id=empty style='border-block:5px solid'>"
+         "<b id=middle>Second</b></span>Third</span></div>"
+         "<div><span id=wrapper>First<span style='padding:3px 6px 7px'>"
+         "<b>Second</b></span>Third</span></div>");
+    ASSERT_NE(document, nullptr);
+    for (bool retained : {false, true}) {
+        layout_html_doc(&ui, document, retained);
+        EXPECT_FLOAT_EQ(element("outer")->y, element("inner")->y);
+        EXPECT_FLOAT_EQ(element("outer")->height, element("inner")->height);
+        EXPECT_FLOAT_EQ(element("outer")->height, element("plain")->height + 10.0f);
+        EXPECT_FLOAT_EQ(element("empty")->height, element("middle")->height);
+        EXPECT_FLOAT_EQ(element("wrapper")->height, element("plain")->height + 10.0f);
+    }
+}
+
+TEST_F(DynamicLayoutTest, GridFlexTableMeasuresSeparatedRowGapsBeforeStretch) {
+    load("<!doctype html><style>*{box-sizing:border-box}section{display:grid;grid-template-columns:300px}"
+         "div{display:flex;padding:8px;border-spacing:2px 5px}"
+         "table{flex:0 0 113px;border:2px solid;border-spacing:11px 6px}"
+         "td{height:22px;border:1px solid}</style><section>"
+         "<div id=one><table id=single><tr><td>one</td></tr></table></div>"
+         "<div id=two><table id=multiple style='border-spacing:inherit'>"
+         "<tr><td>one</td></tr><tr><td>two</td></tr></table></div>"
+         "<div style='align-items:flex-start'><table id=start><tr><td>one</td></tr></table></div>"
+         "<div><table id=tall><tr><td style='line-height:30px'>tall</td></tr></table></div>"
+         "</section>");
+    ASSERT_NE(document, nullptr);
+    auto check_sizes = [&]() {
+        EXPECT_FLOAT_EQ(element("single")->height, 38.0f);
+        EXPECT_FLOAT_EQ(element("one")->height, 54.0f);
+        EXPECT_FLOAT_EQ(element("multiple")->height, 63.0f);
+        EXPECT_FLOAT_EQ(element("two")->height, 79.0f);
+        EXPECT_FLOAT_EQ(element("start")->height, 38.0f);
+        // 30px line plus the cell's UA padding, cell borders, row gaps and table borders.
+        EXPECT_FLOAT_EQ(element("tall")->height, 50.0f);
+    };
+    // check the initial assignment before a warm table can supply cached properties.
+    check_sizes();
+    for (bool retained : {false, true}) {
+        layout_html_doc(&ui, document, retained);
+        check_sizes();
+    }
 }
 
 TEST_F(DynamicLayoutTest, WhitespaceBetweenImageAndSvgIsPreserved) {

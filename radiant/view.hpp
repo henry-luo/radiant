@@ -1107,13 +1107,14 @@ typedef struct {
     // inline parents join the edge segments without joining across internal wrap opportunities.
     float last_segment_min = -1.0f;
     float interior_min_content = 0.0f;
-    bool has_min_content_break = false;
-    bool has_used_content_break = false; // includes emergency opportunities excluded from min-content
     // CSS Text 3 §5.2: For inline content with forced line breaks (pre/pre-wrap newlines),
     // the content spans multiple lines. These fields allow the parent's inline run
     // accumulation to split at forced break points rather than summing all lines.
     float first_line_max = -1;  // width before first forced break (-1 = no forced break)
     float last_line_max = -1;   // width after last forced break (-1 = no forced break)
+    float interior_line_max = 0.0f; // complete lines between the two joinable edges
+    bool has_min_content_break = false;
+    bool has_used_content_break = false; // includes emergency opportunities excluded from min-content
     bool has_forced_break = false;
     // Replaced form controls populate min_content/max_content from
     // FormControlProp::intrinsic_width which is already a border-box value.
@@ -4009,6 +4010,7 @@ struct FormControlProp {
     uint8_t appearance_none : 1; // CSS appearance: none — suppress UA-rendered chrome (arrow, etc.)
     uint8_t appearance_base_select : 1; // CSS UI 4 base appearance for customizable select
     uint8_t heap_allocated : 1;
+    uint8_t html_initialized : 1; // DOM reads can allocate storage before HTML defaults run
 
     // Select dropdown properties
     int selected_index;         // Index of currently selected option (0-based, -1 if none)

@@ -3265,16 +3265,13 @@ bool layout_table_has_collapsed_borders(LayoutContext* lycon, DomElement* elemen
     return element->table_prop() && element->table_storage()->border_collapse;
 }
 
-static bool table_inherit_border_spacing(LayoutContext* lycon, DomNode* element,
-        float* spacing_h, float* spacing_v) {
-    return layout_inherit_table_border_spacing(lycon, element, spacing_h, spacing_v);
-}
-
 static void resolve_table_properties(LayoutContext* lycon, DomNode* element, ViewTable* table) {
     if (element->node_type == DOM_NODE_ELEMENT) {
         DomElement* dom_elem = element->as_element();
+        LayoutBorderSpacingValue spacing = layout_table_border_spacing(lycon, dom_elem);
+        table->table_storage()->border_spacing_h = spacing.horizontal;
+        table->table_storage()->border_spacing_v = spacing.vertical;
         if (dom_elem->tag() == MARKUP_NAME_TABLE) {
-            table->table_storage()->border_spacing_h = table->table_storage()->border_spacing_v = layout_html_table_border_spacing(dom_elem);
             const char* rules_attr = dom_elem->get_attribute("rules");
             if (rules_attr) {
                 size_t rules_len = strlen(rules_attr);
@@ -3301,30 +3298,6 @@ static void resolve_table_properties(LayoutContext* lycon, DomNode* element, Vie
                             table->table_storage()->border_collapse = false;
                         }
                     }
-                }
-            }
-            CssDeclaration* spacing_decl = style_tree_get_declaration(
-                dom_elem->specified_style,
-                CSS_PROPERTY_BORDER_SPACING);
-            if (spacing_decl && spacing_decl->value) {
-                CssValue* val = (CssValue*)spacing_decl->value;
-                LayoutBorderSpacingValue resolved =
-                    layout_resolve_border_spacing_value(lycon, val);
-                if (resolved.resolved) {
-                    table->table_storage()->border_spacing_h = resolved.horizontal;
-                    table->table_storage()->border_spacing_v = resolved.vertical;
-                } else if (resolved.keep_inheriting) {
-                    if (!table_inherit_border_spacing(lycon, element, &table->table_storage()->border_spacing_h,
-                            &table->table_storage()->border_spacing_v)) {
-                        table->table_storage()->border_spacing_h = 0.0f;
-                        table->table_storage()->border_spacing_v = 0.0f;
-                    }
-                }
-            } else {
-                bool is_html_table = (dom_elem->tag() == MARKUP_NAME_TABLE);
-                if (!is_html_table) {
-                    table_inherit_border_spacing(lycon, element,
-                        &table->table_storage()->border_spacing_h, &table->table_storage()->border_spacing_v);
                 }
             }
             CssDeclaration* caption_decl = style_tree_get_declaration(
@@ -3367,11 +3340,6 @@ static void resolve_table_properties(LayoutContext* lycon, DomNode* element, Vie
             bool inherited_collapse = false;
             if (table_inherit_border_collapse(lycon, element, &inherited_collapse)) {
                 table->table_storage()->border_collapse = inherited_collapse;
-            }
-            bool is_html_table = (dom_elem->tag() == MARKUP_NAME_TABLE);
-            if (!is_html_table) {
-                table_inherit_border_spacing(lycon, element,
-                    &table->table_storage()->border_spacing_h, &table->table_storage()->border_spacing_v);
             }
         }
     }

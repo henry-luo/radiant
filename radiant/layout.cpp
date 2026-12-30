@@ -1679,7 +1679,7 @@ bool layout_element_is_css_replaced(DomElement* element) {
         (!is_form_control(element) || layout_tag_is_css_replaced(element->tag()));
 }
 
-LayoutBorderSpacingValue layout_resolve_border_spacing_value(
+static LayoutBorderSpacingValue layout_resolve_border_spacing_value(
         LayoutContext* lycon, const CssValue* value) {
     LayoutBorderSpacingValue result = {0.0f, 0.0f, false, false};
     if (!value) return result;
@@ -1718,52 +1718,34 @@ LayoutBorderSpacingValue layout_resolve_border_spacing_value(
     return result;
 }
 
-float layout_html_table_border_spacing(DomElement* element) {
+static float layout_html_table_border_spacing(DomElement* element) {
     const char* cellspacing = element->get_attribute("cellspacing");
     return cellspacing ? fmaxf(0.0f, (float)str_to_double_default(cellspacing, strlen(cellspacing), 0.0)) : 2.0f;
 }
 
-bool layout_inherit_table_border_spacing(LayoutContext* lycon, DomNode* element,
-                                        float* spacing_h, float* spacing_v) {
-    if (!spacing_h || !spacing_v) return false;
-    for (DomNode* ancestor = element ? element->parent : nullptr;
-         ancestor; ancestor = ancestor->parent) {
-        if (!ancestor->is_element()) continue;
-
-        DomElement* ancestor_element = ancestor->as_element();
-        if (ancestor_element->specified_style) {
-            CssDeclaration* declaration = style_tree_get_declaration(
-                ancestor_element->specified_style, CSS_PROPERTY_BORDER_SPACING);
-            if (declaration && declaration->value) {
-                // inherited lengths retain the declaring ancestor's font, including through nontable boxes.
-                LayoutFontScope font_scope(lycon);
-                if (ancestor_element->font) setup_font(lycon->ui_context, &lycon->font, ancestor_element->font);
-                LayoutBorderSpacingValue resolved =
-                    layout_resolve_border_spacing_value(lycon, declaration->value);
-                if (resolved.resolved) {
-                    *spacing_h = resolved.horizontal;
-                    *spacing_v = resolved.vertical;
-                    return true;
-                }
-                if (!resolved.keep_inheriting) return false;
-            }
+LayoutBorderSpacingValue layout_table_border_spacing(LayoutContext* lycon, DomElement* element) {
+    // intrinsic queries can see a newly allocated or retained TableProp before
+    // table layout. Resolve both axes from the cascade in either phase.
+    for (DomNode* node = element; node; node = node->parent) {
+        if (!node->is_element()) continue;
+        DomElement* source = node->as_element();
+        CssDeclaration* declaration = dom_element_get_specified_value(
+            source, CSS_PROPERTY_BORDER_SPACING);
+        if (declaration && declaration->value) {
+            // inherited lengths keep the declaring element's font.
+            LayoutFontScope font_scope(lycon);
+            if (source->font) setup_font(lycon->ui_context, &lycon->font, source->font);
+            LayoutBorderSpacingValue spacing = layout_resolve_border_spacing_value(
+                lycon, declaration->value);
+            if (spacing.resolved) return spacing;
+            if (spacing.keep_inheriting) continue;
         }
-
-        if (ancestor_element->table_prop()) {
-            *spacing_h = ancestor_element->table_storage()->border_spacing_h;
-            *spacing_v = ancestor_element->table_storage()->border_spacing_v;
-            return true;
-        }
-        if (ancestor_element->tag() == MARKUP_NAME_TABLE) {
-            // CSS 2.1 §17.6.1 inheritance must retain the HTML table UA value
-            // when display:block prevents the source table from allocating TableProp.
-            float spacing = layout_html_table_border_spacing(ancestor_element);
-            *spacing_h = spacing;
-            *spacing_v = spacing;
-            return true;
+        if (source->tag() == MARKUP_NAME_TABLE) {
+            float spacing = layout_html_table_border_spacing(source);
+            return {spacing, spacing, true, false};
         }
     }
-    return false;
+    return {0.0f, 0.0f, true, false};
 }
 
 bool layout_image_orientation_uses_from_image(DomElement* element) {

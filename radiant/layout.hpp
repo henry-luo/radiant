@@ -5807,11 +5807,7 @@ struct LayoutBorderSpacingValue {
     bool keep_inheriting;
 };
 
-LayoutBorderSpacingValue layout_resolve_border_spacing_value(
-    LayoutContext* lycon, const CssValue* value);
-float layout_html_table_border_spacing(DomElement* element);
-bool layout_inherit_table_border_spacing(LayoutContext* lycon, DomNode* element,
-                                        float* spacing_h, float* spacing_v);
+LayoutBorderSpacingValue layout_table_border_spacing(LayoutContext* lycon, DomElement* element);
 bool layout_image_orientation_uses_from_image(DomElement* element);
 bool layout_image_intrinsic_size(DomElement* element, ImageSurface* image,
                                  float* out_width, float* out_height);
