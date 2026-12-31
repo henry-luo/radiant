@@ -164,8 +164,9 @@ LAYOUT_BASELINE_SUITES ?= baseline baseline-js
 LAYOUT_BASELINE_CONCURRENCY ?= 4
 LAYOUT_BASELINE_TOLERANCE ?= 5
 .PHONY: radiant-host-deps
+# select the same headers as the native archives before checking cached objects.
 radiant-host-deps:
-	@test -f "$(LAMBDA_ROOT)/build/premake/lambda-rt-cpp.make" && test -f "$(LAMBDA_ROOT)/build/premake/lambda-radiant-adapter-cpp.make" || { echo "Configure the Lambda split build under $(LAMBDA_ROOT)/build/premake first"; exit 1; }
+	$(MAKE) -C "$(LAMBDA_ROOT)" configure-host LAMBDA_INPUT_ROOT="$(abspath $(INPUT_ROOT))" RADIANT_ROOT="$(CURDIR)"
 	$(MAKE) -C "$(LAMBDA_ROOT)/build/premake" -f lambda-rt-cpp.make config="$(LAMBDA_RUNTIME_MAKE_CONFIG)" LDDEPS=
 	$(MAKE) -C "$(LAMBDA_ROOT)/build/premake" -f lambda-radiant-adapter-cpp.make config="$(LAMBDA_RUNTIME_MAKE_CONFIG)" LDDEPS=
 
