@@ -2813,8 +2813,17 @@ static bool scene3d_shader_uniforms(Scene3dBuild* build, DomElement* node, bool 
     *count = used;
     return true;
 }
+// legacy effects and simulations use material programs for their draw pass.
+// Only the page loader supplies provenance. Scene attributes cannot opt in.
+static bool scene3d_legacy_glsl(Scene3dBuild* build) {
+    if (build->root->doc && build->root->doc->page_kind == DOM_PAGE_KIND_LAMBDA_SCRIPT)
+        return true;
+    return scene3d_fail(build->entry, "Scene3D shader source execution is disabled outside Lambda Script pages");
+}
+
 static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefinition* definition,
                                                 Scene3dMaterial* material) {
+    if (!scene3d_legacy_glsl(build)) return nullptr;
     DomElement* node = definition->source;
     Pool* pool = build->asset_pool();
     for (const auto& spec : scene3d_outdoor_specs)
@@ -4013,9 +4022,10 @@ static bool scene3d_build_effects(Scene3dBuild* build) {
                 effect->kind = SCENE_EFFECT_BLOOM;
             else if (type && !strcmp(type, "fxaa"))
                 effect->kind = SCENE_EFFECT_FXAA;
-            else if (type && !strcmp(type, "shader"))
+            else if (type && !strcmp(type, "shader")) {
+                if (!scene3d_legacy_glsl(build)) return false;
                 effect->kind = SCENE_EFFECT_SHADER;
-            else
+            } else
                 return scene3d_fail(entry, "unknown postprocessing effect");
             const char* profile = scene3d_text(node, "profile");
             if (scene3d_present(node, "profile") && (effect->kind != SCENE_EFFECT_BLOOM || !profile ||
@@ -4196,6 +4206,7 @@ static bool scene3d_simulation_declare(Scene3dBuild* build, DomElement* node) {
     Scene3dEntry* entry = build->entry;
     Pool* pool = entry->projection.pool;
     const char* id = scene3d_text(node, "id");
+    if (!scene3d_legacy_glsl(build)) return false;
     const char* joint = scene3d_text(node, "shader");
     if (joint && !*joint)
         return scene3d_fail(entry, "a simulation shader requires GLSL text");

@@ -717,7 +717,7 @@ uint64_t scene3d_physics_compile_count(Scene3dPhysics* state) { return state ? s
 static bool physics_scene_same_structure(const PhysicsScene& before, const PhysicsScene& after) {
     if (after.bodies.size() != before.bodies.size() || after.colliders.size() != before.colliders.size() ||
         after.bindings.size() != before.bindings.size() || after.desc.timestep != before.desc.timestep ||
-        after.desc.iterations != before.desc.iterations || after.desc.length_scale != before.desc.length_scale)
+        after.desc.reduced != before.desc.reduced || after.desc.iterations != before.desc.iterations || after.desc.length_scale != before.desc.length_scale)
         return false;
     for (size_t i = 0; i < after.bodies.size(); i++)
         if (after.bodies[i].id != before.bodies[i].id)
