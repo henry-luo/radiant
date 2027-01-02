@@ -1,0 +1,15 @@
+{
+  "name": "Per-pixel transparent layers within one mesh, reversed order and 40 depths",
+  "viewport":{"width":800,"height":190},
+  "input_turn_ms":0,
+  "event_interval_ms":0,
+  "events":[
+    {"type":"assert_surface","source":"scene","target":"#off","width":160,"height":160,"pixels":[[40,80,137,0,188,255,2],[120,80,137,0,188,255,2]]},
+    {"type":"assert_surface","source":"scene","target":"#sorted","width":160,"height":160,"pixels":[[40,80,188,0,137,255,2],[120,80,137,0,188,255,2]]},
+    {"type":"snapshot_surface","source":"scene","target":"#sorted","width":160,"height":160,"name":"cross"},
+    {"type":"assert_surface","source":"scene","target":"#reverse","width":160,"height":160,"reference":"cross","count":{"max":0}},
+    {"type":"assert_surface","source":"scene","target":"#single","width":160,"height":160,"pixels":[[40,80,188,0,137,255,2],[120,80,137,0,188,255,2]]},
+    {"type":"assert_surface","source":"scene","target":"#deep","width":160,"height":160,"pixels":[[40,80,188,0,188,255,2],[120,80,188,0,188,255,2]]},
+    {"type":"assert_render_stats","source":"scene","target":"#deep","fields":{"depth_layer_passes":{"min":40}}}
+  ]
+}

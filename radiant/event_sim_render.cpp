@@ -246,7 +246,7 @@ static bool read_metrics(EventSimContext* context, UiContext* ui, MapReader& arg
         METRIC(pose_material_samples); METRIC(pose_instance_uploads);
         METRIC(pose_morph_uploads); METRIC(pose_morph_upload_bytes);
         METRIC(meshes); METRIC(geometries); METRIC(textures); METRIC(environment_builds); METRIC(shadow_passes);
-        METRIC(shader_links); METRIC(material_links); METRIC(shader_programs); METRIC(simulation_steps); METRIC(transmission_captures); METRIC(postprocess_passes);
+        METRIC(shader_links); METRIC(material_links); METRIC(shader_programs); METRIC(simulation_steps); METRIC(transmission_captures); METRIC(postprocess_passes); METRIC(depth_layer_passes);
         METRIC(visibility_tests); METRIC(culled_draws); METRIC(lod_skips);
         METRIC(lods); METRIC(lod_state_bytes);
         METRIC(raster_width); METRIC(raster_height); METRIC(output_width); METRIC(output_height); METRIC(camera_aspect);
