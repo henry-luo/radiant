@@ -133,6 +133,12 @@ static uint64_t native_gl_id() { return __atomic_fetch_add(&native_gl_next_id, 1
     X(void, ReadBuffer, (GLenum)) \
     X(void, DrawBuffers, (GLsizei, const GLenum*)) \
     X(void, Scissor, (GLint, GLint, GLsizei, GLsizei)) \
+    X(void, GenQueries, (GLsizei, GLuint*)) \
+    X(void, DeleteQueries, (GLsizei, const GLuint*)) \
+    X(void, BeginQuery, (GLenum, GLuint)) \
+    X(void, EndQuery, (GLenum)) \
+    X(void, GetQueryObjectuiv, (GLuint, GLenum, GLuint*)) \
+    X(void, ClearBufferfv, (GLenum, GLint, const GLfloat*)) \
     X(void, ClearDepth, (GLdouble)) \
     X(void, ClearStencil, (GLint)) \
     X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean)) \
@@ -207,6 +213,7 @@ struct NativeGlSlot {
     uint64_t id;
     NativeGlKind kind;
     GLuint name, color, depth, resolve, texture;
+    GLuint layer_stub, layers[2]; // target-owned, allocated only when peeling transparent fragments
     unsigned width, height, samples, immutable_levels;
     size_t bytes, length;
     void* data;
@@ -263,6 +270,9 @@ struct NativeGlContext {
     pthread_t thread;
     NativeGlFunctions gl;
     void (APIENTRY *draw_indirect)(GLenum, GLenum, const void*);
+    void (APIENTRY *blend_equation_i)(GLuint, GLenum);
+    GLuint layer_texture;
+    GLfloat layer_mode;
     GLuint ring_program, ring_vao;
     NativeGlResource ring_input;
     GLint ring_count, ring_indices, ring_params;
@@ -405,6 +415,9 @@ static const char* native_gl_load(NativeGlContext* context) {
     GL_FUNCTIONS(LOAD_GL)
 #undef LOAD_GL
     if (!loaded) return "native graphics entry points unavailable";
+    context->blend_equation_i = (void (APIENTRY *)(GLuint, GLenum))glfwGetProcAddress("glBlendEquationi");
+    if (!context->blend_equation_i && glfwExtensionSupported("GL_ARB_draw_buffers_blend"))
+        context->blend_equation_i = (void (APIENTRY *)(GLuint, GLenum))glfwGetProcAddress("glBlendEquationiARB");
     NativeGlFunctions& gl = context->gl;
     GLint units=0;gl.GetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,&units);
     context->texture_units=units>0?(unsigned)units:0;
@@ -973,6 +986,8 @@ void native_gl_release(NativeGlContext* context, NativeGlResource resource) {
                         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)bound);
                         context->records_attached[k] = 0;
                     }
+                if (slot.layer_stub) gl.DeleteTextures(1, &slot.layer_stub);
+                if (slot.layers[0]) gl.DeleteTextures(2, slot.layers);
                 gl.DeleteFramebuffers(1, &slot.name); gl.DeleteFramebuffers(1, &slot.resolve);
                 if (slot.hdr) gl.DeleteTextures(1,&slot.color);else gl.DeleteRenderbuffers(1, &slot.color);
                 if (slot.sampled_depth) gl.DeleteTextures(1, &slot.depth);
@@ -1532,6 +1547,122 @@ bool native_gl_begin(NativeGlContext* context, NativeGlResource target, const fl
 #endif
 }
 
+#ifdef NATIVE_GL_ENABLED
+static void native_gl_layer_storage(NativeGlFunctions& gl, GLuint texture, unsigned samples,
+                                    unsigned width, unsigned height) {
+    if (samples == 1) {
+        gl.BindTexture(GL_TEXTURE_2D, texture);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_R32F, width, height, 0, GL_RED, GL_FLOAT, nullptr);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    } else {
+        gl.BindTexture(GL_TEXTURE_2D_MULTISAMPLE, texture);
+        gl.TexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, GL_R32F, width, height, GL_TRUE);
+    }
+}
+static void native_gl_drop_layers(NativeGlContext* context, NativeGlSlot* slot, size_t bytes) {
+    context->gl.DeleteTextures(2, slot->layers);
+    slot->layers[0] = slot->layers[1] = 0;
+    native_gl_recharge(context, slot, slot->bytes - bytes);
+}
+#endif
+
+// peel back to front. Attachment 0 retains the ordinary premultiplied blend and
+// opaque depth test. GL_MAX on attachment 1 selects the next smaller depth at
+// each pixel, including pixels with several disjoint MSAA coverage masks.
+bool native_gl_depth_layers(NativeGlContext* context, NativeGlResource target, unsigned count,
+                            NativeGlLayerDraw submit, void* batch, uint64_t* layers) {
+#ifdef NATIVE_GL_ENABLED
+    NativeGlScope scope(context);
+    NativeGlSlot* slot = scope.valid ? native_gl_slot(context, target, NATIVE_GL_TARGET) : nullptr;
+    if (!slot || slot->layered || !slot->initialized || !slot->name ||
+        (count && context->drawing[0] != slot->id)) return false;
+    auto& gl = context->gl;
+    size_t bytes = (size_t)slot->width * slot->height * slot->samples * 2 * sizeof(float);
+    if (!count) {
+        if (slot->layers[0]) {
+            native_gl_drop_layers(context, slot, bytes);
+        }
+        return true;
+    }
+    if (!submit || !layers || !context->blend_equation_i) {
+        native_gl_error(context, "depth layers require independent attachment blending");
+        return false;
+    }
+    GLenum layout = slot->samples == 1 ? GL_TEXTURE_2D : GL_TEXTURE_2D_MULTISAMPLE;
+    if (!slot->layers[0]) {
+        if (!native_gl_recharge(context, slot, slot->bytes + bytes)) {
+            native_gl_error(context, "depth layers exceed the graphics budget");
+            return false;
+        }
+        gl.GenTextures(2, slot->layers);
+        for (GLuint texture : slot->layers)
+            native_gl_layer_storage(gl, texture, slot->samples, slot->width, slot->height);
+        gl.BindTexture(layout, 0);
+        if (!native_gl_check(context, "depth layer storage")) {
+            native_gl_drop_layers(context, slot, bytes);
+            return false;
+        }
+    }
+    // a query per draw lets finished batches drop out even while a denser
+    // region elsewhere needs more passes. Query after all draws to avoid
+    // serializing the driver on individual meshes.
+    GLuint* queries = (GLuint*)mem_calloc(count, sizeof(GLuint), MEM_CAT_RENDER);
+    if (!queries) return false;
+    gl.GenQueries(count, queries);
+    const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    const GLfloat empty[] = {-1.f, 0, 0, 0};
+    context->blend_equation_i(1, GL_MAX);
+    gl.DrawBuffers(2, outputs);
+    gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    bool ok = true;
+    unsigned active = count;
+    uint64_t pass = 0;
+    while (ok && active) {
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, layout, slot->layers[pass & 1], 0);
+        if (pass < 2 && gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            native_gl_error(context, "incomplete depth layer framebuffer");
+            ok = false;
+            break;
+        }
+        gl.ClearBufferfv(GL_COLOR, 1, empty);
+        context->layer_texture = slot->layers[(pass & 1) ^ 1];
+        context->layer_mode = pass ? 1.f + slot->samples : 1.f;
+        const bool check = (pass % 4) == 0;
+        for (unsigned i = 0; ok && i < count; i++) {
+            if (!queries[i]) continue;
+            if (check) gl.BeginQuery(GL_ANY_SAMPLES_PASSED, queries[i]);
+            ok = submit(batch, i);
+            if (check) gl.EndQuery(GL_ANY_SAMPLES_PASSED);
+        }
+        if (check && ok) {
+            for (unsigned i = 0; i < count; i++) if (queries[i]) {
+                GLuint visible = 0;
+                gl.GetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &visible);
+                if (!visible) {
+                    gl.DeleteQueries(1, queries+i);
+                    queries[i] = 0;
+                    active--;
+                }
+            }
+        }
+        ok = ok && native_gl_check(context, "depth layer pass");
+        pass++;
+    }
+    context->layer_texture = 0;
+    context->layer_mode = 0;
+    gl.DrawBuffers(1, outputs);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, layout, 0, 0);
+    context->blend_equation_i(1, GL_FUNC_ADD);
+    gl.DeleteQueries(count, queries);
+    mem_free(queries);
+    *layers += pass;
+    return ok && native_gl_check(context, "depth layer finish");
+#else
+    return false;
+#endif
+}
+
 bool native_gl_copy_depth(NativeGlContext* context, NativeGlResource source, NativeGlResource target) {
 #ifdef NATIVE_GL_ENABLED
     NativeGlScope scope(context);
@@ -1968,6 +2099,31 @@ bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw) {
         if (!vertices->attributes[i].buffer.id) gl.VertexAttrib4fv(vertices->attributes[i].location, vertices->attributes[i].value);
     for(unsigned unit=0;unit<used;unit++) {gl.ActiveTexture(GL_TEXTURE0+unit);gl.BindTexture(unit_targets[unit],unit_names[unit]);}
     for(unsigned i=0;i<draw->binding_count;i++) if(locations[i]>=0) gl.Uniform1i(locations[i],units[i]);
+    if (draw->depth_layers) {
+        if (used >= context->texture_units) {
+            native_gl_error(context, "no free texture unit for transparent depth layers");
+            return false;
+        }
+        auto* target = native_gl_slot(context, {context->drawing[0]}, NATIVE_GL_TARGET);
+        if (!target) return false;
+        gl.ActiveTexture(GL_TEXTURE0 + used);
+        // the ordinary pass uses the same linked program. Even an inactive
+        // branch on macOS needs a complete texture of the sampler's type.
+        if (!context->layer_texture && !target->layer_stub) {
+            size_t charge = target->samples*sizeof(float);
+            if (!native_gl_recharge(context, target, target->bytes + charge)) {
+                gl.ActiveTexture(GL_TEXTURE0);
+                native_gl_error(context, "depth layer placeholder exceeds the graphics budget");
+                return false;
+            }
+            gl.GenTextures(1, &target->layer_stub);
+            native_gl_layer_storage(gl, target->layer_stub, target->samples, 1, 1);
+        }
+        gl.BindTexture(target->samples > 1 ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D,
+                       context->layer_texture ? context->layer_texture : target->layer_stub);
+        gl.Uniform1i(native_gl_uniform_location(context, program, "scene_layer_buffer"), used);
+        gl.Uniform1f(native_gl_uniform_location(context, program, "scene_layer_mode"), context->layer_mode);
+    }
     gl.ActiveTexture(GL_TEXTURE0);
     if (draw->depth_test) gl.Enable(GL_DEPTH_TEST);else gl.Disable(GL_DEPTH_TEST);
     // display-space blends must not linearize the encoded destination during this draw.

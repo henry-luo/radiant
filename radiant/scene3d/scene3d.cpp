@@ -256,6 +256,7 @@ struct Scene3dShader {
     bool clock_input;
     bool shadow_cascades;   // SH10: the shadow input is the first cascaded directional light's cascades
     bool environment_input; // SH11: the fragment stage reads the prefiltered environment
+    bool depth_layers;      // can participate in per-pixel transparent sorting
     bool depth_input;       // SH18: an after-view picture's content reads the view's depth
 };
 enum Scene3dEffectKind { SCENE_EFFECT_BLOOM, SCENE_EFFECT_FXAA, SCENE_EFFECT_SHADER };
@@ -653,7 +654,7 @@ struct Scene3dEntry {
     Scene3dParticleGpu *particle_owners;
     // one shader variant per material model (basic/Lambert, standard) and tone-mapping curve,
     // compiled on first use; each variant tracks which inputs are already bound
-    NativeGlResource programs[SCENE_PROGRAM_VARIANTS], target, hdr_target, output_programs[SCENE_TONE_CURVES][3][2], white,
+    NativeGlResource programs[SCENE_PROGRAM_VARIANTS], target, hdr_target, layer_target, output_programs[SCENE_TONE_CURVES][3][2], white,
         upscale;
     Scene3dProgramState program_state[SCENE_PROGRAM_VARIANTS];
     uint64_t frame;
@@ -904,7 +905,7 @@ static bool scene3d_camera_lens_attribute(const char* name) {
 }
 
 static bool scene3d_inspection_attribute(const char* name) {
-    return !strcmp(name, "wireframe") || !strcmp(name, "show-skeleton");
+    return !strcmp(name, "wireframe") || !strcmp(name, "show-skeleton") || !strcmp(name, "sort-layers");
 }
 
 bool scene3d_is_inner_paint_attribute(DomElement* element, const char* name) {
@@ -2872,6 +2873,7 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         !scene3d_shadow_input(node, &shader->shadow_input, &shader->shadow_cascades) ||
         !scene3d_flag(node, "environment-input", false, &shader->environment_input) ||
         !scene3d_flag(node, "depth-input", false, &shader->depth_input) ||
+        !scene3d_flag(node, "depth-layers", false, &shader->depth_layers) ||
         !scene3d_flag(node, "shadow-caster", false, &shader->shadow_caster) ||
         !scene3d_flag(node, "skin-input", false, &shader->skin_input) || node->first_child) {
         scene3d_fail(build->entry, "invalid shader material side, transparency or children");
@@ -2888,6 +2890,11 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         return nullptr;
     }
     shader->additive = blend && !strcmp(blend, "additive");
+    if (shader->depth_layers && (!material->source_transparent || shader->additive ||
+        material->transparent_depth_write || shader->alpha_to_coverage || shader->depth_input)) {
+        scene3d_fail(build->entry, "depth layers require premultiplied transparency without depth writes or alpha-to-coverage");
+        return nullptr;
+    }
     if (shader->additive && !material->source_transparent) {
         scene3d_fail(build->entry, "shader additive blending requires transparency");
         return nullptr;
@@ -2922,6 +2929,10 @@ static Scene3dMaterial* scene3d_shader_material(Scene3dBuild* build, Scene3dDefi
         }
         if (shader->shadow_input && scene3d_shader_shadow_name(shader->uniforms[i].name)) {
             scene3d_fail(build->entry, "shader shadow input uniforms are host-owned");
+            return nullptr;
+        }
+        if (shader->depth_layers && !strncmp(name, "scene_layer_", 12)) {
+            scene3d_fail(build->entry, "depth layer uniforms are host-owned");
             return nullptr;
         }
         if (shader->shadow_caster && !strcmp(shader->uniforms[i].name, "scene_shadow_pass")) {
@@ -3751,6 +3762,41 @@ static void scene3d_commit_shaders(Scene3dEntry* entry, Scene3dStagedShader* fir
     entry->stats.shader_programs = entry->shader_program_count;
 }
 
+// each pass composites the selected depth and simultaneously selects the
+// next nearer one. Equal-depth fragments blend together in submission order.
+// The depth test still runs on the original opaque buffer for each sample.
+static const char* scene3d_layer_prefix = R"GLSL(
+#define SCENE_DEPTH_LAYERS 1
+uniform float scene_layer_mode;
+layout(location=0) out vec4 fragment_color;
+layout(location=1) out float scene_layer_next;
+bool scene_layer_candidate;
+#define main scene_layer_shade
+)GLSL";
+static const char* scene3d_layer_body = R"GLSL(
+#undef main
+void main() {
+    scene_layer_next = -1.0;
+    float z = clamp(gl_FragCoord.z, 0.0, 1.0);
+    float limit = 2.0;
+    if (scene_layer_mode > 1.5) {
+        ivec2 p = ivec2(gl_FragCoord.xy);
+        limit = texelFetch(scene_layer_buffer, p, 0).r;
+#ifdef SCENE_LAYER_MS
+        for (int i=1; i<int(scene_layer_mode)-1; ++i)
+            limit = max(limit,texelFetch(scene_layer_buffer,p,i).r);
+#endif
+    }
+    scene_layer_candidate = scene_layer_mode > 0.5 && z != limit;
+    scene_layer_shade();
+    if (scene_layer_mode > 0.5 && z != limit) {
+        if (z > limit) discard;
+        scene_layer_next = z;
+        fragment_color = vec4(0.0);
+    }
+}
+)GLSL";
+
 // SH6: the projection under construction reuses a program linked by an earlier one
 static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShader* shader,
                                                const Scene3dInstanceData* data, unsigned data_count,
@@ -3781,17 +3827,29 @@ static NativeGlResource scene3d_shader_program(Scene3dBuild* build, Scene3dShade
         strbuf_append_str(fragment, scene3d_cube_uv);
         strbuf_append_str(fragment, scene3d_shader_environment);
     }
-    strbuf_append_str(fragment, "out vec4 fragment_color;\n#line 1\n");
+    const bool layered = shader->depth_layers && !shadow_depth;
+    if (layered) {
+        strbuf_append_str(fragment, scene3d_layer_prefix);
+        strbuf_append_str(fragment, entry->projection.antialias ?
+            "#define SCENE_LAYER_MS 1\nuniform sampler2DMS scene_layer_buffer;\n" :
+            "uniform sampler2D scene_layer_buffer;\n");
+    } else strbuf_append_str(fragment, "out vec4 fragment_color;\n");
+    strbuf_append_str(fragment, "#line 1\n");
     strbuf_append_str(fragment, shadow_depth ? (shader->shadow_fragment ? shader->shadow_fragment :
                                                "void main(){fragment_color=vec4(1.0);}") : shader->fragment);
+    if (layered) strbuf_append_str(fragment, scene3d_layer_body);
     NativeGlResource program = scene3d_cached_program(entry, vertex->str, fragment->str,
                                                        shadow_depth ? "shader shadow caster" : "shader material",
                                                         build->patching,
                                                         build->patching && private_material);
     strbuf_free(vertex);
     strbuf_free(fragment);
-    const char* host[25] = {"model_matrix", "view_matrix", "projection_matrix", "camera_position"};
+    const char* host[28] = {"model_matrix", "view_matrix", "projection_matrix", "camera_position"};
     unsigned host_count = 4;
+    if (layered) {
+        host[host_count++] = "scene_layer_buffer";
+        host[host_count++] = "scene_layer_mode";
+    }
     if (shader->clock_input) host[host_count++] = "scene_clock";
     if (shader->shadow_cascades)
         for (const char* name : scene3d_shader_cascade_names) host[host_count++] = name;
@@ -7122,6 +7180,7 @@ void scene3d_context_lost(DomElement* root) {
     e->mapped_count = e->mapped_capacity = 0;
     e->target = {};
     e->hdr_target = {};
+    e->layer_target = {};
     e->upscale = {};
     for (auto& variants : e->output_programs)
         for (auto& layouts : variants)
@@ -11281,6 +11340,7 @@ static bool scene3d_draw_shader(Scene3dEntry* entry, const Scene3dPass& pass, Sc
     draw.transparent_depth_write = !shadow_depth && mesh->material->transparent_depth_write;
     draw.opaque_no_depth_write = !shadow_depth && mesh->material->opaque_no_depth_write;
     draw.alpha_to_coverage = !shadow_depth && shader->alpha_to_coverage;
+    draw.depth_layers = !shadow_depth && shader->depth_layers;
     draw.additive = !shadow_depth && shader->additive;
     if (!scene3d_bind_uniforms(entry, program, shader->uniforms, shader->uniform_count, &draw))
         return false;
@@ -13111,6 +13171,45 @@ static bool scene3d_post_linear(Scene3dEntry* entry, DomElement* root, float sca
     }
     return !(entry->post_needs & 448u) || scene3d_post_history_commit(entry, pass);
 }
+// regular transparent objects retain their usual order. Opted-in shaders
+// form a single sorted group over them, sharing the same opaque depth.
+static bool scene3d_draw_transparency(Scene3dEntry* entry, const Scene3dPass& pass,
+                                       NativeGlResource target, bool sorted) {
+    auto& p = entry->projection;
+    struct Batch {
+        Scene3dEntry* entry;
+        const Scene3dPass* pass;
+        Scene3dMesh** meshes;
+    } batch = {entry, &pass, nullptr};
+    unsigned count = 0;
+    bool ok = true;
+    for (int i = 0; ok && i < p.mesh_count; i++) {
+        Scene3dMesh* mesh = p.meshes[i];
+        if (!mesh->view_visible || !scene3d_transparent(mesh) || mesh->material->transmission) continue;
+        if (sorted && mesh->material->shader && mesh->material->shader->depth_layers) {
+            if (!batch.meshes) {
+                batch.meshes = (Scene3dMesh**)mem_alloc(sizeof(Scene3dMesh*)*p.mesh_count, MEM_CAT_RENDER);
+                if (!batch.meshes) return scene3d_fail(entry, "depth layer batch allocation failed");
+            }
+            batch.meshes[count++] = mesh;
+        } else ok = scene3d_draw_mesh(entry, pass, mesh);
+    }
+    auto submit = [](void* opaque, unsigned index) {
+        auto& b = *(Batch*)opaque;
+        return scene3d_draw_shader(b.entry, *b.pass, b.meshes[index]);
+    };
+    if (ok && entry->layer_target.id && entry->layer_target.id != target.id) {
+        ok = native_gl_depth_layers(entry->graphics, entry->layer_target, 0, nullptr, nullptr, nullptr);
+        entry->layer_target = {};
+    }
+    if (ok && (count || entry->layer_target.id)) {
+        ok = native_gl_depth_layers(entry->graphics, target, count, submit, &batch, &entry->stats.depth_layer_passes);
+        if (ok) entry->layer_target = count ? target : NativeGlResource{};
+    }
+    if (batch.meshes) mem_free(batch.meshes);
+    return ok;
+}
+
 static bool scene3d_post_display(Scene3dEntry* entry, NativeGlResource* result) {
     unsigned next = 0;
     *result = entry->target;
@@ -13289,6 +13388,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         entry->target = {};
         native_gl_release(entry->graphics, entry->hdr_target);
         entry->hdr_target = {};
+        entry->layer_target = {};
         native_gl_release(entry->graphics, entry->upscale);
         entry->upscale = {};
         return nullptr;
@@ -13490,6 +13590,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
         native_gl_release(entry->graphics, entry->hdr_target);
         entry->target = output;
         entry->hdr_target = hdr;
+        entry->layer_target = {};
         entry->direct_color_target = direct_color;
         entry->hdr_sampled_depth = sampled_depth;
         entry->target_samples = samples;
@@ -13580,13 +13681,14 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
                         ++entry->frame,
                         lens};
     pass.fog = &p->fog;
-    bool show_skeleton, linear_transparency;
+    bool show_skeleton, linear_transparency, sort_layers;
     if (!scene3d_flag(root, "linear-transparency", false, &linear_transparency)) {
         scene3d_fail(entry, "invalid linear transparency flag");
         scene3d_retire_snapshot(entry);
         return nullptr;
     }
-    if (!scene3d_flag(root, "wireframe", false, &pass.wireframe) ||
+    if (!scene3d_flag(root, "sort-layers", false, &sort_layers) ||
+        !scene3d_flag(root, "wireframe", false, &pass.wireframe) ||
         !scene3d_flag(root, "show-skeleton", false, &show_skeleton)) {
         scene3d_fail(entry, "invalid inspection flag");
         scene3d_retire_snapshot(entry);
@@ -13668,9 +13770,7 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     // opt-in transparent draws share the HDR scene before its linear effects.
     if (linear_transparency) {
         pass.frame = ++entry->frame;
-        for (int i = 0; rendered && i < p->mesh_count; i++)
-            if (p->meshes[i]->view_visible && scene3d_transparent(p->meshes[i]) && !p->meshes[i]->material->transmission)
-                rendered = scene3d_draw_mesh(entry, pass, p->meshes[i]);
+        if (rendered) rendered = scene3d_draw_transparency(entry, pass, entry->hdr_target, sort_layers);
     }
     // SH18: after-view pictures read the finished view's depth, and the chain reads them
     if (rendered)
@@ -13685,9 +13785,8 @@ ImageSurface* scene3d_frame(DomElement* root, UiContext* ui, float width, float 
     pass.tone = (unsigned)p->tone_mapping;
     pass.display_output = true;
     pass.frame = ++entry->frame;
-    for (int i = 0; rendered && i < p->mesh_count; i++)
-        if (!linear_transparency && p->meshes[i]->view_visible && scene3d_transparent(p->meshes[i]) && !p->meshes[i]->material->transmission)
-            rendered = scene3d_draw_mesh(entry, pass, p->meshes[i]);
+    if (rendered && !linear_transparency)
+        rendered = scene3d_draw_transparency(entry, pass, entry->target, sort_layers);
     if (rendered && show_skeleton)
         rendered = scene3d_draw_skeleton(entry, root, projection);
     NativeGlResource published = {};

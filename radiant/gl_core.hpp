@@ -47,6 +47,7 @@ struct NativeGlDraw {
     bool depth_only = false;
     // fragment alpha becomes multisample coverage: cut-out edges antialias without depth sorting
     bool alpha_to_coverage = false;
+    bool depth_layers = false; // shader can participate in per-pixel back-to-front compositing
     // active samplers receive checked device texture units; aliases of the same image
     // and target share a unit. A program's samplers must all be bound; absent ones are skipped.
     NativeGlBinding bindings[NATIVE_GL_BINDING_LIMIT] = {};
@@ -226,6 +227,11 @@ bool native_gl_begin_region(NativeGlContext* context, NativeGlResource target, u
 // Begin drawing into 1 to NATIVE_GL_DRAW_TARGETS float targets of one size at once, over the whole
 // of each: fragment output k writes targets[k]. A draw may sample none of them.
 bool native_gl_begin_records(NativeGlContext* context, const NativeGlResource* targets, unsigned count, unsigned rows = 0);
+// submit the participating transparent draws in their stable tie order. A zero
+// count releases the target's layer storage when the mode is disabled.
+using NativeGlLayerDraw = bool (*)(void*, unsigned);
+bool native_gl_depth_layers(NativeGlContext* context, NativeGlResource target, unsigned count,
+                            NativeGlLayerDraw submit, void* batch, uint64_t* layers);
 bool native_gl_draw(NativeGlContext* context, const NativeGlDraw* draw);
 ImageSurface* native_gl_snapshot(NativeGlContext* context, NativeGlResource target);
 
