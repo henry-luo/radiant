@@ -157,7 +157,7 @@ static bool clipboard_read_snapshot(char** html, char** text, char** image, size
     size_t length = *text ? plain->data_len : 0;
     if (text_length) *text_length = length;
     // keep binary images available even when the HTML alternative references a remote URL.
-    const char* image_mimes[] = {"image/png", "image/jpeg", "image/tiff", "image/webp", "image/avif", "image/gif", "image/bmp"};
+    const char* image_mimes[] = {"image/png", "image/jpeg", "image/tiff", "image/webp", "image/gif", "image/bmp"};
     for (const char* mime : image_mimes) {
         ClipboardEntry* entry = clipboard_items_find(items, mime);
         if ((*html && !image) || !entry || !entry->data_len) continue;

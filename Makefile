@@ -8,7 +8,7 @@ RADIANT_CPPFLAGS = -I. -I$(INPUT_ROOT) -I$(INPUT_ROOT)/lib/re2 -I$(INPUT_ROOT)/l
   -I$(INPUT_ROOT)/build_temp/image-config/include -I$(INPUT_ROOT)/build/deps/utf8proc/include \
   -I$(INPUT_ROOT)/build/deps/curl/include -I$(INPUT_ROOT)/build/deps/thorvg/include -I/opt/homebrew/include -I/usr/local/include \
   -I$(INPUT_ROOT)/lib/image/libpng -I$(INPUT_ROOT)/lib/image/libjpeg-turbo/src -I$(INPUT_ROOT)/lib/image/libwebp/src \
-  -I$(INPUT_ROOT)/lib/image/libavif/include -I$(INPUT_ROOT)/lib/image/libtiff/libtiff -I$(INPUT_ROOT)/lib/image/giflib \
+  -I$(INPUT_ROOT)/lib/image/libtiff/libtiff -I$(INPUT_ROOT)/lib/image/giflib \
   -I$(INPUT_ROOT)/lib/image/libnsbmp/include $(shell pkg-config --cflags fribidi libopenjp2 2>/dev/null) $(RADIANT_EXTRA_CPPFLAGS)
 ifeq ($(shell uname -s),Darwin)
 RADIANT_CPPFLAGS += -I$(shell brew --prefix)/opt/mbedtls@3/include

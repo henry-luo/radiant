@@ -18,13 +18,7 @@ bool layout_image_type_supported(const char* type) {
     while (*end && *end != ';') end++;
     while (end > type && image_source_space(end[-1])) end--;
     if ((size_t)(end - type) == strlen("image/svg+xml") && strncasecmp(type, "image/svg+xml", end - type) == 0) return true;
-    for (unsigned codec = IMAGE_CODEC_PNG; codec <= IMAGE_CODEC_ICO; codec++) {
-        const ImageCapabilities* capabilities = image_codec_capabilities((ImageCodecFormat)codec);
-        const char* mime = capabilities->mime;
-        if (capabilities->read && mime && strlen(mime) == (size_t)(end - type) &&
-            strncasecmp(type, mime, end - type) == 0) return true;
-    }
-    return false;
+    return image_can_decode_mime(type, (size_t)(end - type));
 }
 
 struct ImageSourceCandidate {
